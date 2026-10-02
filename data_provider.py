@@ -387,9 +387,61 @@ class MarketDataProvider:
         return {}
 
     def _get_alpaca_quote(self, symbol: str) -> Dict:
-        """Get the latest available quote-like snapshot from Alpaca bars."""
+        """Get Alpaca's latest trade/quote snapshot, with daily bars as fallback."""
+        api = self._get_alpaca_api()
+        alpaca_symbol = self._alpaca_symbol(symbol)
+        if api is not None and not symbol.startswith('^'):
+            try:
+                snapshot = api.get_snapshot(
+                    alpaca_symbol,
+                    feed=self.config.ALPACA_DATA_FEED or None,
+                )
+                latest_trade = getattr(snapshot, 'latest_trade', None)
+                latest_quote = getattr(snapshot, 'latest_quote', None)
+                daily_bar = getattr(snapshot, 'daily_bar', None)
+                previous_bar = getattr(snapshot, 'prev_daily_bar', None)
+
+                current_price = float(getattr(latest_trade, 'price', 0) or 0)
+                bid = float(getattr(latest_quote, 'bid_price', 0) or 0)
+                ask = float(getattr(latest_quote, 'ask_price', 0) or 0)
+                if current_price <= 0:
+                    if bid > 0 and ask > 0:
+                        current_price = (bid + ask) / 2
+                    else:
+                        current_price = max(bid, ask)
+
+                previous_close = float(getattr(previous_bar, 'close', 0) or 0)
+                volume = int(getattr(daily_bar, 'volume', 0) or 0)
+                timestamp = (
+                    getattr(latest_trade, 'timestamp', None)
+                    or getattr(latest_quote, 'timestamp', None)
+                    or datetime.now()
+                )
+                if current_price > 0:
+                    change = current_price - previous_close if previous_close else 0
+                    return {
+                        'symbol': symbol,
+                        'current_price': current_price,
+                        'previous_close': previous_close,
+                        'change': change,
+                        'change_percent': (change / previous_close * 100) if previous_close else 0,
+                        'volume': volume,
+                        'avg_volume': 0,
+                        'market_cap': 0,
+                        'bid': bid,
+                        'ask': ask,
+                        'timestamp': timestamp,
+                        '_cache_ts': datetime.now(),
+                        'source': 'alpaca_snapshot',
+                    }
+                self.logger.warning("Alpaca snapshot contained no usable price for %s", symbol)
+            except Exception as e:
+                self.logger.warning("Error getting Alpaca snapshot for %s: %s", symbol, e)
+
         data = self._fetch_alpaca_history(symbol, period='10d', interval='1d')
-        return self._quote_from_history(symbol, data, source='alpaca') if not data.empty else {}
+        if data.empty:
+            return {}
+        return self._quote_from_history(symbol, data, source='alpaca_daily_fallback')
 
     def _get_stooq_quote(self, symbol: str) -> Dict:
         """Get a delayed quote from Stooq daily candles."""
