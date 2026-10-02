@@ -201,7 +201,8 @@ never triggered. The 1%/2% rule returned -$122.01 and the 2%/3% rule $134.18.
 Daily closed-equity drawdown was $272.17, $183.61 and $169.61 respectively.
 At 10 bps per side, returns were $110.78, -$239.01 and $17.05. These are
 exploratory historical comparisons, not out-of-sample validation or a reason to
-change live risk settings. See `reports/simulation_replay.json` for details.
+change live risk settings. Running the replay writes the detailed JSON report to
+`reports/simulation_replay.json`; generated reports are intentionally git-ignored.
 
 Future top-pick payloads include `rag_shadow`: independently ranked RAG-off
 candidates from the same analyses, retaining recent-history feedback and sector
