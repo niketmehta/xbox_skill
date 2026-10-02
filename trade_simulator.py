@@ -17,6 +17,8 @@ from notifications import NotificationService
 class TradeSimulationEngine:
     """Simulates recommendation entries and marks them later for feedback."""
 
+    PRIOR_RECOMMENDATION_WINDOWS = (30, 60, 90)
+
     NON_STOCK_SYMBOLS = {
         "SPY", "QQQ", "IWM", "DIA", "EEM", "XLF", "XLK", "XLE", "XLY", "XLP",
         "XLV", "XLI", "XLB", "XLU", "XLRE", "GLD", "SLV", "USO", "UNG", "TLT",
@@ -69,6 +71,12 @@ class TradeSimulationEngine:
                 entry_price, entry_time, source = self._market_open_entry(symbol, trade_date)
                 if entry_price <= 0:
                     errors.append({"symbol": symbol, "error": "No open-entry price available"})
+                    continue
+
+                recommended_at = datetime.fromisoformat(run["generated_at"]).astimezone()
+                entered_at = datetime.fromisoformat(entry_time).astimezone()
+                if recommended_at > entered_at:
+                    errors.append({"symbol": symbol, "error": "Recommendation was generated after open entry"})
                     continue
 
                 notional = float(self.config.SIMULATION_NOTIONAL_PER_PICK)
@@ -151,10 +159,12 @@ class TradeSimulationEngine:
                     pick,
                     trade_date=trade_date,
                     historical=historical,
+                    recommended_at=run.get("generated_at"),
                 )
                 alert["rank"] = int(pick.get("rank") or 0)
                 alert["candidate_source"] = source
                 alert["recommended_at"] = run.get("generated_at")
+                alert["historical"] = historical
                 evaluated.append(alert)
                 if alert.get("qualified"):
                     qualified.append(
@@ -167,6 +177,11 @@ class TradeSimulationEngine:
         qualified.sort(key=lambda item: item[0], reverse=True)
         for _, run, result, pick, alert in qualified[:max_alerts]:
             try:
+                alert["prior_recommendation_opportunity"] = self._prior_recommendation_opportunity(
+                    symbol=str(pick.get("symbol", "")).upper(),
+                    entry_price=self._safe_float(alert.get("entry_price")),
+                    trade_date=trade_date,
+                )
                 row = self._entry_alert_trade_row(
                     run=run,
                     result=result,
@@ -211,7 +226,7 @@ class TradeSimulationEngine:
         """Return one best/latest thesis per symbol, with today's top picks first."""
         lookback_days = max(
             1,
-            int(getattr(self.config, "ENTRY_ALERT_RECOMMENDATION_LOOKBACK_DAYS", 45)),
+            int(getattr(self.config, "ENTRY_ALERT_RECOMMENDATION_LOOKBACK_DAYS", 90)),
         )
         earliest = trade_date - timedelta(days=lookback_days)
         with sqlite3.connect(self.db_path) as conn:
@@ -280,6 +295,133 @@ class TradeSimulationEngine:
                     added += len(candidates) - before
 
         return candidates
+
+    def _prior_recommendation_opportunity(
+        self,
+        symbol: str,
+        entry_price: float,
+        trade_date: date,
+    ) -> List[Dict]:
+        """Compare today's dip with earlier published picks and completed-session lows.
+
+        Windows are cumulative. Each one starts with the first published top pick
+        inside that window. The recommendation-day quote is eligible, while daily
+        lows begin on the next date so an intraday low from before a recommendation
+        can never leak into the comparison. Today's session is excluded because it
+        is the proposed entry, not an earlier missed opportunity.
+        """
+        symbol = str(symbol or "").strip().upper()
+        entry_price = self._safe_float(entry_price)
+        earliest = trade_date - timedelta(days=max(self.PRIOR_RECOMMENDATION_WINDOWS))
+        prior = []
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    """
+                    SELECT run_id, generated_at, payload_json
+                    FROM recommendation_runs
+                    WHERE substr(generated_at, 1, 10) BETWEEN ? AND ?
+                    ORDER BY generated_at ASC
+                    """,
+                    (earliest.isoformat(), (trade_date - timedelta(days=1)).isoformat()),
+                ).fetchall()
+        except sqlite3.Error as exc:
+            self.logger.warning("Could not load prior recommendations for %s: %s", symbol, exc)
+            rows = []
+
+        for raw in rows:
+            row = dict(raw)
+            try:
+                payload = json.loads(row.get("payload_json") or "{}")
+            except (TypeError, ValueError):
+                continue
+            for pick in payload.get("recommendations") or []:
+                if str(pick.get("symbol") or "").strip().upper() != symbol:
+                    continue
+                prior.append(
+                    {
+                        "run_id": row.get("run_id"),
+                        "recommended_at": row.get("generated_at"),
+                        "recommended_date": str(row.get("generated_at") or "")[:10],
+                        "recommended_price": (
+                            self._safe_float(pick.get("buy_zone"))
+                            or self._safe_float(pick.get("current_price"))
+                        ),
+                    }
+                )
+                break
+
+        daily_lows = []
+        if prior:
+            try:
+                daily = self.data_provider.get_daily_data(symbol, period="6mo")
+                if daily is not None and not daily.empty and "Low" in daily.columns:
+                    for index, value in pd.to_numeric(daily["Low"], errors="coerce").items():
+                        if pd.isna(value) or self._safe_float(value) <= 0:
+                            continue
+                        try:
+                            bar_date = pd.Timestamp(index).date()
+                        except (TypeError, ValueError):
+                            continue
+                        if earliest <= bar_date < trade_date:
+                            daily_lows.append((bar_date, self._safe_float(value)))
+            except Exception as exc:
+                self.logger.warning("Could not load prior lows for %s: %s", symbol, exc)
+
+        notional = float(getattr(self.config, "SIMULATION_NOTIONAL_PER_PICK", 1000.0))
+        comparisons = []
+        for days in self.PRIOR_RECOMMENDATION_WINDOWS:
+            window_start = trade_date - timedelta(days=days)
+            matches = [
+                item for item in prior
+                if item.get("recommended_date")
+                and window_start.isoformat() <= item["recommended_date"] < trade_date.isoformat()
+            ]
+            if not matches:
+                comparisons.append({"lookback_days": days, "recommended_before": False})
+                continue
+
+            first = matches[0]
+            recommendation_date = date.fromisoformat(first["recommended_date"])
+            low_price = self._safe_float(first.get("recommended_price"))
+            low_date = recommendation_date.isoformat() if low_price > 0 else None
+            low_source = "recommendation_quote" if low_price > 0 else None
+            for bar_date, bar_low in daily_lows:
+                if recommendation_date < bar_date < trade_date and (low_price <= 0 or bar_low < low_price):
+                    low_price = bar_low
+                    low_date = bar_date.isoformat()
+                    low_source = "completed_daily_low"
+
+            comparison = {
+                "lookback_days": days,
+                "recommended_before": True,
+                "recommendation_count": len(matches),
+                "first_recommended_at": first.get("recommended_at"),
+                "first_recommended_date": first.get("recommended_date"),
+                "first_recommended_price": round(self._safe_float(first.get("recommended_price")), 4),
+                "most_recent_recommended_date": matches[-1].get("recommended_date"),
+                "lowest_price": round(low_price, 4) if low_price > 0 else None,
+                "lowest_date": low_date,
+                "lowest_source": low_source,
+            }
+            if low_price > 0 and entry_price > 0:
+                price_gap = entry_price - low_price
+                gap_pct = price_gap / low_price * 100
+                comparison.update(
+                    {
+                        "today_entry_price": round(entry_price, 4),
+                        "price_gap_per_share": round(price_gap, 4),
+                        "price_gap_pct": round(gap_pct, 2),
+                        "missed_opportunity_dollars": round(max(0.0, notional * gap_pct / 100), 2),
+                        "extra_shares_at_low": round(
+                            max(0.0, (notional / low_price) - (notional / entry_price)), 4
+                        ),
+                        "comparison_notional": notional,
+                    }
+                )
+            comparisons.append(comparison)
+        return comparisons
 
     def _candidate_source_counts(self, candidates: List[Tuple[Dict, Dict, Dict, str]]) -> Dict[str, int]:
         counts = {}
@@ -620,6 +762,7 @@ class TradeSimulationEngine:
         pick: Dict,
         trade_date: date,
         historical: bool = False,
+        recommended_at: Optional[str] = None,
     ) -> Dict:
         symbol = str(pick.get("symbol", "")).upper()
         intraday = self.data_provider.get_intraday_data(symbol, period="5d", interval="1m")
@@ -629,6 +772,9 @@ class TradeSimulationEngine:
             return self._empty_entry_alert(symbol, "No regular-session intraday data")
 
         positions = self._entry_window_positions(regular, trade_date)
+        if recommended_at:
+            available = datetime.fromisoformat(recommended_at).astimezone(self.eastern_tz)
+            positions = [p for p in positions if regular.iloc[p]["_eastern_dt"] >= available]
         if not positions:
             return self._empty_entry_alert(symbol, "No candles inside the entry-alert window")
 
@@ -638,6 +784,8 @@ class TradeSimulationEngine:
         best = None
         for position in positions:
             candidate = self._score_entry_alert_candidate(pick, regular, position)
+            if historical and candidate.get("qualified"):
+                return candidate
             if best is None or candidate.get("entry_score", 0) > best.get("entry_score", 0):
                 best = candidate
         return best or self._empty_entry_alert(symbol, "No entry candidate could be scored")
@@ -835,7 +983,9 @@ class TradeSimulationEngine:
             "stop_loss": self._safe_float(pick.get("stop_loss")),
             "confidence": self._safe_float(pick.get("confidence")),
             "council_score": self._safe_float(pick.get("council_score")),
-            "open_source": f"intraday_dip_alert:{alert.get('candidate_source', 'recommendation')}",
+            "open_source": (
+                "historical_backfill:" if alert.get("historical") else "intraday_dip_alert:"
+            ) + alert.get('candidate_source', 'recommendation'),
             "entry_score": alert.get("entry_score"),
             "entry_reason": "; ".join(alert.get("reasons", [])),
             "entry_metrics": alert,
@@ -1354,9 +1504,41 @@ def format_entry_alert_message(scan: Dict) -> str:
         if reasons:
             lines.append(f"Why: {reasons}")
         lines.append(f"Source: {source}")
+        prior = metrics.get("prior_recommendation_opportunity") or []
+        if prior:
+            lines.append("Prior-pick hindsight (completed sessions before today):")
+            for comparison in prior:
+                days = int(comparison.get("lookback_days") or 0)
+                if not comparison.get("recommended_before"):
+                    lines.append(f"{days}d: no earlier published recommendation")
+                    continue
+                low = comparison.get("lowest_price")
+                if not low:
+                    lines.append(
+                        f"{days}d: recommended {comparison.get('first_recommended_date')}; no usable low"
+                    )
+                    continue
+                gap_pct = float(comparison.get("price_gap_pct") or 0)
+                if gap_pct > 0:
+                    opportunity = float(comparison.get("missed_opportunity_dollars") or 0)
+                    gap_per_share = float(comparison.get("price_gap_per_share") or 0)
+                    comparison_text = (
+                        f"today is ${gap_per_share:.2f}/share ({gap_pct:.2f}%) higher; "
+                        f"${comparison.get('comparison_notional', 0):.0f} hindsight gain = ${opportunity:.2f}"
+                    )
+                else:
+                    comparison_text = f"today is {abs(gap_pct):.2f}% at/below that earlier low"
+                lines.append(
+                    (
+                        f"{days}d: first pick {comparison.get('first_recommended_date')} "
+                        f"@ ${comparison.get('first_recommended_price', 0):.2f}; "
+                        f"{comparison.get('recommendation_count', 0)} published pick(s); "
+                        f"low ${float(low):.2f} on {comparison.get('lowest_date')} - {comparison_text}"
+                    )
+                )
 
     lines.append("")
-    lines.append("Confirm in the app before placing live trades.")
+    lines.append("Historical lows are hindsight, not prices the alert could guarantee. Confirm in the app.")
     return "\n".join(lines).strip()
 
 

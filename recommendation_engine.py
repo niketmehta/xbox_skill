@@ -65,7 +65,7 @@ class TopRecommendationEngine:
         universe = self._prepare_universe(symbols, universe_size)
 
         run_id = str(uuid.uuid4())
-        generated_at = datetime.now()
+        generated_at = datetime.now().astimezone()
         candidates = []
         analyses = {}
         errors = []
@@ -85,6 +85,14 @@ class TopRecommendationEngine:
         actionable = [c for c in candidates if c["actionable"]]
         ranked = sorted(actionable, key=lambda c: c["council_score"], reverse=True)
         top = self._select_sector_balanced(ranked, limit)
+        # Same analyses and recent-history baseline; only retrieval is removed.
+        # Persist both arms now so later evaluation never reconstructs past inputs.
+        shadow_candidates = [self._build_candidate(a, use_rag=False) for a in analyses.values()]
+        shadow_ranked = sorted(
+            [c for c in shadow_candidates if c and c["actionable"]],
+            key=lambda c: c["council_score"], reverse=True,
+        )
+        shadow_top = self._select_sector_balanced(shadow_ranked, limit)
         held_momentum = self._build_held_momentum_alerts(candidates)
         breakout_watch = self._build_intraday_breakout_watch(universe, analyses, candidates)
 
@@ -103,6 +111,13 @@ class TopRecommendationEngine:
                 for rank, pick in enumerate(top, start=1)
             ],
             "candidate_snapshot": self._candidate_snapshot(candidates),
+            "rag_shadow": {
+                "version": 1,
+                "description": "RAG off; same analyses, recent-history feedback and sector limits",
+                "rag_enabled": bool(self.config.COUNCIL_RAG_ENABLED),
+                "recommendations": [{**p, "rank": i} for i, p in enumerate(shadow_top, 1)],
+                "candidate_snapshot": self._candidate_snapshot(shadow_candidates),
+            },
             "held_momentum": held_momentum,
             "breakout_watch": breakout_watch,
             "errors": errors[:10],
@@ -141,7 +156,7 @@ class TopRecommendationEngine:
         leveraged_fragments = ("2X", "3X", "ULTRA", "BEAR", "BULL")
         return not any(fragment in symbol for fragment in leveraged_fragments)
 
-    def _build_candidate(self, analysis: Dict) -> Optional[Dict]:
+    def _build_candidate(self, analysis: Dict, use_rag: bool = True) -> Optional[Dict]:
         if not analysis:
             return None
 
@@ -163,7 +178,7 @@ class TopRecommendationEngine:
             symbol=symbol,
             sector=sector,
             analysis=analysis,
-        )
+        ) if use_rag else {}
         history = self._combine_feedback(recent_history, retrieved)
         objections = list(council.get("objections", []))
         thesis = list(council.get("thesis", []))

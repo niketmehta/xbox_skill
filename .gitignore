@@ -53,3 +53,5 @@ Thumbs.db
 # Trading specific
 trading_agent.log
 trading_data.db
+reports/bar_cache/
+reports/*.json

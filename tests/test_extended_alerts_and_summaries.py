@@ -10,7 +10,11 @@ from types import SimpleNamespace
 import pandas as pd
 
 from market_calendar import MarketCalendar
-from trade_simulator import TradeSimulationEngine, format_period_summary_message
+from trade_simulator import (
+    TradeSimulationEngine,
+    format_entry_alert_message,
+    format_period_summary_message,
+)
 
 
 def pick(symbol, rank=1):
@@ -98,6 +102,65 @@ class ExtendedAlertTests(unittest.TestCase):
         self.assertEqual(by_symbol["OLD"], "historical_recommendation")
         self.assertEqual(by_symbol["EXTRA"], "today_overflow")
         self.assertEqual(len(by_symbol), 3)
+
+    def test_prior_recommendation_opportunity_reports_cumulative_windows(self):
+        trade_date = date(2026, 10, 1)
+        self._save_run("recent", "2026-09-11T08:00:00-04:00", [{**pick("AAA"), "buy_zone": 100}])
+        self._save_run("middle", "2026-08-12T08:00:00-04:00", [{**pick("AAA"), "buy_zone": 90}])
+        self._save_run("old", "2026-07-13T08:00:00-04:00", [{**pick("AAA"), "buy_zone": 80}])
+        self._save_run("today", "2026-10-01T08:00:00-04:00", [{**pick("AAA"), "buy_zone": 72}])
+        self.engine.data_provider = SimpleNamespace(
+            get_daily_data=lambda symbol, period: pd.DataFrame(
+                {"Low": [70, 85, 95, 50]},
+                index=pd.to_datetime(["2026-07-20", "2026-08-20", "2026-09-15", "2026-10-01"]),
+            )
+        )
+
+        result = self.engine._prior_recommendation_opportunity("AAA", 105, trade_date)
+
+        self.assertEqual([row["lookback_days"] for row in result], [30, 60, 90])
+        self.assertEqual([row["lowest_price"] for row in result], [95, 85, 70])
+        self.assertEqual(result[0]["recommendation_count"], 1)
+        self.assertEqual(result[1]["recommendation_count"], 2)
+        self.assertEqual(result[2]["recommendation_count"], 3)
+        self.assertEqual(result[2]["missed_opportunity_dollars"], 500)
+        self.assertEqual(result[2]["lowest_date"], "2026-07-20")
+
+    def test_prior_recommendation_opportunity_excludes_unpublished_candidates(self):
+        old_candidate = pick("AAA")
+        self._save_run("old", "2026-09-11T08:00:00-04:00", [], [old_candidate])
+        self.engine.data_provider = SimpleNamespace(get_daily_data=lambda *args, **kwargs: pd.DataFrame())
+
+        result = self.engine._prior_recommendation_opportunity("AAA", 100, date(2026, 10, 1))
+
+        self.assertTrue(all(not row["recommended_before"] for row in result))
+
+    def test_dip_alert_message_shows_prior_pick_hindsight(self):
+        alert = {
+            "symbol": "AAA", "entry_price": 105, "quantity": 10, "rank": 1,
+            "exit_target": 110, "stop_loss": 95,
+            "entry_metrics": {
+                "risk_reward": 2, "candidate_source": "today_top",
+                "prior_recommendation_opportunity": [
+                    {"lookback_days": 30, "recommended_before": False},
+                    {"lookback_days": 60, "recommended_before": True,
+                     "first_recommended_date": "2026-08-12", "first_recommended_price": 90,
+                     "lowest_price": 85, "lowest_date": "2026-08-20", "price_gap_pct": 23.53,
+                     "price_gap_per_share": 20, "recommendation_count": 2,
+                     "missed_opportunity_dollars": 235.29, "comparison_notional": 1000},
+                ],
+            },
+        }
+        message = format_entry_alert_message({
+            "trade_date": "2026-10-01", "alerts": [alert], "captured": 1, "requested": 1,
+        })
+
+        self.assertIn("30d: no earlier published recommendation", message)
+        self.assertIn("60d: first pick 2026-08-12 @ $90.00", message)
+        self.assertIn("2 published pick(s)", message)
+        self.assertIn("today is $20.00/share (23.53%) higher", message)
+        self.assertIn("$1000 hindsight gain = $235.29", message)
+        self.assertIn("Historical lows are hindsight", message)
 
     def test_period_summary_aggregates_each_simulated_entry_once(self):
         rows = [

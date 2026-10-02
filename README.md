@@ -145,7 +145,7 @@ ENTRY_ALERT_STOP_BUFFER_PCT=0.35
 ENTRY_ALERT_MIN_RISK_REWARD=2.00
 ENTRY_ALERT_MIN_TARGET_UPSIDE_PCT=1.0
 ENTRY_ALERT_MAX_ALERTS_PER_SCAN=2
-ENTRY_ALERT_RECOMMENDATION_LOOKBACK_DAYS=45
+ENTRY_ALERT_RECOMMENDATION_LOOKBACK_DAYS=90
 ENTRY_ALERT_INCLUDE_OVERFLOW_CANDIDATES=true
 ENTRY_ALERT_OVERFLOW_LIMIT=20
 ENTRY_ALERT_WHATSAPP_ENABLED=true
@@ -170,10 +170,51 @@ PROFIT_TARGET_MONTHLY=2000
 - Recommendation payloads save the screened universe and a lightweight candidate snapshot for later missed-pick audits.
 - Digests include supplemental "held momentum review" and "intraday breakout watch" sections so strong existing positions or fast movers can surface even when the conservative council does not mark them as fresh top BUY picks.
 - Scheduled digest/simulation jobs run on weekdays and also check the Alpaca US equities calendar at runtime, so weekends and market holidays are skipped cleanly.
-- Intraday entry alerts scan after the opening volatility window and require at least a 1% discount to the council's original buy zone, a bounce, usable stop distance, and at least 2.00x reward/risk before sending a WhatsApp buy alert. A pullback from the session high is still reported but does not count as the required bargain. The scan includes today's top picks, recommendations from the prior 45 days, and up to 20 actionable BUY candidates that ranked below the displayed top five. Each symbol can alert only once per trading day. Alerts are simulated entries only; live orders still require manual approval unless `AUTO_TRADE_ENABLED=true`.
+- Intraday entry alerts scan after the opening volatility window and require at least a 1% discount to the council's original buy zone, a bounce, usable stop distance, and at least 2.00x reward/risk before sending a WhatsApp buy alert. A pullback from the session high is still reported but does not count as the required bargain. The scan includes today's top picks, recommendations from the prior 90 days, and up to 20 actionable BUY candidates that ranked below the displayed top five. Each alert reports whether the stock was previously published within cumulative 30/60/90-day windows, the first pick and lowest earlier price in each window, and the hindsight difference versus today's dip for the configured simulated notional. Each symbol can alert only once per trading day. Alerts are simulated entries only; live orders still require manual approval unless `AUTO_TRADE_ENABLED=true`.
 - MIDDAY/EOD simulation summaries backfill entry-alert rows from the latest recommendation run when the monitor was missed, and include all captured same-day recommendation runs so earlier picks are not hidden.
 - End-of-week and end-of-month simulated P/L summaries are sent after EOD on the final US-equities session of each period, including holiday-shortened weeks/months. Manual endpoints are `GET /api/recommendations/simulation/period/WEEK|MONTH` and `POST /api/recommendations/simulation/period/WEEK|MONTH/send-whatsapp`.
 - Backfill or inspect learning with `py -3 scripts\rebuild_council_memory.py` and `py -3 scripts\analyze_recommendation_history.py`.
+
+### Read-only exit replay and RAG comparison
+
+Run `py -3 scripts/run_simulation_replay.py --fetch` to fetch historical Alpaca
+minute bars and compare saved entries under hold-to-close, original brackets,
+1% stop/2% target, and 2% stop/3% target rules. Later runs omit `--fetch` to use
+the cache. Use `--cost-bps 10 --output reports/simulation_replay_10bps.json`
+for a higher-cost sensitivity check. Default assumptions are $10,000 cash and
+5 basis points per side. The script opens the trading database read-only and
+does not send messages, place orders, or update learning memory.
+
+Results include exclusions, per-trade exits, monthly P/L, profit factor and
+daily closed-equity drawdown (not intraday drawdown). Recommendations created
+after entry, missing bars, ambiguous timestamps and tagged historical backfills
+are excluded. Legacy recommendation timestamps are assumed to be Pacific time;
+new top-pick runs store timezone offsets. Early-close sessions are excluded.
+Minute-bar replay assumes standing orders, stop-first treatment when a candle
+touches both levels, and conservative target fills. It cannot establish the
+performance of human responses to sell alerts. IEX covers only one exchange;
+missing-data exclusions and unknown legacy backfill provenance limit conclusions.
+
+The initial May–July 2026 replay retained 117 of 176 entries. At 5 bps per side,
+hold-to-close and original brackets both returned $227.95; the original brackets
+never triggered. The 1%/2% rule returned -$122.01 and the 2%/3% rule $134.18.
+Daily closed-equity drawdown was $272.17, $183.61 and $169.61 respectively.
+At 10 bps per side, returns were $110.78, -$239.01 and $17.05. These are
+exploratory historical comparisons, not out-of-sample validation or a reason to
+change live risk settings. See `reports/simulation_replay.json` for details.
+
+Future top-pick payloads include `rag_shadow`: independently ranked RAG-off
+candidates from the same analyses, retaining recent-history feedback and sector
+limits. This captures an evaluable counterfactual without sending extra picks.
+Old snapshots cannot support an exact RAG ablation because eligibility and
+unselected candidate outcomes were not fully recorded. No RAG improvement is
+claimed from these exit simulations.
+
+Historical dip backfills now select the first qualifying candle after the
+recommendation, carry a `historical_backfill:` source, and are excluded from
+outcome learning. Open simulations reject recommendations generated after the
+entry timestamp. Existing summaries still use marked P/L; the new replay is a
+separate analysis and does not rewrite historical results.
 
 ### Trading Hours
 - **Market Hours**: 9:30 AM - 4:00 PM ET

@@ -130,7 +130,12 @@ class CouncilLearningMemory:
         if not getattr(self.config, "COUNCIL_RAG_ENABLED", True):
             return {"enabled": False, "lesson_date": trade_date, "lessons_written": 0, "lessons": []}
 
-        marked = [row for row in trades if row.get("pnl_pct") is not None]
+        marked = [
+            row for row in trades
+            if row.get("pnl_pct") is not None
+            and not str(row.get("open_source", "")).startswith("historical_backfill:")
+            and row.get("mark_source") != "entry_fallback"
+        ]
         if not marked:
             return {"enabled": True, "lesson_date": trade_date, "lessons_written": 0, "lessons": []}
 
