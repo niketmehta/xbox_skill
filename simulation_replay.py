@@ -7,10 +7,17 @@ standing protective orders, not the latency of a human responding to an alert.
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 import math
+import re
+
+
+FRACTIONAL_SECONDS = re.compile(r"(?<=:\d{2})\.(\d+)(?=[+-]\d{2}:\d{2}$|$)")
 
 
 def timestamp(value):
-    result = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    normalized = str(value).replace("Z", "+00:00")
+    # Alpaca can emit nanoseconds. Python 3.10 accepts microsecond precision.
+    normalized = FRACTIONAL_SECONDS.sub(lambda match: "." + match[1][:6].ljust(6, "0"), normalized)
+    result = datetime.fromisoformat(normalized)
     if result.tzinfo is None:
         raise ValueError("Replay requires timezone-aware timestamps")
     return result

@@ -1,6 +1,6 @@
 import unittest
 
-from simulation_replay import capital_filter, metrics, replay_exit
+from simulation_replay import capital_filter, metrics, replay_exit, timestamp
 
 
 def trade(**changes):
@@ -15,6 +15,16 @@ def bar(minute, op=100, high=101, low=99, close=100):
 
 
 class ReplayTests(unittest.TestCase):
+    def test_parse_alpaca_nanosecond_and_short_fractional_timestamps(self):
+        self.assertEqual(
+            timestamp("2026-12-08T18:28:20.754302657Z").isoformat(),
+            "2026-12-08T18:28:20.754302+00:00",
+        )
+        self.assertEqual(
+            timestamp("2026-12-08T10:28:20.03-08:00").isoformat(),
+            "2026-12-08T10:28:20.030000-08:00",
+        )
+
     def test_stop_precedes_later_recovery(self):
         bars = [bar(30, low=97), bar(31, high=106, close=106)]
         self.assertEqual(replay_exit(trade(), bars, cost_bps=0)["gross_pnl"], -20)
