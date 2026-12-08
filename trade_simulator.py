@@ -559,7 +559,7 @@ class TradeSimulationEngine:
     ) -> Dict:
         summary = self.build_eod_summary(
             trade_date=trade_date,
-            backfill_missing=self.config.SIMULATION_BACKFILL_ON_SUMMARY,
+            backfill_missing=self.config.SIMULATION_BACKFILL_ON_SUMMARY and label.upper() == "EOD",
             top_n=self.config.SIMULATION_TOP_N,
         )
         if label.upper() == "EOD" and self.config.COUNCIL_RAG_ENABLED:

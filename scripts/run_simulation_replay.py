@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import sqlite3
+from statistics import median
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,6 +48,29 @@ def fetch_day(day, symbols, cache, config):
     cache.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"feed": config.ALPACA_DATA_FEED, "symbols": sorted(symbols), "bars": bars}))
     return bars
+
+
+def summarize_entry_paths(rows):
+    groups = defaultdict(list)
+    for row in rows:
+        groups[row["horizon"], row["open_source"].split(":", 1)[0]].append(row)
+    return [
+        {
+            "horizon": horizon,
+            "entry_source": source,
+            "trades": len(group),
+            "targets_touched": sum(row["target_touched"] for row in group),
+            "stops_touched": sum(row["stop_touched"] for row in group),
+            **{
+                f"median_{field}": round(median(row[field] for row in group), 4)
+                for field in (
+                    "favorable_excursion_pct", "adverse_excursion_pct",
+                    "target_distance_pct", "stop_distance_pct",
+                )
+            },
+        }
+        for (horizon, source), group in sorted(groups.items())
+    ]
 
 
 def main():
@@ -157,6 +181,10 @@ def main():
             "June_July": metrics([r for r in accepted if r["trade_date"] >= "2026-06-01"]),
         }
     report["exclusion_counts"] = dict(Counter(r["reason"] for r in report["excluded"]))
+    report["entry_path_diagnostics"] = {
+        "basis": "Post-entry prices through session close for all replay-eligible entries before capital filtering",
+        "by_horizon_and_entry_source": summarize_entry_paths(scenarios["hold"]),
+    }
     report["market_data"] = {
         "provider": "Alpaca historical minute bars", "adjustment": "raw",
         "feeds": sorted({json.loads(p.read_text())["feed"] for p in args.cache.glob("*.json")}),

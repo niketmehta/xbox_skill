@@ -1,6 +1,7 @@
 import pandas as pd
 import numpy as np
 import requests
+from csv import DictReader
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple
 import logging
@@ -40,8 +41,9 @@ class MarketDataProvider:
     FUNDAMENTALS_CACHE_TTL = 600 # 10 minutes for fundamentals
     HISTORY_CACHE_TTL = 900      # 15 minutes for daily / weekly candles
 
-    def __init__(self):
+    def __init__(self, research_feed=None):
         self.config = Config()
+        self._research_feed = research_feed
         self.logger = logging.getLogger(__name__)
         self.eastern_tz = pytz.timezone('US/Eastern')
         self._http = requests.Session()
@@ -172,6 +174,85 @@ class MarketDataProvider:
 
     def _alpaca_symbol(self, symbol: str) -> str:
         return symbol.strip().upper().replace('-', '.')
+
+    def list_research_equities(self) -> List[str]:
+        """Intersect active broker assets with exchange-listed non-fund securities."""
+        api = self._get_alpaca_api()
+        if api is None:
+            raise RuntimeError("Alpaca credentials are required for paper research")
+        assets = api.list_assets(status="active", asset_class="us_equity")
+        stocks = set()
+        for filename, symbol_columns in (
+            ("nasdaqlisted.txt", ("Symbol",)),
+            ("otherlisted.txt", ("ACT Symbol", "CQS Symbol", "NASDAQ Symbol")),
+        ):
+            response = self._http.get(f"https://www.nasdaqtrader.com/dynamic/SymDir/{filename}", timeout=15)
+            if not response.ok:
+                raise RuntimeError(f"Nasdaq symbol directory returned HTTP {response.status_code}")
+            rows = DictReader(response.text.splitlines(), delimiter="|")
+            if not {"ETF", "Test Issue", "Security Name", *symbol_columns} <= set(rows.fieldnames or []):
+                raise RuntimeError("Nasdaq symbol directory format was not recognized")
+            for row in rows:
+                if row["ETF"] != "N" or row["Test Issue"] != "N":
+                    continue
+                description = row["Security Name"] or ""
+                if re.search(r"\b(?:ETN|exchange.traded note|preferred stock|warrants?|rights)\b",
+                             description, flags=re.IGNORECASE):
+                    continue
+                stocks.update(self._alpaca_symbol(row[col]) for col in symbol_columns if row[col])
+        return sorted({
+            asset.symbol for asset in assets
+            if asset.tradable and asset.exchange != "OTC" and self._alpaca_symbol(asset.symbol) in stocks
+        })
+
+    def _research_data(self, endpoint, params):
+        if not self.config.ALPACA_API_KEY or not self.config.ALPACA_SECRET_KEY:
+            raise RuntimeError("Alpaca credentials are required for paper research")
+        response = self._http.get(
+            f"https://data.alpaca.markets/v2/stocks/{endpoint}",
+            params={**params, "feed": self._research_feed or self.config.ALPACA_DATA_FEED},
+            headers={
+                "APCA-API-KEY-ID": self.config.ALPACA_API_KEY,
+                "APCA-API-SECRET-KEY": self.config.ALPACA_SECRET_KEY,
+            },
+            timeout=20,
+        )
+        if not response.ok:
+            raise RuntimeError(f"Alpaca {endpoint} returned HTTP {response.status_code}")
+        return response.json()
+
+    def get_research_bars(self, symbols, timeframe, start, end, adjustment="raw"):
+        """Read timestamped bars in bounded batches from a single market-data feed."""
+        results = {}
+        symbols = sorted(set(symbols))
+        for offset in range(0, len(symbols), 500):
+            params = {
+                "symbols": ",".join(symbols[offset:offset + 500]),
+                "timeframe": timeframe, "start": start.isoformat(), "end": end.isoformat(),
+                "limit": 10000, "sort": "asc", "adjustment": adjustment,
+            }
+            for _ in range(100):
+                page = self._research_data("bars", params)
+                for symbol, bars in (page.get("bars") or {}).items():
+                    results.setdefault(symbol, []).extend(bars)
+                token = page.get("next_page_token")
+                if not token:
+                    break
+                params = {**params, "page_token": token}
+            else:
+                raise RuntimeError("Alpaca research bars exceeded the pagination limit")
+        return results
+
+    def get_research_quotes(self, symbols):
+        """Batch latest bid/ask quotes with exchange timestamps."""
+        results = {}
+        symbols = sorted(set(symbols))
+        for offset in range(0, len(symbols), 500):
+            page = self._research_data("quotes/latest", {
+                "symbols": ",".join(symbols[offset:offset + 500]),
+            })
+            results.update(page.get("quotes") or {})
+        return results
 
     def _fetch_alpaca_history(self, symbol: str, period: str = '3mo', interval: str = '1d') -> pd.DataFrame:
         cached = self._history_cache_get('alpaca', symbol, period, interval)

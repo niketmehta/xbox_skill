@@ -65,7 +65,6 @@ class TopRecommendationEngine:
         universe = self._prepare_universe(symbols, universe_size)
 
         run_id = str(uuid.uuid4())
-        generated_at = datetime.now().astimezone()
         candidates = []
         analyses = {}
         errors = []
@@ -98,7 +97,7 @@ class TopRecommendationEngine:
 
         result = {
             "run_id": run_id,
-            "generated_at": generated_at.isoformat(),
+            "generated_at": datetime.now().astimezone().isoformat(),
             "horizon": horizon,
             "limit": limit,
             "universe_size": len(universe),

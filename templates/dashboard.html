@@ -352,6 +352,15 @@
         <div id="top-recommendations"><div class="loading">Run the council to generate challenged top picks</div></div>
     </div>
 
+    <section class="table-container" style="margin-top:20px;" aria-labelledby="paper-research-title">
+        <div class="card-header">
+            <span id="paper-research-title">Intraday Paper Research</span>
+            <button class="refresh-btn" onclick="refreshPaperResearch()">&#8635; Refresh</button>
+        </div>
+        <p id="paper-research-status" class="metric-label" aria-live="polite">Loading paper scans...</p>
+        <div id="paper-research-rows"></div>
+    </section>
+
         <!-- Market Movers -->
     <div class="table-container" style="margin-top:20px;">
         <div class="card-header">
@@ -398,6 +407,7 @@
 
         document.addEventListener('DOMContentLoaded', function() {
             refreshDashboard();
+            refreshPaperResearch();
             startAutoRefresh();
             initializeAutoWatchlist();
     loadNotifConfig();
@@ -408,6 +418,57 @@
 function startAutoRefresh() {
     refreshInterval = setInterval(refreshLight, 30000);
     heavyRefreshInterval = setInterval(refreshHeavy, 120000);
+}
+
+async function refreshPaperResearch() {
+    const status = document.getElementById('paper-research-status');
+    const rows = document.getElementById('paper-research-rows');
+    const names = {
+        opening_range: 'Opening range',
+        vwap_reclaim: 'VWAP reclaim',
+        breakout_baseline: 'Breakout baseline'
+    };
+    function addLine(title, description) {
+        const line = document.createElement('p');
+        line.className = 'metric';
+        const label = document.createElement('strong');
+        label.textContent = title;
+        const detail = document.createElement('span');
+        detail.className = 'metric-label';
+        detail.textContent = description;
+        line.append(label, detail);
+        rows.append(line);
+    }
+    try {
+        const response = await fetch('/api/research/intraday');
+        if (!response.ok) throw new Error('Paper scan request failed');
+        const data = await response.json();
+        rows.replaceChildren();
+        if (data.status !== 'ok') {
+            status.textContent = data.status === 'universe_ready'
+                ? 'Universe ready. Waiting for completed session bars.' : 'No recorded paper scans yet.';
+            return;
+        }
+        const observed = new Date(data.published_at).toLocaleString([], {timeZoneName: 'short'});
+        status.textContent = data.universe_size + ' symbols · ' + data.feed.toUpperCase()
+            + ' · Last scan ' + observed;
+        if (!data.signals.length) addLine('Paper signals', 'No qualifying entries this session');
+        for (const signal of data.signals.slice(0, 6)) {
+            addLine(signal.symbol + ' · ' + names[signal.strategy],
+                'Signal $' + signal.price.toFixed(2) + ' · Stop $' + signal.stop.toFixed(2)
+                    + ' · Target $' + signal.target.toFixed(2));
+        }
+        for (const mover of data.top_gainers.slice(0, 5)) {
+            const decision = mover.decisions.opening_range;
+            const explanation = decision.reasons.length
+                ? decision.reasons[0].replaceAll('_', ' ') : decision.state.replaceAll('_', ' ');
+            addLine(mover.symbol + ' +' + mover.gain_pct.toFixed(2) + '%',
+                'Opening range · ' + explanation);
+        }
+    } catch (error) {
+        status.textContent = 'Paper scan data is unavailable.';
+        rows.replaceChildren();
+    }
 }
 function stopAutoRefresh() {
     if (refreshInterval) clearInterval(refreshInterval);
@@ -431,6 +492,7 @@ async function refreshLight() {
 // Heavy refresh — market-data endpoints
 async function refreshHeavy() {
     try {
+        await refreshPaperResearch();
         await refreshWatchlist();
         // Small delay before market movers to avoid burst
         await new Promise(r => setTimeout(r, 2000));

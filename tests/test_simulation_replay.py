@@ -33,6 +33,24 @@ class ReplayTests(unittest.TestCase):
         result = replay_exit(trade(open_source="intraday_dip_alert"), [bar(30, high=106, low=97), bar(31)])
         self.assertEqual(result["reason"], "SESSION_END")
 
+    def test_entry_path_ignores_pre_entry_extremes_and_close_entry_signal_bar(self):
+        bars = [bar(30, high=110, low=95), bar(31, high=108, low=96), bar(32, high=103, low=99)]
+        entry = {
+            **trade(), "open_source": "intraday_dip_alert:today_top",
+            "entry_time": "2026-05-08T09:31:00-04:00",
+        }
+        result = replay_exit(entry, bars, "hold")
+        self.assertAlmostEqual(result["favorable_excursion_pct"], 3)
+        self.assertAlmostEqual(result["adverse_excursion_pct"], 1)
+        self.assertAlmostEqual(result["target_distance_pct"], 5)
+        self.assertAlmostEqual(result["stop_distance_pct"], 2)
+        self.assertFalse(result["target_touched"])
+        self.assertFalse(result["stop_touched"])
+
+        open_result = replay_exit({**entry, "open_source": "intraday_open"}, bars, "hold")
+        self.assertTrue(open_result["target_touched"])
+        self.assertTrue(open_result["stop_touched"])
+
     def test_costs_on_both_sides(self):
         self.assertAlmostEqual(replay_exit(trade(), [bar(30)], cost_bps=5)["net_pnl"], -1)
 

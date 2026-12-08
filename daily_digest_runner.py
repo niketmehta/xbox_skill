@@ -1,7 +1,10 @@
 import argparse
+import json
 import logging
+import threading
 import time
 from datetime import datetime
+import pytz
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -10,6 +13,8 @@ import schedule
 from config import Config
 from market_calendar import MarketCalendar
 from trading_agent import TradingAgent
+from intraday_alerts import council_session_bounds
+from intraday_paper import IntradayPaperScanner, paper_status
 from trade_simulator import (
     TradeSimulationEngine,
     format_entry_alert_message,
@@ -138,17 +143,19 @@ def monitor_entry_alerts_once(historical: bool = False) -> bool:
     config = Config()
     logger = logging.getLogger("daily_digest_runner")
 
-    if not config.ENTRY_ALERTS_ENABLED:
+    council_ok = monitor_council_alerts_once() if not historical else True
+
+    if not config.SIMULATION_ENABLED or not config.ENTRY_ALERTS_ENABLED:
         logger.info("Entry-alert monitor is disabled")
-        return True
+        return council_ok
     if not should_run_market_job("intraday entry-alert monitor"):
-        return True
+        return council_ok
 
     simulator = TradeSimulationEngine()
     window = simulator.entry_alert_window_status()
     if not historical and not window.get("is_open"):
         logger.info("Entry-alert monitor idle: %s", window.get("reason"))
-        return True
+        return council_ok
 
     result = simulator.capture_entry_alerts(
         top_n=config.SIMULATION_TOP_N,
@@ -178,7 +185,11 @@ def monitor_entry_alerts_once(historical: bool = False) -> bool:
         logger.warning("Entry-alert scan errors: %s", result.get("errors"))
 
     if result.get("captured", 0) <= 0:
-        return True
+        logger.info("Dip-entry rejections: %s", [
+            {"symbol": row.get("symbol"), "reasons": row.get("fail_reasons", [])}
+            for row in result.get("evaluated", []) if not row.get("qualified")
+        ])
+        return council_ok
 
     if config.ENTRY_ALERT_WHATSAPP_ENABLED:
         result = simulator.send_entry_alerts_whatsapp(result)
@@ -189,9 +200,20 @@ def monitor_entry_alerts_once(historical: bool = False) -> bool:
                 "Entry-alert WhatsApp failed: %s",
                 result.get("delivery", {}).get("error"),
             )
-        return sent
+        return sent and council_ok
 
-    return True
+    return council_ok
+
+
+def monitor_council_alerts_once() -> bool:
+    if not Config.INTRADAY_COUNCIL_ALERTS_ENABLED:
+        return True
+    try:
+        result = TradingAgent().monitor_intraday_council_alerts()
+        return not result.get("errors")
+    except Exception:
+        logging.getLogger("daily_digest_runner").exception("Intraday council scan failed")
+        return False
 
 
 def run_entry_alert_window() -> bool:
@@ -199,14 +221,20 @@ def run_entry_alert_window() -> bool:
     logger = logging.getLogger("daily_digest_runner")
     interval_seconds = max(1, int(config.ENTRY_ALERT_SCAN_INTERVAL_MINUTES)) * 60
     end_at = _local_datetime_for_time(config.ENTRY_ALERT_END_TIME)
+    if config.INTRADAY_COUNCIL_ALERTS_ENABLED:
+        bounds = council_session_bounds(config, MarketCalendar(), datetime.now(pytz.UTC))
+        if not bounds:
+            logger.info("No trading session for the alert window")
+            return True
+        end_at = bounds[1].astimezone().replace(tzinfo=None)
 
     if datetime.now() > end_at:
-        logger.info("Entry-alert window already ended at %s", config.ENTRY_ALERT_END_TIME)
+        logger.info("Alert window already ended at %s", end_at.isoformat())
         return True
 
     logger.info(
         "Entry-alert window monitor running until %s every %s minutes",
-        config.ENTRY_ALERT_END_TIME,
+        end_at.isoformat(),
         config.ENTRY_ALERT_SCAN_INTERVAL_MINUTES,
     )
     ok = True
@@ -237,7 +265,7 @@ def send_eod_summary_once(dry_run: bool = False, label: str = "EOD") -> bool:
     simulator = TradeSimulationEngine()
     if dry_run:
         summary = simulator.build_eod_summary(
-            backfill_missing=config.SIMULATION_BACKFILL_ON_SUMMARY,
+            backfill_missing=config.SIMULATION_BACKFILL_ON_SUMMARY and label.upper() == "EOD",
             top_n=config.SIMULATION_TOP_N,
         )
         print(format_simulation_summary_message(summary, label=label))
@@ -313,16 +341,37 @@ def send_period_summary_once(period: str, dry_run: bool = False) -> bool:
     return sent
 
 
+def scan_intraday_paper(scanner):
+    logger = logging.getLogger("daily_digest_runner")
+    try:
+        result = scanner.scan()
+        if result["status"] == "recorded":
+            logger.info("Intraday paper scan %s", result)
+        return result
+    except (RuntimeError, ValueError, OSError) as exc:
+        logger.warning("Intraday paper scan failed: %s", exc)
+        return {"status": "error", "error": str(exc)}
+
+
+def run_intraday_paper_worker(scanner, stop):
+    interval = 60 * max(1, scanner.config.INTRADAY_PAPER_SCAN_MINUTES)
+    while not stop.is_set():
+        started = time.monotonic()
+        try:
+            scan_intraday_paper(scanner)
+        except Exception:
+            logging.getLogger("daily_digest_runner").exception("Intraday paper worker will retry")
+        stop.wait(max(1, interval - (time.monotonic() - started)))
+
+
 def run_daemon():
     config = Config()
     logger = logging.getLogger("daily_digest_runner")
     schedule_weekdays(config.TOP_RECOMMENDATIONS_TIME, send_digest_once)
+    if config.INTRADAY_COUNCIL_ALERTS_ENABLED or (config.SIMULATION_ENABLED and config.ENTRY_ALERTS_ENABLED):
+        schedule.every(max(1, config.ENTRY_ALERT_SCAN_INTERVAL_MINUTES)).minutes.do(monitor_entry_alerts_once)
     if config.SIMULATION_ENABLED:
-        if config.ENTRY_ALERTS_ENABLED:
-            schedule.every(max(1, config.ENTRY_ALERT_SCAN_INTERVAL_MINUTES)).minutes.do(
-                monitor_entry_alerts_once
-            )
-        else:
+        if not config.ENTRY_ALERTS_ENABLED:
             schedule_weekdays(config.SIMULATION_OPEN_TIME, capture_open_simulation_once)
         schedule_weekdays(
             config.SIMULATION_MIDDAY_TIME,
@@ -356,9 +405,16 @@ def run_daemon():
                 config.SIMULATION_EOD_TIME,
             )
 
-    while True:
-        schedule.run_pending()
-        time.sleep(15)
+    stop = threading.Event()
+    if getattr(config, "INTRADAY_PAPER_ENABLED", False):
+        scanner = IntradayPaperScanner(config=config)
+        threading.Thread(target=run_intraday_paper_worker, args=(scanner, stop), daemon=True).start()
+    try:
+        while True:
+            schedule.run_pending()
+            time.sleep(15)
+    finally:
+        stop.set()
 
 
 def main():
@@ -373,6 +429,17 @@ def main():
         action="store_true",
         help="Capture simulated entries for the latest recommendations and exit.",
     )
+    parser.add_argument(
+        "--monitor-council-alerts",
+        action="store_true",
+        help="Scan fresh BUY/SELL council decisions and send relevant changes once.",
+    )
+    parser.add_argument("--scan-intraday-paper", action="store_true",
+                        help="Record one local-only intraday research scan.")
+    parser.add_argument("--run-intraday-paper", action="store_true",
+                        help="Run only the intraday paper worker.")
+    parser.add_argument("--intraday-paper-status", action="store_true",
+                        help="Show saved paper signals and current upside movers.")
     parser.add_argument(
         "--monitor-entry-alerts",
         action="store_true",
@@ -426,6 +493,19 @@ def main():
     args = parser.parse_args()
 
     configure_logging()
+    if args.run_intraday_paper:
+        try:
+            run_intraday_paper_worker(IntradayPaperScanner(), threading.Event())
+        except KeyboardInterrupt:
+            return
+        return
+    if args.scan_intraday_paper:
+        result = scan_intraday_paper(IntradayPaperScanner())
+        print(json.dumps(result, indent=2))
+        raise SystemExit(1 if result["status"] == "error" else 0)
+    if args.intraday_paper_status:
+        print(json.dumps(paper_status(), indent=2))
+        return
     if args.run_once:
         raise SystemExit(0 if send_digest_once() else 1)
     if args.print_open_message:
@@ -443,6 +523,8 @@ def main():
         raise SystemExit(0 if capture.get("captured", 0) > 0 else 1)
     if args.capture_open:
         raise SystemExit(0 if capture_open_simulation_once() else 1)
+    if args.monitor_council_alerts:
+        raise SystemExit(0 if monitor_council_alerts_once() else 1)
     if args.monitor_entry_alerts:
         if args.run_window:
             raise SystemExit(0 if run_entry_alert_window() else 1)

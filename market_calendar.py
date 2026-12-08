@@ -96,6 +96,15 @@ class MarketCalendar:
             self.logger.warning("Alpaca calendar unavailable for %s: %s", iso_date, exc)
             return None
 
+    def exchange_sessions(self, start: date, end: date):
+        """Read authoritative regular-session bounds for a historical range."""
+        api = self._get_alpaca_api()
+        if api is None:
+            raise RuntimeError("Alpaca credentials are required for exchange session times")
+        return [{
+            "date": str(session.date)[:10], "open": str(session.open), "close": str(session.close),
+        } for session in api.get_calendar(start=start.isoformat(), end=end.isoformat())]
+
     def _get_alpaca_api(self):
         if self._alpaca_api is not None:
             return self._alpaca_api

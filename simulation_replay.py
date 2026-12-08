@@ -51,7 +51,7 @@ def replay_exit(trade, bars, policy="bracket", cost_bps=5.0):
             break
     gross = (exit_price - entry) * quantity
     costs = (entry + exit_price) * quantity * cost_bps / 10000
-    return {
+    result = {
         "id": trade.get("id"), "symbol": trade["symbol"], "trade_date": trade["trade_date"],
         "entry_time": available.isoformat(), "exit_time": exit_bar["t"],
         "entry_value": entry * quantity, "exit_price": exit_price,
@@ -59,14 +59,29 @@ def replay_exit(trade, bars, policy="bracket", cost_bps=5.0):
         "gross_pnl": gross, "costs": costs, "net_pnl": gross - costs,
         "reason": reason, "ambiguous_bar": ambiguous,
     }
+    if policy == "hold":
+        session_high = max(float(b["h"]) for b in ordered)
+        session_low = min(float(b["l"]) for b in ordered)
+        result.update({
+            "horizon": trade.get("horizon") or "unknown",
+            "open_source": trade.get("open_source") or "unknown",
+            "favorable_excursion_pct": max(0.0, (session_high / entry - 1) * 100),
+            "adverse_excursion_pct": max(0.0, (1 - session_low / entry) * 100),
+            "target_distance_pct": (target / entry - 1) * 100,
+            "stop_distance_pct": (1 - stop / entry) * 100,
+            "target_touched": session_high >= target,
+            "stop_touched": session_low <= stop,
+        })
+    return result
 
 
-def capital_filter(rows, capital=10000.0):
+def capital_filter(rows, capital=10000.0, one_entry_per_session=False):
     """Cash-only portfolio, one position per symbol; entry costs reserve cash.
 
     Conservatively retain funds through the exit candle. No intrabar reuse.
     """
     cash, active, accepted, rejected = capital, [], [], []
+    sessions = set()
     for row in sorted(rows, key=lambda r: (timestamp(r["entry_time"]), r.get("id") or 0)):
         remaining = []
         for old in active:
@@ -75,7 +90,10 @@ def capital_filter(rows, capital=10000.0):
             else:
                 remaining.append(old)
         active = remaining
-        if any(old["symbol"] == row["symbol"] for old in active):
+        key = (row["trade_date"], row["symbol"])
+        if one_entry_per_session and key in sessions:
+            rejected.append({"id": row.get("id"), "reason": "already_traded_this_session"})
+        elif any(old["symbol"] == row["symbol"] for old in active):
             rejected.append({"id": row.get("id"), "reason": "overlapping_symbol"})
         elif row["entry_value"] + row.get("entry_cost", 0) > cash:
             rejected.append({"id": row.get("id"), "reason": "insufficient_cash"})
@@ -83,6 +101,7 @@ def capital_filter(rows, capital=10000.0):
             cash -= row["entry_value"] + row.get("entry_cost", 0)
             accepted.append(row)
             active.append(row)
+            sessions.add(key)
     return accepted, rejected
 
 

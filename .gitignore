@@ -53,5 +53,7 @@ Thumbs.db
 # Trading specific
 trading_agent.log
 trading_data.db
+intraday_paper.db-wal
+intraday_paper.db-shm
 reports/bar_cache/
 reports/*.json

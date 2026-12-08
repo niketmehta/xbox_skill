@@ -20,6 +20,7 @@ from stock_screener import StockScreener
 from notifications import NotificationService
 from recommendation_engine import TopRecommendationEngine, format_top_recommendations_message
 from trade_simulator import TradeSimulationEngine
+from intraday_alerts import IntradayCouncilAlerts
 
 
 class TradingAgent:
@@ -192,12 +193,12 @@ class TradingAgent:
                 self.config.TOP_RECOMMENDATIONS_TIME,
                 self._send_scheduled_top_recommendations
             )
+        if self.config.INTRADAY_COUNCIL_ALERTS_ENABLED or (self.config.SIMULATION_ENABLED and self.config.ENTRY_ALERTS_ENABLED):
+            schedule.every(
+                max(1, self.config.ENTRY_ALERT_SCAN_INTERVAL_MINUTES)
+            ).minutes.do(self._monitor_scheduled_entry_alerts)
         if self.config.SIMULATION_ENABLED:
-            if self.config.ENTRY_ALERTS_ENABLED:
-                schedule.every(
-                    max(1, self.config.ENTRY_ALERT_SCAN_INTERVAL_MINUTES)
-                ).minutes.do(self._monitor_scheduled_entry_alerts)
-            else:
+            if not self.config.ENTRY_ALERTS_ENABLED:
                 self._schedule_weekdays(
                     self.config.SIMULATION_OPEN_TIME,
                     self._capture_scheduled_open_simulation
@@ -458,6 +459,12 @@ class TradingAgent:
             self.logger.warning("Open simulation errors: %s", result.get("errors"))
 
     def _monitor_scheduled_entry_alerts(self):
+        try:
+            self.monitor_intraday_council_alerts()
+        except Exception:
+            self.logger.exception("Intraday council scan failed")
+        if not self.config.SIMULATION_ENABLED or not self.config.ENTRY_ALERTS_ENABLED:
+            return
         if not self._should_run_market_job("scheduled entry-alert monitor"):
             return
 
@@ -676,6 +683,9 @@ class TradingAgent:
             limit=limit,
             universe_size=len(symbols),
         )
+
+    def monitor_intraday_council_alerts(self) -> Dict:
+        return IntradayCouncilAlerts(self).scan()
 
     def get_symbol_council_recommendation(
         self,

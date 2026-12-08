@@ -11,6 +11,7 @@ import time as _time
 import logging
 
 from config import Config
+from intraday_paper import paper_status
 from trading_agent import TradingAgent
 
 # JSON encoder to handle numpy types
@@ -762,6 +763,11 @@ def analyze_symbol_all(symbol):
         return jsonify({'error': str(e)}), 500
 
 # ── Market movers ───────────────────────────────────────────────
+
+@app.route('/api/research/intraday')
+def get_intraday_paper_research():
+    return jsonify(paper_status())
+
 
 @app.route('/api/market-movers')
 def get_market_movers():

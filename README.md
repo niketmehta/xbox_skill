@@ -171,9 +171,70 @@ PROFIT_TARGET_MONTHLY=2000
 - Digests include supplemental "held momentum review" and "intraday breakout watch" sections so strong existing positions or fast movers can surface even when the conservative council does not mark them as fresh top BUY picks.
 - Scheduled digest/simulation jobs run on weekdays and also check the Alpaca US equities calendar at runtime, so weekends and market holidays are skipped cleanly.
 - Intraday entry alerts scan after the opening volatility window and require at least a 1% discount to the council's original buy zone, a bounce, usable stop distance, and at least 2.00x reward/risk before sending a WhatsApp buy alert. A pullback from the session high is still reported but does not count as the required bargain. The scan includes today's top picks, recommendations from the prior 90 days, and up to 20 actionable BUY candidates that ranked below the displayed top five. Each alert reports whether the stock was previously published within cumulative 30/60/90-day windows, the first pick and lowest earlier price in each window, and the hindsight difference versus today's dip for the configured simulated notional. Each symbol can alert only once per trading day. Alerts are simulated entries only; live orders still require manual approval unless `AUTO_TRADE_ENABLED=true`.
-- MIDDAY/EOD simulation summaries backfill entry-alert rows from the latest recommendation run when the monitor was missed, and include all captured same-day recommendation runs so earlier picks are not hidden.
+- Simulation summaries include all captured same-day recommendation runs so earlier picks are not hidden. EOD summaries can backfill entry-alert rows when the monitor was missed.
+- Recurring council alerts (`INTRADAY_COUNCIL_ALERTS_ENABLED=true`) refresh BUY/SELL decisions every 10 minutes, including after 9 a.m. Pacific, until 15 minutes before the exchange session closes (normally 12:45 p.m. Pacific). They scan held positions, previously alerted stocks, latest picks, manual watchlist, and a refreshed universe of up to 30 stocks; held and previously alerted stocks remain included even if that exceeds the limit. Alerts require council approval, at least 60% confidence, 1.5x reward/risk, and minute bars no older than five minutes. BUY alerts retain the council's eligibility checks; SELL alerts label held exits versus unheld bearish watches. A direction change can alert immediately; a repeat in the same direction requires both a 60-minute cooldown and a 2% price move. Successful deliveries are persisted across restarts, independently of simulated entries. Each scan sends at most five alerts, prioritizing SELLs, and logs rejection reasons. `py -3 daily_digest_runner.py --monitor-council-alerts` runs one scan; existing `--monitor-entry-alerts` jobs also run this scan. Restart an existing daemon to load these changes, or schedule that one-shot command every 10 minutes through the session.
+- MIDDAY summaries no longer backfill missing entries, so a 9 a.m. summary cannot consume later live alert opportunities. EOD summaries retain historical backfill. Council alerts never place orders.
 - End-of-week and end-of-month simulated P/L summaries are sent after EOD on the final US-equities session of each period, including holiday-shortened weeks/months. Manual endpoints are `GET /api/recommendations/simulation/period/WEEK|MONTH` and `POST /api/recommendations/simulation/period/WEEK|MONTH/send-whatsapp`.
 - Backfill or inspect learning with `py -3 scripts\rebuild_council_memory.py` and `py -3 scripts\analyze_recommendation_history.py`.
+
+### Intraday paper research
+
+The digest daemon collects paper scans independently every three minutes by
+default. It prepares the session universe before the open when possible. You can
+also run only the research worker, record one scan, or inspect recent results.
+
+```powershell
+py -3 daily_digest_runner.py --run-intraday-paper
+py -3 daily_digest_runner.py --scan-intraday-paper
+py -3 daily_digest_runner.py --intraday-paper-status
+```
+
+The dashboard's **Intraday Paper Research** card and
+`GET /api/research/intraday` show recent paper signals and explain why leaders
+were filtered. The worker stores its observations in `intraday_paper.db`. It
+uses market-data and calendar reads and records simulated decisions locally.
+
+- The scanner ranks roughly 300 exchange-listed stocks by median prior dollar
+  volume. The Nasdaq listing directory flags ETFs, and market and sector ETFs
+  are added as benchmarks. The universe is frozen for the session.
+- Three independent portfolios compare a relative-volume and relative-strength
+  opening-range breakout, a VWAP reclaim after a pullback, and a simple
+  opening-range breakout. They share data-quality filters, cash, risk budgets,
+  and time limits. The enriched rules use a sector ETF when a stored sector is
+  available. Unmapped stocks still receive the market comparison.
+- Completed minute bars, bid/ask spread, market and sector strength, ranks, and
+  rejection reasons are saved with each scan. The latest scan and the broader
+  after-close coverage audit distinguish missed, late, rejected, and
+  rank-limited movers. Out-of-universe names use daily close gains. Their
+  intraday opportunity timestamps are unknown.
+- The paper replay uses the next available minute open after the modeled alert
+  delay, with a narrow fill window. It sizes whole shares by cash and risk, limits
+  repeat entries, and reports incomplete data separately. Cost floors are 5
+  and 10 basis points per side. The model uses the observed half-spread plus
+  slippage when that exceeds the floor.
+
+```powershell
+py -3 scripts/evaluate_trading_research.py intraday --output reports/intraday_research.json
+# Choose the cutoff before reviewing results from the holdout period.
+py -3 scripts/evaluate_trading_research.py intraday --holdout-start YYYY-MM-DD --output reports/intraday_research.json
+py -3 scripts/evaluate_trading_research.py weekly --output reports/weekly_council_evaluation.json
+```
+
+Intraday evaluation replays stored decisions and reports net expectancy,
+daily closed-equity drawdown, timing, timely fills, and P/L relative to the
+simple breakout. Historical trade caches omit much of the universe and lack
+contemporaneous quotes, so the intraday comparison starts with the new scans.
+Set `INTRADAY_PAPER_DATA_FEED=sip` if the account has real-time SIP access.
+The default inherits the configured feed, usually IEX. IEX spreads and volumes
+describe one exchange and can materially change qualification. The feed is
+fixed once a session starts.
+
+The weekly evaluator uses the first eligible exchange open after a saved
+recommendation and follows the original bracket for five sessions. It compares
+RAG-on and RAG-off picks for dates with saved paired rankings. Earlier records
+without those rankings are only eligible for the original-council evaluation.
+This weekly evaluation and the existing same-day mark summaries answer
+different questions.
 
 ### Read-only exit replay and RAG comparison
 
@@ -189,7 +250,11 @@ Results include exclusions, per-trade exits, monthly P/L, profit factor and
 daily closed-equity drawdown (not intraday drawdown). Recommendations created
 after entry, missing bars, ambiguous timestamps and tagged historical backfills
 are excluded. Legacy recommendation timestamps are assumed to be Pacific time;
-new top-pick runs store timezone offsets. Early-close sessions are excluded.
+new top-pick runs timestamp the finished analysis and store timezone offsets.
+The entry-path diagnostics compare median post-entry upside and downside with
+the original target and stop distances by horizon and entry source. They measure
+touches through the close before applying capital limits.
+Early-close sessions are excluded.
 Minute-bar replay assumes standing orders, stop-first treatment when a candle
 touches both levels, and conservative target fills. It cannot establish the
 performance of human responses to sell alerts. IEX covers only one exchange;
