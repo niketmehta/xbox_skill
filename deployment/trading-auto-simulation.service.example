@@ -1,0 +1,18 @@
+[Unit]
+Description=Weekly and monthly automatic trading using the local simulated ledger
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=trader
+WorkingDirectory=/home/trader/xbox_skill
+Environment=PYTHONUNBUFFERED=1
+Environment=AUTO_TRADE_ENABLED=true
+Environment=BROKER_EXECUTION_ENABLED=false
+Environment=OPENCLAW_ENABLED=false
+ExecStart=/home/trader/xbox_skill/.venv/bin/python trading_agent.py --local-auto-trading
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -134,6 +134,21 @@ class PortfolioManager:
             self.logger.warning("Broker not connected – simulation mode")
 
         self._load_positions()
+        if not self.config.BROKER_EXECUTION_ENABLED:
+            self._restore_simulated_balances()
+
+    def _restore_simulated_balances(self):
+        today = datetime.now().date().isoformat()
+        with sqlite3.connect(self.db_path) as conn:
+            self.total_pnl, self.daily_pnl = conn.execute(
+                """SELECT coalesce(sum(pnl), 0),
+                          coalesce(sum(CASE WHEN substr(exit_time, 1, 10) = ? THEN pnl END), 0)
+                   FROM trades WHERE status = 'CLOSED'""",
+                (today,),
+            ).fetchone()
+        committed_cash = sum(abs(position.quantity) * position.entry_price
+                             for position in self.positions.values())
+        self.cash_balance = self.config.MAX_PORTFOLIO_VALUE + self.total_pnl - committed_cash
 
     # ── Broker sync ─────────────────────────────────────────────────
 

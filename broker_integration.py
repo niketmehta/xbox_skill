@@ -12,6 +12,10 @@ class AlpacaBroker:
     def __init__(self):
         self.config = Config()
         self.logger = logging.getLogger(__name__)
+        self.api = None
+        if not self.config.BROKER_EXECUTION_ENABLED:
+            self.logger.info("Broker execution disabled by configuration")
+            return
         
         try:
             # Initialize Alpaca API

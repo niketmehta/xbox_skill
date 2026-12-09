@@ -10,6 +10,7 @@ class Config:
     ALPACA_SECRET_KEY = os.getenv('ALPACA_SECRET_KEY', '')
     ALPACA_BASE_URL = os.getenv('ALPACA_BASE_URL', 'https://paper-api.alpaca.markets')
     ALPACA_DATA_FEED = os.getenv('ALPACA_DATA_FEED', 'iex')
+    BROKER_EXECUTION_ENABLED = os.getenv('BROKER_EXECUTION_ENABLED', 'true').lower() == 'true'
     STOOQ_API_KEY = os.getenv('STOOQ_API_KEY', '')
     
     # OpenClaw WhatsApp delivery

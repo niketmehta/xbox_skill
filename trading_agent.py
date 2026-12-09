@@ -3,6 +3,7 @@ Trading agent orchestrator for swing (WEEK) and position (MONTH) trading.
 No day-trading logic — positions are held overnight.
 """
 
+import argparse
 import logging
 import time
 import schedule
@@ -181,13 +182,31 @@ class TradingAgent:
 
     # ── Agent lifecycle ─────────────────────────────────────────────
 
-    def start(self):
+    def start(self, schedule_alerts: bool = True):
         self.is_running = True
         self.logger.info("Starting Trading Agent (swing/position mode)...")
 
         self._schedule_weekdays("06:00", self._daily_startup)
         self._schedule_weekdays("16:30", self._daily_review)
         schedule.every().hour.do(self._hourly_portfolio_snapshot)
+        if schedule_alerts:
+            self._schedule_alert_jobs()
+
+        try:
+            while self.is_running:
+                self._check_market_status()
+                if self.is_market_hours:
+                    self._trading_loop()
+                schedule.run_pending()
+                time.sleep(10)
+        except KeyboardInterrupt:
+            self.logger.info("Trading Agent stopped by user")
+        except Exception as e:
+            self.logger.error(f"Trading Agent error: {e}")
+        finally:
+            self.stop()
+
+    def _schedule_alert_jobs(self):
         if self.config.TOP_RECOMMENDATIONS_ENABLED:
             self._schedule_weekdays(
                 self.config.TOP_RECOMMENDATIONS_TIME,
@@ -211,20 +230,6 @@ class TradingAgent:
                 self.config.SIMULATION_EOD_TIME,
                 self._send_scheduled_simulation_summary
             )
-
-        try:
-            while self.is_running:
-                self._check_market_status()
-                if self.is_market_hours:
-                    self._trading_loop()
-                schedule.run_pending()
-                time.sleep(10)
-        except KeyboardInterrupt:
-            self.logger.info("Trading Agent stopped by user")
-        except Exception as e:
-            self.logger.error(f"Trading Agent error: {e}")
-        finally:
-            self.stop()
 
     def stop(self):
         self.is_running = False
@@ -264,9 +269,8 @@ class TradingAgent:
 
             if self.portfolio_manager.should_liquidate_for_risk():
                 self.portfolio_manager.liquidate_all_positions("Risk management")
-                self.notifications.notify_risk_alert(
-                    "All positions liquidated due to risk limits"
-                )
+                if self.notifications.is_enabled():
+                    self.notifications.notify_risk_alert("All positions liquidated due to risk limits")
                 return
 
             if self.auto_watchlist_enabled:
@@ -306,10 +310,11 @@ class TradingAgent:
                                 self.logger.info(
                                     f"{symbol} [{horizon}]: {action} @ {confidence:.1f}% confidence"
                                 )
-                                self.notifications.notify_signal(
-                                    symbol, action, confidence,
-                                    analysis.get('current_price', 0), horizon
-                                )
+                                if self.notifications.is_enabled():
+                                    self.notifications.notify_signal(
+                                        symbol, action, confidence,
+                                        analysis.get('current_price', 0), horizon
+                                    )
                 except Exception as e:
                     self.logger.error(f"Error analysing {symbol}: {e}")
 
@@ -371,9 +376,10 @@ class TradingAgent:
                                 f"Executed BUY: {symbol} x{quantity} "
                                 f"@ ${current_price:.2f} [{horizon}]"
                             )
-                            self.notifications.notify_trade_opened(
-                                symbol, 'BUY', quantity, current_price, horizon
-                            )
+                            if self.notifications.is_enabled():
+                                self.notifications.notify_trade_opened(
+                                    symbol, 'BUY', quantity, current_price, horizon
+                                )
 
                     # Skip rest of horizons once a position is opened for this symbol
                     if symbol in self.portfolio_manager.positions:
@@ -724,9 +730,19 @@ class TradingAgent:
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Run the weekly/monthly trading agent.")
+    parser.add_argument("--local-auto-trading", action="store_true",
+                        help="Run automatic entries on the local simulated ledger.")
+    args = parser.parse_args()
+    if args.local_auto_trading and (not Config.AUTO_TRADE_ENABLED or Config.BROKER_EXECUTION_ENABLED):
+        parser.error("Local auto-trading requires AUTO_TRADE_ENABLED=true and BROKER_EXECUTION_ENABLED=false")
     agent = TradingAgent()
+    if args.local_auto_trading:
+        agent.notifications.enable_openclaw(False)
+        agent.portfolio_manager.notifications = None
+        agent.logger.info("Local simulated auto-trading enabled")
     try:
-        agent.start()
+        agent.start(schedule_alerts=not args.local_auto_trading)
     except KeyboardInterrupt:
         print("\nShutting down trading agent...")
         agent.stop()
