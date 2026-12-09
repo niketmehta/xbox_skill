@@ -31,7 +31,7 @@ class TradingAgent:
     and WhatsApp notifications.
     """
 
-    def __init__(self):
+    def __init__(self, portfolio_db_path=None):
         self.config = Config()
         self.logger = self._setup_logging()
 
@@ -40,7 +40,9 @@ class TradingAgent:
         self.data_provider = MarketDataProvider()
         self.trading_strategy = TradingStrategy(self.data_provider)
         self.notifications = NotificationService()
-        self.portfolio_manager = PortfolioManager(self.data_provider, notifications=self.notifications)
+        self.portfolio_manager = PortfolioManager(
+            self.data_provider, notifications=self.notifications, db_path=portfolio_db_path,
+        )
         self.stock_screener = StockScreener(self.data_provider)
         self.recommendation_engine = TopRecommendationEngine(
             self.trading_strategy,
@@ -736,7 +738,7 @@ def main():
     args = parser.parse_args()
     if args.local_auto_trading and (not Config.AUTO_TRADE_ENABLED or Config.BROKER_EXECUTION_ENABLED):
         parser.error("Local auto-trading requires AUTO_TRADE_ENABLED=true and BROKER_EXECUTION_ENABLED=false")
-    agent = TradingAgent()
+    agent = TradingAgent(portfolio_db_path="auto_simulation.db" if args.local_auto_trading else None)
     if args.local_auto_trading:
         agent.notifications.enable_openclaw(False)
         agent.portfolio_manager.notifications = None

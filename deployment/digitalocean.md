@@ -131,8 +131,8 @@ http://127.0.0.1:5001
 To run the weekly and monthly agent with automatic entries in the local
 simulated ledger, install the optional auto-simulation service. The service
 sets broker execution off explicitly and uses the existing market-data
-configuration. Leave the dashboard's interactive agent stopped while the
-service runs so a single process manages the simulated positions.
+configuration. Its positions and cash are tracked in `auto_simulation.db`,
+with the starting cash from `MAX_PORTFOLIO_VALUE`.
 
 ```bash
 sudo install -m 644 deployment/trading-auto-simulation.service.example /etc/systemd/system/trading-auto-simulation.service

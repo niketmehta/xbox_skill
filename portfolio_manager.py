@@ -102,7 +102,7 @@ class PortfolioManager:
     (WEEK / MONTH), and automatic expiry-based liquidation.
     """
 
-    def __init__(self, data_provider: MarketDataProvider, notifications=None):
+    def __init__(self, data_provider: MarketDataProvider, notifications=None, db_path=None):
         self.data_provider = data_provider
         self.config = Config()
         self.logger = logging.getLogger(__name__)
@@ -122,7 +122,7 @@ class PortfolioManager:
         self.winning_streak = 0
 
         # Database
-        self.db_path = Path("trading_data.db")
+        self.db_path = Path(db_path or "trading_data.db")
         self._init_database()
 
         # Broker

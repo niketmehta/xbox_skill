@@ -34,6 +34,7 @@ class LocalAutoTradingTests(unittest.TestCase):
              patch.object(trading_agent, "TradingAgent") as agent, \
              patch("sys.argv", ["trading_agent.py", "--local-auto-trading"]):
             trading_agent.main()
+        agent.assert_called_once_with(portfolio_db_path="auto_simulation.db")
         agent.return_value.start.assert_called_once_with(schedule_alerts=False)
         agent.return_value.notifications.enable_openclaw.assert_called_once_with(False)
         self.assertIsNone(agent.return_value.portfolio_manager.notifications)
