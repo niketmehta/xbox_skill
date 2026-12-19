@@ -22,6 +22,7 @@ from notifications import NotificationService
 from recommendation_engine import TopRecommendationEngine, format_top_recommendations_message
 from trade_simulator import TradeSimulationEngine
 from intraday_alerts import IntradayCouncilAlerts
+from swing_runner import campaign_has_started
 
 
 class TradingAgent:
@@ -209,6 +210,9 @@ class TradingAgent:
             self.stop()
 
     def _schedule_alert_jobs(self):
+        if self.config.SWING_CAMPAIGN_ENABLED:
+            schedule.every(max(15, self.config.SWING_CAMPAIGN_SCAN_SECONDS)).seconds.do(
+                self.monitor_swing_campaign)
         if self.config.TOP_RECOMMENDATIONS_ENABLED:
             self._schedule_weekdays(
                 self.config.TOP_RECOMMENDATIONS_TIME,
@@ -218,7 +222,7 @@ class TradingAgent:
             schedule.every(
                 max(1, self.config.ENTRY_ALERT_SCAN_INTERVAL_MINUTES)
             ).minutes.do(self._monitor_scheduled_entry_alerts)
-        if self.config.SIMULATION_ENABLED:
+        if self.config.SIMULATION_ENABLED or self.config.SWING_CAMPAIGN_ENABLED:
             if not self.config.ENTRY_ALERTS_ENABLED:
                 self._schedule_weekdays(
                     self.config.SIMULATION_OPEN_TIME,
@@ -267,9 +271,10 @@ class TradingAgent:
 
         try:
             self.portfolio_manager.update_positions()
-            self.portfolio_manager.check_stop_loss_take_profit()
+            if self.config.AUTO_TRADE_ENABLED:
+                self.portfolio_manager.check_stop_loss_take_profit()
 
-            if self.portfolio_manager.should_liquidate_for_risk():
+            if self.config.AUTO_TRADE_ENABLED and self.portfolio_manager.should_liquidate_for_risk():
                 self.portfolio_manager.liquidate_all_positions("Risk management")
                 if self.notifications.is_enabled():
                     self.notifications.notify_risk_alert("All positions liquidated due to risk limits")
@@ -312,7 +317,7 @@ class TradingAgent:
                                 self.logger.info(
                                     f"{symbol} [{horizon}]: {action} @ {confidence:.1f}% confidence"
                                 )
-                                if self.notifications.is_enabled():
+                                if self.notifications.is_enabled() and not campaign_has_started(self.config):
                                     self.notifications.notify_signal(
                                         symbol, action, confidence,
                                         analysis.get('current_price', 0), horizon
@@ -434,6 +439,8 @@ class TradingAgent:
             self.portfolio_manager.save_portfolio_snapshot()
 
     def _send_scheduled_top_recommendations(self):
+        if campaign_has_started(self.config):
+            return
         if not self._should_run_market_job("scheduled trading council digest"):
             return
 
@@ -451,6 +458,8 @@ class TradingAgent:
             )
 
     def _capture_scheduled_open_simulation(self):
+        if campaign_has_started(self.config):
+            return
         if not self._should_run_market_job("scheduled open simulation capture"):
             return
 
@@ -467,6 +476,8 @@ class TradingAgent:
             self.logger.warning("Open simulation errors: %s", result.get("errors"))
 
     def _monitor_scheduled_entry_alerts(self):
+        if campaign_has_started(self.config):
+            return
         try:
             self.monitor_intraday_council_alerts()
         except Exception:
@@ -505,6 +516,9 @@ class TradingAgent:
                 )
 
     def _send_scheduled_simulation_summary(self):
+        if self.config.SWING_CAMPAIGN_ENABLED and self.market_calendar.today_eastern().isoformat() >= self.config.SWING_CAMPAIGN_START_DATE:
+            from daily_digest_runner import send_eod_summary_once
+            return send_eod_summary_once(label='EOD')
         if not self._should_run_market_job("scheduled end-of-day simulation summary"):
             return
 
@@ -532,6 +546,9 @@ class TradingAgent:
                     )
 
     def _send_scheduled_midday_simulation_summary(self):
+        if self.config.SWING_CAMPAIGN_ENABLED and self.market_calendar.today_eastern().isoformat() >= self.config.SWING_CAMPAIGN_START_DATE:
+            from daily_digest_runner import send_campaign_summary_once
+            return send_campaign_summary_once(label='MIDDAY')
         if not self._should_run_market_job("scheduled midday simulation summary"):
             return
 
@@ -694,6 +711,12 @@ class TradingAgent:
 
     def monitor_intraday_council_alerts(self) -> Dict:
         return IntradayCouncilAlerts(self).scan()
+
+    def monitor_swing_campaign(self) -> Dict:
+        from swing_runner import SwingCampaignMonitor
+        if not hasattr(self, '_swing_campaign_monitor'):
+            self._swing_campaign_monitor = SwingCampaignMonitor(config=self.config)
+        return self._swing_campaign_monitor.scan(refresh_research=True)
 
     def get_symbol_council_recommendation(
         self,

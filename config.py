@@ -34,6 +34,24 @@ class Config:
     # Live execution is opt-in. The default flow produces alerts and simulations only.
     AUTO_TRADE_ENABLED = os.getenv('AUTO_TRADE_ENABLED', 'false').lower() == 'true'
 
+    # Independent, cash-funded swing paper portfolio. Never routes broker orders.
+    SWING_CAMPAIGN_ENABLED = os.getenv('SWING_CAMPAIGN_ENABLED', 'true').lower() == 'true'
+    SWING_CAMPAIGN_DB_PATH = os.getenv('SWING_CAMPAIGN_DB_PATH', 'swing_campaign.db')
+    SWING_CAMPAIGN_START_DATE = os.getenv('SWING_CAMPAIGN_START_DATE', '2026-12-21')
+    SWING_CAMPAIGN_CAPITAL = float(os.getenv('SWING_CAMPAIGN_CAPITAL', '25000'))
+    SWING_CAMPAIGN_RESERVE_PCT = float(os.getenv('SWING_CAMPAIGN_RESERVE_PCT', '0.20'))
+    SWING_CAMPAIGN_MAX_POSITION = float(os.getenv('SWING_CAMPAIGN_MAX_POSITION', '2500'))
+    SWING_CAMPAIGN_MAX_POSITIONS = int(os.getenv('SWING_CAMPAIGN_MAX_POSITIONS', '20'))
+    SWING_CAMPAIGN_RISK_PER_TRADE_PCT = float(os.getenv('SWING_CAMPAIGN_RISK_PER_TRADE_PCT', '0.0025'))
+    SWING_CAMPAIGN_MAX_OPEN_RISK_PCT = float(os.getenv('SWING_CAMPAIGN_MAX_OPEN_RISK_PCT', '0.02'))
+    SWING_CAMPAIGN_SECTOR_CAP_PCT = float(os.getenv('SWING_CAMPAIGN_SECTOR_CAP_PCT', '0.25'))
+    SWING_CAMPAIGN_MAX_DRAWDOWN_PCT = float(os.getenv('SWING_CAMPAIGN_MAX_DRAWDOWN_PCT', '0.05'))
+    SWING_CAMPAIGN_COST_BPS = float(os.getenv('SWING_CAMPAIGN_COST_BPS', '5'))
+    SWING_CAMPAIGN_MAX_DATA_AGE_MINUTES = int(os.getenv('SWING_CAMPAIGN_MAX_DATA_AGE_MINUTES', '5'))
+    SWING_CAMPAIGN_CANDIDATE_LIMIT = int(os.getenv('SWING_CAMPAIGN_CANDIDATE_LIMIT', '30'))
+    SWING_CAMPAIGN_SCAN_SECONDS = int(os.getenv('SWING_CAMPAIGN_SCAN_SECONDS', '60'))
+    SWING_CAMPAIGN_RESEARCH_MINUTES = int(os.getenv('SWING_CAMPAIGN_RESEARCH_MINUTES', '60'))
+
     # Local intraday paper research, independent of broker execution.
     INTRADAY_PAPER_ENABLED = os.getenv('INTRADAY_PAPER_ENABLED', 'true').lower() == 'true'
     INTRADAY_PAPER_SCAN_MINUTES = int(os.getenv('INTRADAY_PAPER_SCAN_MINUTES', '3'))

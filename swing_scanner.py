@@ -1,0 +1,264 @@
+"""Fresh-data adapter for the isolated, long-only swing paper campaign."""
+
+import json
+import logging
+import math
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timezone
+
+import pandas as pd
+
+
+class SwingCampaignScanner:
+    """Read council research and market data; never submit orders or messages."""
+
+    def __init__(self, agent, clock=None):
+        self.agent = agent
+        self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.logger = logging.getLogger(__name__)
+        self.last_scan = {}
+        self._expected_day = None
+        self._session = None
+
+    @staticmethod
+    def _utc(value):
+        stamp = pd.Timestamp(value)
+        if pd.isna(stamp):
+            raise ValueError("missing timestamp")
+        return stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
+
+    @staticmethod
+    def _number(value, default=0):
+        try:
+            number = float(value)
+            return number if math.isfinite(number) else default
+        except (TypeError, ValueError):
+            return default
+
+    def _daily(self, symbol, now):
+        raw = self.agent.data_provider.get_daily_data(symbol, period="1y")
+        if raw is None or raw.empty:
+            raise ValueError("daily data unavailable")
+        frame = raw.copy()
+        # Daily candles are session-date labels. Use only prior sessions, even
+        # after today's close, to avoid ever consuming a partially cached bar.
+        session_day = now.tz_convert("America/New_York").date()
+        dates = pd.Index([pd.Timestamp(value).date() for value in frame.index])
+        frame.index = dates
+        frame = frame.loc[frame.index < session_day]
+        frame = frame[~frame.index.duplicated(keep="last")].sort_index()
+        columns = ["High", "Low", "Close", "Volume"]
+        frame = frame[columns].apply(pd.to_numeric, errors="coerce")
+        frame = frame.replace([float("inf"), -float("inf")], float("nan")).dropna()
+        frame = frame.loc[(frame[["High", "Low", "Close"]] > 0).all(axis=1)
+                          & (frame["High"] >= frame["Low"])
+                          & (frame["Close"] >= frame["Low"])
+                          & (frame["Close"] <= frame["High"])
+                          & (frame["Volume"] >= 0)]
+        if len(frame) < 200:
+            raise ValueError("fewer than 200 completed valid daily bars")
+        if self._expected_day is None:
+            check = pd.Timestamp(session_day) - pd.Timedelta(days=1)
+            for _ in range(10):
+                if self.agent.market_calendar.get_session(check.date()).get("is_trading_day"):
+                    self._expected_day = check.date()
+                    break
+                check -= pd.Timedelta(days=1)
+        if self._expected_day is None or frame.index[-1] != self._expected_day:
+            raise ValueError("daily data does not include the last completed exchange session")
+        close = frame["Close"]
+        previous = close.shift(1)
+        true_range = pd.concat([
+            frame["High"] - frame["Low"],
+            (frame["High"] - previous).abs(),
+            (frame["Low"] - previous).abs(),
+        ], axis=1).max(axis=1)
+        frame["atr"] = true_range.rolling(14).mean()
+        frame["sma50"] = close.rolling(50).mean()
+        frame["sma200"] = close.rolling(200).mean()
+        frame["ema20"] = close.ewm(span=20, adjust=False).mean()
+        return frame
+
+    def _fresh_observation(self, symbol, now):
+        raw = self.agent.data_provider.get_intraday_data(symbol, period="5d", interval="1m")
+        if raw is None or raw.empty:
+            raise ValueError("minute data unavailable")
+        frame = raw.copy()
+        frame.index = pd.DatetimeIndex([self._utc(value) for value in frame.index])
+        frame = frame[~frame.index.duplicated(keep="last")].sort_index()
+        if self._session is None:
+            day = now.tz_convert("America/New_York").date()
+            session = self.agent.market_calendar.get_session(day)
+            if not session.get("is_trading_day") or not session.get("open") or not session.get("close"):
+                raise ValueError("confirmed exchange session hours unavailable")
+            bounds = [pd.Timestamp(str(day) + " " + str(pd.Timestamp(str(session[key])).time()))
+                      .tz_localize("America/New_York").tz_convert("UTC") for key in ("open", "close")]
+            self._session = bounds
+        opened, closed = self._session
+        frame = frame.loc[(frame.index >= opened)
+                          & (frame.index + pd.Timedelta(minutes=1) <= closed)]
+        # Provider timestamps identify minute starts; the close is available
+        # only one minute later. Exclude the active minute and all future bars.
+        frame = frame.loc[frame.index + pd.Timedelta(minutes=1) <= now]
+        if frame.empty:
+            raise ValueError("no completed minute bar")
+        completed_at = frame.index[-1] + pd.Timedelta(minutes=1)
+        if now - completed_at > pd.Timedelta(minutes=5):
+            raise ValueError("minute data older than five minutes")
+        price = self._number(frame.iloc[-1].get("Close"))
+        if price <= 0:
+            raise ValueError("invalid minute price")
+        previous_price = self._number(frame.iloc[-2].get("Close")) if len(frame) >= 2 else None
+        return {"price": price, "observed_at": completed_at.isoformat(),
+                "thesis_exit": False, "reason": "Fresh completed minute close"}, previous_price
+
+    def _latest_candidates(self, now):
+        """Use one latest eligible same-day council run, never historical fills."""
+        day = now.tz_convert("America/New_York").date()
+        eligible_runs = []
+        with closing(sqlite3.connect(self.agent.recommendation_engine.db_path)) as conn:
+            rows = conn.execute(
+                "SELECT generated_at, payload_json FROM recommendation_runs "
+                "WHERE substr(generated_at, 1, 10) IN (?, ?)",
+                (day.isoformat(), now.date().isoformat()),
+            ).fetchall()
+        for generated_at, raw_payload in rows:
+            try:
+                generated = self._utc(generated_at)
+                if generated > now or generated.tz_convert("America/New_York").date() != day:
+                    continue
+                payload = json.loads(raw_payload)
+                if not isinstance(payload, dict):
+                    continue
+                eligible_runs.append((generated, payload))
+            except (TypeError, ValueError):
+                continue
+        if not eligible_runs:
+            return []
+        generated, payload = max(eligible_runs, key=lambda item: item[0])
+        by_symbol = {}
+        picks = list(payload.get("recommendations") or []) + list(payload.get("candidate_snapshot") or [])
+        for pick in picks:
+            if not isinstance(pick, dict):
+                continue
+            symbol = str(pick.get("symbol") or "").strip().upper()
+            if (not symbol or not pick.get("actionable")
+                    or str(pick.get("action") or "").upper() != "BUY"
+                    or self._number(pick.get("confidence")) < 60):
+                continue
+            candidate = {**pick, "symbol": symbol, "generated_at": generated.isoformat()}
+            if (symbol not in by_symbol or self._number(candidate.get("council_score"))
+                    > self._number(by_symbol[symbol].get("council_score"))):
+                by_symbol[symbol] = candidate
+        limit = max(0, int(getattr(self.agent.config, "SWING_CAMPAIGN_CANDIDATE_LIMIT", 30)))
+        return sorted(by_symbol.values(), key=lambda pick: self._number(pick.get("council_score")),
+                      reverse=True)[:limit]
+
+    def _entry(self, pick, daily, benchmark, observation, previous_price):
+        last = daily.iloc[-1]
+        price = observation["price"]
+        if self._utc(observation["observed_at"]) < self._utc(pick["generated_at"]):
+            return None, "fresh price predates the council recommendation"
+        if not last["Close"] > last["sma50"] > last["sma200"]:
+            return None, "daily trend does not confirm an uptrend"
+        matched = pd.concat([daily["Close"].rename("stock"),
+                             benchmark["Close"].rename("market")], axis=1).dropna()
+        if len(matched) < 64:
+            return None, "insufficient aligned relative-strength history"
+        returns = matched.iloc[-1] / matched.iloc[-64] - 1
+        if returns["stock"] <= returns["market"]:
+            return None, "63-session return does not exceed SPY"
+        if (daily["Close"] * daily["Volume"]).tail(20).median() < 5_000_000:
+            return None, "median 20-session dollar volume below $5 million"
+        high = daily["High"].tail(20).max()
+        breakout = (previous_price is not None and previous_price <= high < price <= high * 1.01)
+        pullback = abs(price / last["ema20"] - 1) <= .01 and price > last["Close"]
+        if not (breakout or pullback):
+            return None, "no fresh breakout or constructive pullback"
+        distance = max(2 * last["atr"], .02 * price)
+        if not math.isfinite(distance) or distance <= 0 or distance / price > .08:
+            return None, "initial stop exceeds 8% or has invalid distance"
+        strategy = "momentum_breakout" if breakout else "trend_pullback"
+        return {
+            "symbol": pick["symbol"], "sector": str(pick.get("sector") or "Unknown"),
+            "entry_price": price, "stop_loss": price - distance,
+            "target_price": price + 2.5 * distance, "strategy": strategy,
+            "generated_at": pick["generated_at"], "observed_at": observation["observed_at"],
+            "confidence": self._number(pick.get("confidence")),
+            "council_score": self._number(pick.get("council_score")),
+            "reason": "Confirmed trend, relative strength, liquidity and " + strategy.replace("_", " "),
+        }, None
+
+    def scan(self, now=None, allow_entries=True):
+        fixed_time = now is not None
+        now = self._utc(now if fixed_time else self.clock())
+        observations, candidates, daily_cache, previous_prices = {}, [], {}, {}
+        self._expected_day, self._session = None, None
+        self.last_scan = {"observation_errors": {}, "entry_rejections": {}, "benchmark": "unavailable"}
+        status = self.agent.swing_campaign.status(now=now.to_pydatetime())
+        if (status.get("status") == "scheduled" or not status.get("enabled", True)
+                or not getattr(self.agent.config, "SWING_CAMPAIGN_ENABLED", True)):
+            return status
+        positions = status.get("positions") or []
+        held = list(positions) if isinstance(positions, dict) else [row["symbol"] for row in positions]
+
+        def observe(symbol):
+            if symbol in observations:
+                return observations[symbol]
+            try:
+                observation, previous_prices[symbol] = self._fresh_observation(symbol, now)
+            except Exception as exc:
+                self.last_scan["observation_errors"][symbol] = str(exc)
+                return None
+            observations[symbol] = observation
+            try:
+                daily = daily_cache[symbol] = self._daily(symbol, now)
+                observation["atr"] = float(daily.iloc[-1]["atr"])
+                if symbol in held and (daily.iloc[-1]["Close"] < daily.iloc[-1]["sma50"]
+                                       and daily.iloc[-1]["sma50"] < daily.iloc[-6]["sma50"]):
+                    observation.update(thesis_exit=True,
+                                       reason="Completed daily close below a declining 50-session average")
+            except Exception as exc:
+                # Hard stop/target observations survive unavailable daily data.
+                self.last_scan["observation_errors"][symbol] = str(exc)
+            return observation
+
+        # Held positions always precede benchmark reads and entry research.
+        for symbol in dict.fromkeys(held):
+            observe(symbol)
+        start_date = status.get("start_date", getattr(self.agent.config, "SWING_CAMPAIGN_START_DATE", "2026-12-21"))
+        if allow_entries and now.tz_convert("America/New_York").date().isoformat() >= start_date:
+            try:
+                benchmark = self._daily("SPY", now)
+                regime_ok = benchmark.iloc[-1]["Close"] > benchmark.iloc[-1]["sma200"]
+                self.last_scan["benchmark"] = "uptrend" if regime_ok else "entries paused: SPY below SMA200"
+                picks = self._latest_candidates(now) if regime_ok else []
+            except Exception as exc:
+                self.last_scan["benchmark"] = str(exc)
+                picks = []
+            for pick in picks:
+                symbol = pick["symbol"]
+                if symbol in held:
+                    continue
+                try:
+                    observation = observe(symbol)
+                    if observation is None or symbol not in daily_cache:
+                        continue
+                    candidate, rejection = self._entry(pick, daily_cache[symbol], benchmark,
+                                                       observation, previous_prices[symbol])
+                    if candidate:
+                        candidates.append(candidate)
+                    else:
+                        self.last_scan["entry_rejections"][symbol] = rejection
+                except Exception as exc:
+                    self.last_scan["entry_rejections"][symbol] = str(exc)
+        # HTTP and calendar reads can take minutes. The ledger must judge data
+        # freshness at commit time, not at the beginning of a slow scan. An
+        # explicitly supplied time remains fixed for deterministic replay/tests.
+        committed_at = now if fixed_time else self._utc(self.clock())
+        if self._session is not None and not self._session[0] <= committed_at < self._session[1]:
+            candidates, observations = [], {}
+            self.last_scan["deferred_outside_session"] = True
+        return self.agent.swing_campaign.process_scan(candidates, observations,
+                                                       now=committed_at.to_pydatetime())

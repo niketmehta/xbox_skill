@@ -245,9 +245,23 @@
         <span id="regime-mult" class="regime-value">--</span>
     </div>
 
+    <div class="card" style="margin-bottom:20px;">
+        <div class="card-header">Swing Paper Portfolio &middot; $25,000 fresh capital</div>
+        <p class="metric-label">Goal: $100,000 by December 31, 2027. Risk limits still apply.</p>
+        <p id="campaign-status" class="metric-label">Loading portfolio...</p>
+        <div id="campaign-metrics" class="returns-grid"></div>
+        <p class="metric-label">Hold until the target, stop or trend fails. New buys pause at 5% drawdown. No closing-bell liquidation.</p>
+        <div style="overflow-x:auto;">
+            <table><thead><tr><th>Stock</th><th>Shares</th><th>Entry</th><th>Last mark</th><th>Stop</th><th>Target</th><th>Open P/L</th></tr></thead>
+            <tbody id="campaign-positions"></tbody></table>
+        </div>
+        <p class="metric-label">Recent sell signals</p>
+        <div id="campaign-sells"></div>
+    </div>
+
     <!-- Returns by Window -->
     <div class="card" style="margin-bottom:20px;">
-        <div class="card-header"><span class="card-header-icon">&#128200;</span> Returns Overview</div>
+        <div class="card-header"><span class="card-header-icon">&#128200;</span> Legacy Portfolio Returns</div>
         <div class="returns-grid" id="returns-grid">
             <div class="loading">Loading returns...</div>
         </div>
@@ -260,11 +274,11 @@
             <div id="agent-status"><div class="loading">Loading...</div></div>
         </div>
         <div class="card">
-            <div class="card-header"><span class="card-header-icon">&#128176;</span> Portfolio Summary</div>
+            <div class="card-header"><span class="card-header-icon">&#128176;</span> Legacy Portfolio Summary</div>
             <div id="portfolio-summary"><div class="loading">Loading...</div></div>
         </div>
         <div class="card">
-            <div class="card-header"><span class="card-header-icon">&#128202;</span> Performance</div>
+            <div class="card-header"><span class="card-header-icon">&#128202;</span> Legacy Performance</div>
             <div id="performance-metrics"><div class="loading">Loading...</div></div>
         </div>
         <div class="card">
@@ -276,7 +290,7 @@
     <!-- Current Positions -->
     <div class="table-container">
         <div class="card-header">
-            <span class="card-header-icon">&#128188;</span> Current Positions
+            <span class="card-header-icon">&#128188;</span> Legacy Positions
             <button class="refresh-btn" onclick="refreshPositions()">&#8635; Refresh</button>
         </div>
         <div id="positions-table"><div class="loading">Loading positions...</div></div>
@@ -479,6 +493,7 @@ function stopAutoRefresh() {
 async function refreshLight() {
     try {
         await Promise.all([
+            refreshCampaign(),
             refreshStatus(),
             refreshPortfolio(),
             refreshPerformance(),
@@ -505,6 +520,7 @@ async function refreshHeavy() {
             try {
                 // Do cheap calls first
                 await Promise.all([
+                    refreshCampaign(),
             refreshReturns(),
                     refreshStatus(),
                     refreshPortfolio(),
@@ -521,6 +537,59 @@ async function refreshHeavy() {
 }
 
 // ── Returns by window ──────────────────────────────────────
+async function refreshCampaign() {
+    const status = document.getElementById('campaign-status');
+    const money = value => Number(value || 0).toLocaleString('en-US', {style:'currency', currency:'USD'});
+    function line(container, values) {
+        const row = document.createElement('tr');
+        for (const value of values) {
+            const cell = document.createElement('td');
+            cell.textContent = value;
+            row.append(cell);
+        }
+        container.append(row);
+    }
+    try {
+        const response = await fetch('/api/campaign');
+        if (!response.ok) throw new Error('Portfolio unavailable');
+        const data = await response.json();
+        status.textContent = String(data.status).toUpperCase() + ' · Starts ' + data.start_date
+            + ' · Last observed marks; simulation only'
+            + (data.pause_reason ? ' · ' + data.pause_reason : '');
+        const metrics = document.getElementById('campaign-metrics');
+        metrics.replaceChildren();
+        for (const [name, value] of [
+            ['Equity', money(data.equity)], ['Cash', money(data.cash)],
+            ['Realized P/L', money(data.realized_pnl)], ['Open P/L', money(data.unrealized_pnl)],
+            ['Total return', Number(data.return_pct).toFixed(2) + '%'],
+            ['Drawdown', Number(data.drawdown_pct).toFixed(2) + '%']]) {
+            const item = document.createElement('div');
+            item.className = 'metric';
+            item.textContent = name + ': ' + value;
+            metrics.append(item);
+        }
+        const positions = document.getElementById('campaign-positions');
+        positions.replaceChildren();
+        for (const p of data.positions || []) {
+            line(positions, [p.symbol, p.quantity, money(p.entry_price), money(p.last_price) + (p.mark_stale ? ' (stale)' : ''),
+                money(p.stop_loss), money(p.target_price), money(p.unrealized_pnl)]);
+        }
+        if (!data.positions.length) line(positions, ['No open positions']);
+        const sells = document.getElementById('campaign-sells');
+        sells.replaceChildren();
+        for (const signal of (data.sell_signals || []).slice(-10).reverse()) {
+            const item = document.createElement('p');
+            item.className = 'metric';
+            item.textContent = 'SELL ' + signal.symbol + ' · ' + signal.quantity + ' shares · '
+                + money(signal.fill_price) + ' · ' + signal.reason + ' · ' + signal.triggered_at;
+            sells.append(item);
+        }
+        if (!(data.sell_signals || []).length) sells.textContent = 'No sell signals yet.';
+    } catch (error) {
+        status.textContent = 'Paper portfolio unavailable. Check the monitor logs.';
+    }
+}
+
 async function refreshReturns() {
     try {
         const resp = await fetch('/api/returns');

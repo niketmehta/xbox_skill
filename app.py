@@ -13,6 +13,7 @@ import logging
 from config import Config
 from intraday_paper import paper_status
 from trading_agent import TradingAgent
+from swing_runner import campaign_status, SwingCampaignMonitor
 
 # JSON encoder to handle numpy types
 class NumpyJSONEncoder(json.JSONEncoder):
@@ -763,6 +764,23 @@ def analyze_symbol_all(symbol):
         return jsonify({'error': str(e)}), 500
 
 # ── Market movers ───────────────────────────────────────────────
+
+@app.route('/api/campaign')
+def get_swing_campaign():
+    try:
+        return jsonify(convert_numpy_types(campaign_status()))
+    except (ValueError, OSError) as exc:
+        return jsonify({'error': str(exc)}), 400
+
+
+@app.route('/api/campaign/scan', methods=['POST'])
+def scan_swing_campaign():
+    # Paper ledger only. The dashboard/API call does not send messages.
+    try:
+        return jsonify(convert_numpy_types(SwingCampaignMonitor().scan(deliver=False)))
+    except (ValueError, OSError) as exc:
+        return jsonify({'error': str(exc)}), 400
+
 
 @app.route('/api/research/intraday')
 def get_intraday_paper_research():

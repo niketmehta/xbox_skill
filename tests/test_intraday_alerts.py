@@ -148,6 +148,7 @@ class IntradayAlertsTests(unittest.TestCase):
 
     def test_council_runs_with_simulation_disabled_in_existing_command(self):
         self.config.SIMULATION_ENABLED = False
+        self.config.SWING_CAMPAIGN_ENABLED = False
         with patch.object(daily_digest_runner, 'Config', return_value=self.config), \
              patch.object(daily_digest_runner, 'monitor_council_alerts_once', return_value=True) as council, \
              patch.object(daily_digest_runner, 'TradeSimulationEngine') as simulator:
@@ -157,6 +158,8 @@ class IntradayAlertsTests(unittest.TestCase):
 
     def test_daemon_registers_council_when_simulation_disabled(self):
         self.config.SIMULATION_ENABLED = False
+        self.config.SWING_CAMPAIGN_ENABLED = False
+        self.config.INTRADAY_PAPER_ENABLED = False
         with patch.object(daily_digest_runner, 'Config', return_value=self.config), \
              patch.object(daily_digest_runner, 'schedule_weekdays'), \
              patch.object(daily_digest_runner.schedule, 'every') as every, \

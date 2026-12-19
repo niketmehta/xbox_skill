@@ -15,6 +15,7 @@ from market_calendar import MarketCalendar
 from trading_agent import TradingAgent
 from intraday_alerts import council_session_bounds
 from intraday_paper import IntradayPaperScanner, paper_status
+from swing_runner import SwingCampaignMonitor, campaign_status, campaign_has_started, format_campaign_summary
 from trade_simulator import (
     TradeSimulationEngine,
     format_entry_alert_message,
@@ -74,6 +75,9 @@ def schedule_weekdays(run_time: str, job_func, *args, **kwargs):
 def send_digest_once() -> bool:
     config = Config()
     logger = logging.getLogger("daily_digest_runner")
+    if campaign_has_started(config):
+        logger.info('Funded campaign signals replace the legacy unfunded picks digest')
+        return True
 
     if not config.TOP_RECOMMENDATIONS_ENABLED:
         logger.warning("Top recommendations digest is disabled")
@@ -102,6 +106,8 @@ def send_digest_once() -> bool:
 def capture_open_simulation_once() -> bool:
     config = Config()
     logger = logging.getLogger("daily_digest_runner")
+    if campaign_has_started(config):
+        return True
 
     if not config.SIMULATION_ENABLED:
         logger.warning("Recommendation simulation is disabled")
@@ -142,6 +148,9 @@ def capture_open_simulation_once() -> bool:
 def monitor_entry_alerts_once(historical: bool = False) -> bool:
     config = Config()
     logger = logging.getLogger("daily_digest_runner")
+    if campaign_has_started(config) and not historical:
+        # The independent minute worker owns funded campaign alerts.
+        return True
 
     council_ok = monitor_council_alerts_once() if not historical else True
 
@@ -206,6 +215,8 @@ def monitor_entry_alerts_once(historical: bool = False) -> bool:
 
 
 def monitor_council_alerts_once() -> bool:
+    if campaign_has_started():
+        return True
     if not Config.INTRADAY_COUNCIL_ALERTS_ENABLED:
         return True
     try:
@@ -255,6 +266,17 @@ def _local_datetime_for_time(value: str) -> datetime:
 def send_eod_summary_once(dry_run: bool = False, label: str = "EOD") -> bool:
     config = Config()
     logger = logging.getLogger("daily_digest_runner")
+
+    if campaign_has_started(config):
+        sent = send_campaign_summary_once(dry_run=dry_run, label=label)
+        if label.upper() == 'EOD' and config.PERIOD_SUMMARIES_ENABLED:
+            calendar = MarketCalendar()
+            today = calendar.today_eastern()
+            if calendar.is_last_trading_day_of_week(today):
+                sent = send_period_summary_once('WEEK', dry_run=dry_run) and sent
+            if calendar.is_last_trading_day_of_month(today):
+                sent = send_period_summary_once('MONTH', dry_run=dry_run) and sent
+        return sent
 
     if not config.SIMULATION_ENABLED:
         logger.warning("Recommendation simulation is disabled")
@@ -313,6 +335,8 @@ def send_eod_summary_once(dry_run: bool = False, label: str = "EOD") -> bool:
 def send_period_summary_once(period: str, dry_run: bool = False) -> bool:
     config = Config()
     logger = logging.getLogger("daily_digest_runner")
+    if campaign_has_started(config):
+        return send_campaign_summary_once(dry_run=dry_run, label=period.upper() + ' SNAPSHOT (since inception)')
     if not config.SIMULATION_ENABLED or not config.PERIOD_SUMMARIES_ENABLED:
         logger.info("Period summaries are disabled")
         return True
@@ -339,6 +363,28 @@ def send_period_summary_once(period: str, dry_run: bool = False) -> bool:
             summary.get("delivery", {}).get("error"),
         )
     return sent
+
+
+def send_campaign_summary_once(dry_run=False, label='EOD'):
+    from notifications import NotificationService
+    body = label + '\n' + format_campaign_summary(campaign_status())
+    if dry_run:
+        print(body)
+        return True
+    if not should_run_market_job('campaign summary'):
+        return True
+    return NotificationService().send_openclaw_whatsapp(body)
+
+
+def run_swing_campaign_worker(monitor, stop):
+    interval = max(15, monitor.config.SWING_CAMPAIGN_SCAN_SECONDS)
+    while not stop.is_set():
+        started = time.monotonic()
+        try:
+            monitor.scan(refresh_research=True)
+        except Exception:
+            logging.getLogger('daily_digest_runner').exception('Swing campaign monitor will retry')
+        stop.wait(max(1, interval - (time.monotonic() - started)))
 
 
 def scan_intraday_paper(scanner):
@@ -370,7 +416,7 @@ def run_daemon():
     schedule_weekdays(config.TOP_RECOMMENDATIONS_TIME, send_digest_once)
     if config.INTRADAY_COUNCIL_ALERTS_ENABLED or (config.SIMULATION_ENABLED and config.ENTRY_ALERTS_ENABLED):
         schedule.every(max(1, config.ENTRY_ALERT_SCAN_INTERVAL_MINUTES)).minutes.do(monitor_entry_alerts_once)
-    if config.SIMULATION_ENABLED:
+    if config.SIMULATION_ENABLED or config.SWING_CAMPAIGN_ENABLED:
         if not config.ENTRY_ALERTS_ENABLED:
             schedule_weekdays(config.SIMULATION_OPEN_TIME, capture_open_simulation_once)
         schedule_weekdays(
@@ -406,6 +452,9 @@ def run_daemon():
             )
 
     stop = threading.Event()
+    if config.SWING_CAMPAIGN_ENABLED:
+        monitor = SwingCampaignMonitor(config=config)
+        threading.Thread(target=run_swing_campaign_worker, args=(monitor, stop), daemon=True).start()
     if getattr(config, "INTRADAY_PAPER_ENABLED", False):
         scanner = IntradayPaperScanner(config=config)
         threading.Thread(target=run_intraday_paper_worker, args=(scanner, stop), daemon=True).start()
@@ -440,6 +489,12 @@ def main():
                         help="Run only the intraday paper worker.")
     parser.add_argument("--intraday-paper-status", action="store_true",
                         help="Show saved paper signals and current upside movers.")
+    parser.add_argument('--swing-campaign-status', action='store_true',
+                        help='Show the independent swing paper portfolio without market-data calls.')
+    parser.add_argument('--scan-swing-campaign', action='store_true',
+                        help='Scan held exits and new paper entries once; --dry-run suppresses delivery.')
+    parser.add_argument('--run-swing-campaign', action='store_true',
+                        help='Run only the paper portfolio monitor; never connects a broker for execution.')
     parser.add_argument(
         "--monitor-entry-alerts",
         action="store_true",
@@ -493,6 +548,18 @@ def main():
     args = parser.parse_args()
 
     configure_logging()
+    if args.swing_campaign_status:
+        print(json.dumps(campaign_status(), indent=2))
+        return
+    if args.scan_swing_campaign:
+        print(json.dumps(SwingCampaignMonitor().scan(deliver=not args.dry_run), indent=2))
+        return
+    if args.run_swing_campaign:
+        try:
+            run_swing_campaign_worker(SwingCampaignMonitor(), threading.Event())
+        except KeyboardInterrupt:
+            return
+        return
     if args.run_intraday_paper:
         try:
             run_intraday_paper_worker(IntradayPaperScanner(), threading.Event())

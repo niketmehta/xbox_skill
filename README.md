@@ -1,6 +1,49 @@
 # 🤖 Day Trading Agent
 
-An automated day trading system that analyzes real-time market data, recommends stocks to buy and sell, and manages positions with strict risk controls. The agent is designed for same-day liquidation to avoid overnight exposure.
+An equities research and paper trading system with explicit entry, target, stop and sell signals. The swing paper portfolio holds positions overnight until an exit rule triggers.
+
+## Swing paper portfolio
+
+The independent campaign starts Monday, December 21, 2026 with $25,000. It
+preserves historical research in its existing databases and keeps its own
+cash, positions and realized/unrealized P/L in
+`swing_campaign.db`. The dashboard shows this portfolio separately from legacy
+positions and returns. No campaign operation submits a brokerage order.
+
+The initial policy caps each position at $2,500, keeps at least $5,000 cash,
+budgets at most $62.50 stop risk per trade and $500 across open positions, and
+pauses purchases at 5% drawdown or a $1,250 loss from initial capital. Stops,
+targets, and completed-daily trend failure produce persistent SELL events.
+There is no EOD or age-based liquidation. See the
+[research and operating plan](reports/2027-trading-plan.md) for entry rules,
+sources, accounting assumptions, and limitations.
+
+The goal is $100,000 by December 31, 2027: a 300% gain from the starting capital.
+This is an aspiration, not a forecast or a reason to relax the 5% loss pause.
+The current swing rules remain the baseline. More frequent $10-profit trades
+need a separate comparison of all wins, losses and trading costs before they
+can justify changing the portfolio's strategy.
+
+```powershell
+py -3 daily_digest_runner.py --swing-campaign-status
+py -3 daily_digest_runner.py --run-swing-campaign
+```
+
+For an existing untouched ledger initialized with the previous January date,
+run `py -3 scripts/reschedule_swing_campaign.py --start-date 2026-12-21`
+before restarting. This records an explicit date change and refuses any ledger
+with trades, signals or changed balances; it cannot reset past results. Match
+`SWING_CAMPAIGN_START_DATE=2026-12-21` in any existing environment override.
+
+Restart the existing digest daemon after updating it; it includes a separate
+campaign monitoring worker and background hourly candidate research. The
+standalone worker above also refreshes research. A one-shot
+`--scan-swing-campaign --dry-run` uses available saved research, updates only
+the paper ledger and suppresses message delivery. Exact exchange hours and
+fresh minute data are required; no scan reconstructs missed historical fills.
+WhatsApp signals require the existing OpenClaw connection to be enabled.
+From the campaign start, scheduled funded campaign signals and cumulative
+portfolio snapshots replace unfunded legacy picks and same-day profit messages.
 
 ## 🌟 Features
 
@@ -285,7 +328,7 @@ separate analysis and does not rewrite historical results.
 ### Trading Hours
 - **Market Hours**: 9:30 AM - 4:00 PM ET
 - **Extended Hours**: 4:00 AM - 8:00 PM ET
-- **Auto Liquidation**: 15 minutes before market close (3:45 PM ET)
+- **Swing Campaign Exits**: Stop, target or trend failure; positions remain open at the close
 
 ## 🎯 Trading Strategies
 

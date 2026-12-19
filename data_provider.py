@@ -40,6 +40,7 @@ class MarketDataProvider:
     VIX_CACHE_TTL = 300          # 5 minutes for VIX / market regime
     FUNDAMENTALS_CACHE_TTL = 600 # 10 minutes for fundamentals
     HISTORY_CACHE_TTL = 900      # 15 minutes for daily / weekly candles
+    MINUTE_HISTORY_CACHE_TTL = 30  # Held-position exits need fresh minute closes.
 
     def __init__(self, research_feed=None):
         self.config = Config()
@@ -113,7 +114,8 @@ class MarketDataProvider:
     def _history_cache_get(self, source: str, symbol: str, period: str, interval: str) -> Optional[pd.DataFrame]:
         key = (source, symbol.upper(), period, interval)
         cached = self._history_cache.get(key)
-        if cached and self._cache_valid(cached.get('ts'), self.HISTORY_CACHE_TTL):
+        ttl = self.MINUTE_HISTORY_CACHE_TTL if interval.lower().endswith('m') else self.HISTORY_CACHE_TTL
+        if cached and self._cache_valid(cached.get('ts'), ttl):
             return cached.get('data')
         return None
 
