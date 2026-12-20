@@ -16,6 +16,13 @@ from typing import Dict, List, Optional, Tuple
 
 from config import Config
 from council_memory import CouncilLearningMemory
+from trade_presentation import (
+    RISK_REWARD_SCALE,
+    format_reward_risk,
+    format_target_timeframe,
+    reward_risk_score,
+    target_timeframe,
+)
 
 
 class TopRecommendationEngine:
@@ -238,6 +245,10 @@ class TopRecommendationEngine:
             "confidence": confidence,
             "council_score": council_score,
             "risk_reward": risk_reward,
+            "risk_reward_score": reward_risk_score(risk_reward),
+            "risk_reward_label": format_reward_risk(risk_reward),
+            "risk_reward_scale": dict(RISK_REWARD_SCALE),
+            "target_timeframe": target_timeframe(horizon),
             "position_size": position_size,
             "risk_level": risk.get("level", "MEDIUM"),
             "risk_factors": risk.get("factors", []),
@@ -544,6 +555,10 @@ class TopRecommendationEngine:
                     "council_score": candidate.get("council_score"),
                     "confidence": candidate.get("confidence"),
                     "risk_reward": candidate.get("risk_reward"),
+                    "risk_reward_score": candidate.get("risk_reward_score"),
+                    "risk_reward_label": candidate.get("risk_reward_label"),
+                    "risk_reward_scale": candidate.get("risk_reward_scale"),
+                    "target_timeframe": candidate.get("target_timeframe"),
                     "current_price": candidate.get("current_price"),
                     "buy_zone": candidate.get("buy_zone"),
                     "exit_price": candidate.get("exit_price"),
@@ -775,6 +790,11 @@ class TopRecommendationEngine:
                 "stop_loss": c.get("stop_loss"),
                 "exit_price": c.get("exit_price"),
                 "risk_reward": c.get("risk_reward"),
+                "risk_reward_score": c.get("risk_reward_score"),
+                "risk_reward_label": c.get("risk_reward_label"),
+                "risk_reward_scale": c.get("risk_reward_scale"),
+                "target_timeframe": c.get("target_timeframe"),
+                "horizon": c.get("horizon"),
                 "thesis": c.get("thesis", [])[:2],
                 "objections": c.get("objections", [])[:2],
                 "note": "Already held; consider add/hold/trail-stop review.",
@@ -918,11 +938,13 @@ def format_symbol_recommendation_message(result: Dict) -> str:
     ]
     if model_action == "SELL":
         lines.append(
-            f"Downside target ${target:.2f} | protective stop ${stop:.2f} | reward/risk {risk_reward:.2f}x"
+            f"Downside target ${target:.2f} | {format_target_timeframe(result.get('target_timeframe') or horizon)} | "
+            f"protective stop ${stop:.2f} | {format_reward_risk(risk_reward)}"
         )
     else:
         lines.append(
-            f"Target ${target:.2f} | stop ${stop:.2f} | reward/risk {risk_reward:.2f}x"
+            f"Target ${target:.2f} | {format_target_timeframe(result.get('target_timeframe') or horizon)} | "
+            f"stop ${stop:.2f} | {format_reward_risk(risk_reward)}"
         )
     lines.append(f"Council: {approvals} approve, {challenges} challenge")
 
@@ -956,7 +978,8 @@ def format_top_recommendations_message(result: Dict) -> str:
             f"{pick.get('symbol')} "
             f"buy ${pick.get('buy_zone', 0):.2f} "
             f"exit ${pick.get('exit_price', 0):.2f} "
-            f"stop ${pick.get('stop_loss', 0):.2f}"
+            f"[{format_target_timeframe(pick.get('target_timeframe') or pick.get('horizon', horizon))}] "
+            f"stop ${pick.get('stop_loss', 0):.2f} | {format_reward_risk(pick.get('risk_reward'))}"
         )
         for pick in picks
     )
@@ -967,7 +990,8 @@ def format_top_recommendations_message(result: Dict) -> str:
             f"amt ${pick.get('position_size', 0):.0f} | "
             f"buy ${pick.get('buy_zone', 0):.2f} "
             f"| exit ${pick.get('exit_price', 0):.2f} "
-            f"stop ${pick.get('stop_loss', 0):.2f}"
+            f"[{format_target_timeframe(pick.get('target_timeframe') or pick.get('horizon', horizon))}] "
+            f"stop ${pick.get('stop_loss', 0):.2f} | {format_reward_risk(pick.get('risk_reward'))}"
         )
         for pick in picks
     ]
@@ -1012,7 +1036,8 @@ def format_top_recommendations_message(result: Dict) -> str:
                     ),
                     (
                         f"Exit: ${item.get('exit_price', 0):.2f} | "
-                        f"Trail/stop: ${item.get('stop_loss', 0):.2f}"
+                        f"{format_target_timeframe(item.get('target_timeframe') or item.get('horizon', horizon))} | "
+                        f"Trail/stop: ${item.get('stop_loss', 0):.2f} | {format_reward_risk(item.get('risk_reward'))}"
                     ),
                 ]
             )

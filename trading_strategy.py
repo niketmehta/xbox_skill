@@ -19,6 +19,7 @@ from typing import Dict, List, Optional, Tuple
 import logging
 from data_provider import MarketDataProvider
 from config import Config
+from trade_presentation import trade_presentation
 
 
 class TradingStrategy:
@@ -853,6 +854,7 @@ class TradingStrategy:
             'position_size': recommended_size,
             'stop_loss': stop_loss_price,
             'take_profit': take_profit_price,
+            **trade_presentation(current_price, stop_loss_price, take_profit_price, horizon, atr),
             'risk_level': risk_assessment.get('level', 'MEDIUM'),
             'max_risk_amount': recommended_size * hp['stop_loss_pct'],
             'horizon': horizon,

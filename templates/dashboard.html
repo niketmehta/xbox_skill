@@ -251,12 +251,31 @@
         <p id="campaign-status" class="metric-label">Loading portfolio...</p>
         <div id="campaign-metrics" class="returns-grid"></div>
         <p class="metric-label">Hold until the target, stop or trend fails. New buys pause at 5% drawdown. No closing-bell liquidation.</p>
+        <p class="metric-label">R/R score: 1 is lowest, 10 highest; 2R = 4/10, 2.5R = 5/10, 5R+ = 10/10. Higher reward/risk is not a probability of success. Target windows count from entry. Swing campaign positions are reviewed when the window passes; they do not automatically expire.</p>
         <div style="overflow-x:auto;">
-            <table><thead><tr><th>Stock</th><th>Shares</th><th>Entry</th><th>Last mark</th><th>Stop</th><th>Target</th><th>Open P/L</th></tr></thead>
+            <table><thead><tr><th>Stock</th><th>Shares</th><th>Entry</th><th>Last mark</th><th>Stop</th><th>Target</th><th>R/R score</th><th>Target window</th><th>Open P/L</th></tr></thead>
             <tbody id="campaign-positions"></tbody></table>
         </div>
         <p class="metric-label">Recent sell signals</p>
         <div id="campaign-sells"></div>
+    </div>
+
+    <div class="card" style="margin-bottom:20px;">
+        <div class="card-header">Dividend Stock Paper Portfolio &middot; Additional $25,000</div>
+        <p id="dividend-status" class="metric-label">Loading dividend plan...</p>
+        <div id="dividend-metrics" class="returns-grid"></div>
+        <p class="metric-label">A $1,000 monthly goal requires 48% annual cash yield before tax. Yield scenarios are arithmetic examples. Monthly averages differ from actual payments; share sales and return of capital do not establish sustainable dividend income.</p>
+        <div style="overflow-x:auto;">
+            <table><thead><tr><th>Annual yield scenario</th><th>Monthly average on $25,000</th><th>Capital for $1,000/month</th></tr></thead>
+                <tbody id="dividend-scenarios"></tbody></table>
+            <table><thead><tr><th>Candidate</th><th>Sector</th><th>Target weight</th><th>Budget including costs</th><th>Status</th></tr></thead>
+                <tbody id="dividend-plan"></tbody></table>
+        </div>
+        <p class="metric-label">Initial weights: 10% per stock. Whole shares and costs leave residual cash. Approved paper allocations use fresh regular-session prices; regular dividends, supplemental payments and cash receipts remain separate.</p>
+        <div style="overflow-x:auto;">
+            <table><thead><tr><th>Declared dividend</th><th>Ex-date</th><th>Pay date</th><th>Per share</th><th>Eligible shares</th><th>Cash if eligible</th><th>Status</th></tr></thead>
+                <tbody id="dividend-calendar"></tbody></table>
+        </div>
     </div>
 
     <!-- Returns by Window -->
@@ -307,8 +326,8 @@
         <div style="background:rgba(40,40,80,.5);padding:14px;border-radius:8px;margin:10px 0;display:flex;gap:14px;flex-wrap:wrap;align-items:center;">
             <label style="font-weight:600;color:#a5b4fc;">Horizon:</label>
             <select id="horizon-select" onchange="refreshWatchlist()">
-                <option value="WEEK" selected>1 Week</option>
-                <option value="MONTH">1 Month</option>
+                <option value="WEEK" selected>Swing (3-10 sessions)</option>
+                <option value="MONTH">Position (15-45 sessions)</option>
             </select>
 
             <label style="display:flex;align-items:center;gap:5px;">
@@ -356,8 +375,8 @@
         <div style="background:rgba(40,40,80,.5);padding:14px;border-radius:8px;margin:10px 0;display:flex;gap:14px;flex-wrap:wrap;align-items:center;">
             <label style="font-weight:600;color:#a5b4fc;">Horizon:</label>
             <select id="top-horizon-select">
-                <option value="WEEK" selected>1 Week</option>
-                <option value="MONTH">1 Month</option>
+                <option value="WEEK" selected>Swing (3-10 sessions)</option>
+                <option value="MONTH">Position (15-45 sessions)</option>
             </select>
             <button class="btn" style="background:#22c55e;padding:6px 14px;font-size:.9em;" onclick="sendTopRecommendations()">Send WhatsApp</button>
             <button class="btn" style="background:#0ea5e9;padding:6px 14px;font-size:.9em;" onclick="scanEntryAlerts()">Scan Dip Alerts</button>
@@ -494,6 +513,7 @@ async function refreshLight() {
     try {
         await Promise.all([
             refreshCampaign(),
+            refreshDividendPortfolio(),
             refreshStatus(),
             refreshPortfolio(),
             refreshPerformance(),
@@ -521,6 +541,7 @@ async function refreshHeavy() {
                 // Do cheap calls first
                 await Promise.all([
                     refreshCampaign(),
+                    refreshDividendPortfolio(),
             refreshReturns(),
                     refreshStatus(),
                     refreshPortfolio(),
@@ -572,7 +593,8 @@ async function refreshCampaign() {
         positions.replaceChildren();
         for (const p of data.positions || []) {
             line(positions, [p.symbol, p.quantity, money(p.entry_price), money(p.last_price) + (p.mark_stale ? ' (stale)' : ''),
-                money(p.stop_loss), money(p.target_price), money(p.unrealized_pnl)]);
+                money(p.stop_loss), money(p.target_price), p.risk_reward_label || 'R/R N/A',
+                p.target_timeframe?.label || 'Not provided', money(p.unrealized_pnl)]);
         }
         if (!data.positions.length) line(positions, ['No open positions']);
         const sells = document.getElementById('campaign-sells');
@@ -587,6 +609,62 @@ async function refreshCampaign() {
         if (!(data.sell_signals || []).length) sells.textContent = 'No sell signals yet.';
     } catch (error) {
         status.textContent = 'Paper portfolio unavailable. Check the monitor logs.';
+    }
+}
+
+async function refreshDividendPortfolio() {
+    const status = document.getElementById('dividend-status');
+    const money = value => value === null ? 'Unknown' : Number(value || 0).toLocaleString('en-US', {style:'currency', currency:'USD'});
+    function row(container, values) {
+        const element = document.createElement('tr');
+        for (const value of values) {
+            const cell = document.createElement('td');
+            cell.textContent = value;
+            element.append(cell);
+        }
+        container.append(element);
+    }
+    try {
+        const response = await fetch('/api/dividends');
+        if (!response.ok) throw new Error('Dividend plan unavailable');
+        const data = await response.json();
+        status.textContent = String(data.status).toUpperCase() + ' · Starts ' + data.start_date + ' · '
+            + data.positions.length + ' paper positions · '
+            + Number(data.required_annual_yield_pct).toFixed(1) + '% annual yield needed for the income goal'
+            + (data.automation?.enabled ? ' · Weekly updates and monthly income reports enabled' : ' · Monitor disabled');
+        const metrics = document.getElementById('dividend-metrics');
+        metrics.replaceChildren();
+        for (const [label, value] of [
+            ['Cash', data.cash], ['Equity including receivables', data.equity],
+            ['Cash distributions received', data.cash_distributions_received],
+            ['Classified dividend income', data.classified_dividend_income],
+            ['Declared receivables', data.dividend_receivable],
+            ['Regular cash run-rate / month', data.projected_monthly_regular_cash]]) {
+            const item = document.createElement('div');
+            item.className = 'metric';
+            item.textContent = label + ': ' + money(value);
+            metrics.append(item);
+        }
+        const scenarios = document.getElementById('dividend-scenarios');
+        scenarios.replaceChildren();
+        for (const scenario of data.yield_scenarios) {
+            row(scenarios, [scenario.annual_yield_pct + '%', money(scenario.monthly_average), money(scenario.capital_needed_for_goal)]);
+        }
+        const plan = document.getElementById('dividend-plan');
+        plan.replaceChildren();
+        for (const candidate of data.allocation_plan) {
+            row(plan, [candidate.symbol, candidate.sector, candidate.weight_pct + '%', money(candidate.budget), candidate.next_step]);
+        }
+        const calendar = document.getElementById('dividend-calendar');
+        calendar.replaceChildren();
+        for (const payment of data.payment_calendar) {
+            row(calendar, [payment.symbol + ' (' + payment.kind + ')', payment.ex_date, payment.pay_date,
+                money(payment.amount_per_share), payment.eligible_quantity ?? 'Not yet determined',
+                money(payment.projected_cash_if_held), payment.payment_status]);
+        }
+        if (!data.payment_calendar.length) row(calendar, ['No sourced payment events recorded yet']);
+    } catch (error) {
+        status.textContent = 'Dividend paper plan unavailable. Check the local ledger configuration.';
     }
 }
 
@@ -743,7 +821,7 @@ async function refreshPortfolio() {
             document.getElementById('positions-table').innerHTML = '<div class="loading">No open positions</div>'; return;
         }
         let html = `<table><thead><tr>
-            <th>Symbol</th><th>Horizon</th><th>Qty</th><th>Entry</th><th>Current</th><th>P&L</th><th>%</th><th>Value</th><th>SL</th><th>TP</th><th>Days</th><th></th>
+            <th>Symbol</th><th>Horizon</th><th>Qty</th><th>Entry</th><th>Current</th><th>P&L</th><th>%</th><th>Value</th><th>SL</th><th>Target / planning window</th><th>R/R score</th><th>Days</th><th></th>
         </tr></thead><tbody>`;
         data.positions.forEach(p => {
             const hCls = 'horizon-' + (p.horizon || 'week').toLowerCase();
@@ -758,7 +836,8 @@ async function refreshPortfolio() {
                 <td class="${pctCls}">${(p.percentage_gain_loss || 0).toFixed(2)}%</td>
                 <td>$${p.market_value.toFixed(2)}</td>
                 <td>${p.stop_loss ? '$'+p.stop_loss.toFixed(2) : '-'}</td>
-                <td>${p.take_profit ? '$'+p.take_profit.toFixed(2) : '-'}</td>
+                <td>${p.take_profit ? '$'+p.take_profit.toFixed(2) : '-'}<br><small>${escapeHtml(p.target_timeframe?.label || 'Not provided')}</small></td>
+                <td>${escapeHtml(p.risk_reward_label || 'R/R N/A')}</td>
                 <td>${p.holding_days ?? '-'}</td>
                 <td><button class="btn btn-stop" style="padding:3px 10px;font-size:.78em;" onclick="quickSell('${p.symbol}')">Sell</button></td>
             </tr>`;
@@ -831,7 +910,7 @@ function renderWatchlistTable() {
         <th style="cursor:pointer" onclick="setSortAndRender('signal')">Signal</th>
         <th style="cursor:pointer" onclick="toggleSort('confidence')">Confidence</th>
         <th style="cursor:pointer" onclick="toggleSort('position')">Pos. Size</th>
-        <th>SL</th><th>TP</th><th>Trade</th><th>Actions</th>
+        <th>SL</th><th>Target / planning window</th><th>R/R score</th><th>Trade</th><th>Actions</th>
     </tr></thead><tbody>`;
 
     sorted.forEach(rec => {
@@ -844,7 +923,8 @@ function renderWatchlistTable() {
             <td><span class="${cCls}">${rec.confidence ? rec.confidence.toFixed(1) : 'N/A'}%</span></td>
             <td>$${rec.position_size ? rec.position_size.toFixed(2) : 'N/A'}</td>
             <td>${rec.stop_loss ? '$'+rec.stop_loss.toFixed(2) : '-'}</td>
-            <td>${rec.take_profit ? '$'+rec.take_profit.toFixed(2) : '-'}</td>
+            <td>${rec.take_profit ? '$'+rec.take_profit.toFixed(2) : '-'}<br><small>${escapeHtml(rec.target_timeframe?.label || 'Not provided')}</small></td>
+            <td>${escapeHtml(rec.risk_reward_label || 'R/R N/A')}</td>
             <td style="white-space:nowrap;">
                 <button class="btn btn-start" style="padding:4px 10px;font-size:.78em;" onclick="quickBuy('${rec.symbol}','${h}')">Buy</button>
                 <button class="btn btn-stop" style="padding:4px 10px;font-size:.78em;" onclick="quickSell('${rec.symbol}')">Sell</button>
@@ -1029,6 +1109,8 @@ function showAnalysis(a) {
             <div class="metric"><span class="metric-label">Position Size:</span><span class="metric-value">$${rec.position_size ? rec.position_size.toFixed(2) : 'N/A'}</span></div>
             <div class="metric"><span class="metric-label">Stop Loss:</span><span class="metric-value">$${rec.stop_loss ? rec.stop_loss.toFixed(2) : 'N/A'}</span></div>
             <div class="metric"><span class="metric-label">Take Profit:</span><span class="metric-value">$${rec.take_profit ? rec.take_profit.toFixed(2) : 'N/A'}</span></div>
+            <div class="metric"><span class="metric-label">Target window:</span><span class="metric-value">${escapeHtml(rec.target_timeframe?.label || 'Not provided')}</span></div>
+            <div class="metric"><span class="metric-label">Reward/risk score:</span><span class="metric-value">${escapeHtml(rec.risk_reward_label || 'R/R N/A')}</span></div>
             <div class="metric"><span class="metric-label">Risk:</span><span class="metric-value">${rec.risk_level || 'N/A'}</span></div>
         </div>`;
 
@@ -1154,8 +1236,8 @@ function renderTopRecommendations(data) {
     }
 
     let html = `<table><thead><tr>
-        <th>Rank</th><th>Symbol</th><th>Buy Zone</th><th>Exit</th><th>Stop</th>
-        <th>Score</th><th>R/R</th><th>Challenge</th><th>Trade</th>
+        <th>Rank</th><th>Symbol</th><th>Buy Zone</th><th>Target / planning window</th><th>Stop</th>
+        <th>Council score</th><th>R/R score</th><th>Challenge</th><th>Trade</th>
     </tr></thead><tbody>`;
     picks.forEach(p => {
         const challenge = (p.objections && p.objections.length) ? p.objections[0] : 'None';
@@ -1163,10 +1245,10 @@ function renderTopRecommendations(data) {
             <td>${p.rank}</td>
             <td><strong>${escapeHtml(p.symbol)}</strong></td>
             <td>$${p.buy_zone ? p.buy_zone.toFixed(2) : 'N/A'}</td>
-            <td>$${p.exit_price ? p.exit_price.toFixed(2) : 'N/A'}</td>
+            <td>$${p.exit_price ? p.exit_price.toFixed(2) : 'N/A'}<br><small>${escapeHtml(p.target_timeframe?.label || 'Not provided')}</small></td>
             <td>$${p.stop_loss ? p.stop_loss.toFixed(2) : 'N/A'}</td>
             <td>${p.council_score ? p.council_score.toFixed(1) : '0.0'}</td>
-            <td>${p.risk_reward ? p.risk_reward.toFixed(2) : '0.00'}x</td>
+            <td>${escapeHtml(p.risk_reward_label || 'R/R N/A')}</td>
             <td>${escapeHtml(challenge)}</td>
             <td><button class="btn btn-start" style="padding:4px 10px;font-size:.78em;" onclick="quickBuy('${escapeHtml(p.symbol)}','${escapeHtml(p.horizon)}')">Buy</button></td>
         </tr>`;

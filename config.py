@@ -52,6 +52,15 @@ class Config:
     SWING_CAMPAIGN_SCAN_SECONDS = int(os.getenv('SWING_CAMPAIGN_SCAN_SECONDS', '60'))
     SWING_CAMPAIGN_RESEARCH_MINUTES = int(os.getenv('SWING_CAMPAIGN_RESEARCH_MINUTES', '60'))
 
+    # Separate dividend-only paper ledger; enable its worker explicitly after review.
+    DIVIDEND_PORTFOLIO_ENABLED = os.getenv('DIVIDEND_PORTFOLIO_ENABLED', 'false').lower() == 'true'
+    DIVIDEND_PORTFOLIO_START_DATE = os.getenv('DIVIDEND_PORTFOLIO_START_DATE', '2026-12-21')
+    DIVIDEND_PORTFOLIO_AUTO_ALLOCATE = os.getenv('DIVIDEND_PORTFOLIO_AUTO_ALLOCATE', 'true').lower() == 'true'
+    DIVIDEND_PORTFOLIO_SCAN_SECONDS = int(os.getenv('DIVIDEND_PORTFOLIO_SCAN_SECONDS', '300'))
+    DIVIDEND_PORTFOLIO_DB_PATH = os.getenv('DIVIDEND_PORTFOLIO_DB_PATH', 'dividend_paper.db')
+    DIVIDEND_PORTFOLIO_CAPITAL = float(os.getenv('DIVIDEND_PORTFOLIO_CAPITAL', '25000'))
+    DIVIDEND_PORTFOLIO_GOAL_MONTHLY = float(os.getenv('DIVIDEND_PORTFOLIO_GOAL_MONTHLY', '1000'))
+
     # Local intraday paper research, independent of broker execution.
     INTRADAY_PAPER_ENABLED = os.getenv('INTRADAY_PAPER_ENABLED', 'true').lower() == 'true'
     INTRADAY_PAPER_SCAN_MINUTES = int(os.getenv('INTRADAY_PAPER_SCAN_MINUTES', '3'))

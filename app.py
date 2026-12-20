@@ -5,7 +5,8 @@ import math
 import numpy as np
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import datetime, timezone
+import pytz
 import threading
 import time as _time
 import logging
@@ -14,6 +15,8 @@ from config import Config
 from intraday_paper import paper_status
 from trading_agent import TradingAgent
 from swing_runner import campaign_status, SwingCampaignMonitor
+from trade_presentation import trade_presentation
+from dividend_portfolio import DividendPortfolio
 
 # JSON encoder to handle numpy types
 class NumpyJSONEncoder(json.JSONEncoder):
@@ -112,6 +115,8 @@ def _watchlist_assessment(symbol, horizon):
                 'position_size': rec.get('position_size', 0),
                 'stop_loss': rec.get('stop_loss', 0),
                 'take_profit': rec.get('take_profit', 0),
+                **trade_presentation(analysis.get('current_price'), rec.get('stop_loss'),
+                                     rec.get('take_profit'), horizon=horizon),
                 'horizon': horizon,
                 'timestamp': analysis.get('timestamp', datetime.now())
             }
@@ -129,6 +134,7 @@ def _watchlist_error_assessment(symbol, horizon):
         'position_size': 0,
         'stop_loss': 0,
         'take_profit': 0,
+        **trade_presentation(0, 0, 0, horizon=horizon),
         'horizon': horizon,
         'timestamp': datetime.now()
     }
@@ -252,6 +258,9 @@ def get_positions():
         return jsonify({'error': 'Trading agent not initialized'}), 500
     try:
         positions = [pos.to_dict() for pos in trading_agent.portfolio_manager.positions.values()]
+        for position in positions:
+            position.update(trade_presentation(position.get('entry_price'), position.get('stop_loss'),
+                                               position.get('take_profit'), position.get('horizon', 'WEEK')))
         return jsonify({'positions': positions})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
@@ -785,6 +794,89 @@ def scan_swing_campaign():
 @app.route('/api/research/intraday')
 def get_intraday_paper_research():
     return jsonify(paper_status())
+
+
+def _dividend_portfolio():
+    config = Config()
+    return DividendPortfolio(db_path=config.DIVIDEND_PORTFOLIO_DB_PATH, config=config)
+
+
+def _dividend_public_status(state):
+    config = Config()
+    enabled = config.DIVIDEND_PORTFOLIO_ENABLED
+    automatic = enabled and config.DIVIDEND_PORTFOLIO_AUTO_ALLOCATE
+    today = datetime.now(timezone.utc).astimezone(pytz.timezone('America/New_York')).date().isoformat()
+    state = dict(state)
+    state['start_date'] = config.DIVIDEND_PORTFOLIO_START_DATE
+    state['automatic_purchases'] = automatic
+    state['status'] = ('scheduled' if today < state['start_date'] else 'active') if enabled else 'ready_for_review'
+    state['automation'] = {
+        'enabled': enabled, 'paper_only': True, 'one_time_allocation': automatic,
+        'scan_seconds': config.DIVIDEND_PORTFOLIO_SCAN_SECONDS,
+        'weekly_update': 'First trading session each week, after 10:00 a.m. Eastern',
+        'monthly_update': 'Final trading session of the month, after the close',
+        'quarterly_review': 'Final trading session of each calendar quarter',
+        'event_alerts': 'Paper purchases, eligible payments and verified regular-rate changes',
+        'research_coverage': 'Verified declaration reference; not a comprehensive live corporate-news feed',
+    }
+    if automatic:
+        held = {position['symbol'] for position in state['positions']}
+        state['allocation_plan'] = [
+            {**item, 'next_step': 'Held; review quarterly' if item['symbol'] in held
+             else 'Scheduled paper allocation when fresh regular-session prices and sourced rates qualify'}
+            for item in state['allocation_plan']]
+    return state
+
+
+@app.route('/api/dividends')
+def get_dividend_portfolio():
+    try:
+        return jsonify(convert_numpy_types(_dividend_public_status(_dividend_portfolio().status())))
+    except (ValueError, OSError) as exc:
+        return jsonify({'error': str(exc)}), 400
+
+
+@app.route('/api/dividends/paper-trade', methods=['POST'])
+def record_dividend_paper_trade():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'A JSON paper-trade object is required'}), 400
+    side = str(data.get('side') or '').upper()
+    if side not in {'BUY', 'SELL'}:
+        return jsonify({'error': 'side must be BUY or SELL'}), 400
+    try:
+        portfolio = _dividend_portfolio()
+        method = portfolio.record_paper_buy if side == 'BUY' else portfolio.record_paper_sell
+        result = method(symbol=data.get('symbol'), quantity=data.get('quantity'), price=data.get('price'),
+                        observed_at=data.get('observed_at'), source=data.get('source'))
+        return jsonify(convert_numpy_types(_dividend_public_status(result)))
+    except (ValueError, OSError) as exc:
+        return jsonify({'error': str(exc)}), 400
+
+
+@app.route('/api/dividends/declarations', methods=['POST'])
+def record_dividend_declaration():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'A sourced dividend declaration is required'}), 400
+    try:
+        result = _dividend_portfolio().record_dividend(
+            symbol=data.get('symbol'), amount_per_share=data.get('amount_per_share'),
+            ex_date=data.get('ex_date'), pay_date=data.get('pay_date'), declared_at=data.get('declared_at'),
+            source_url=data.get('source_url'), kind=data.get('kind', 'regular'),
+            currency=data.get('currency', 'USD'), payments_per_year=data.get('payments_per_year'),
+            tax_character=data.get('tax_character', 'unclassified'))
+        return jsonify(convert_numpy_types(_dividend_public_status(result)))
+    except (ValueError, OSError) as exc:
+        return jsonify({'error': str(exc)}), 400
+
+
+@app.route('/api/dividends/payments/process', methods=['POST'])
+def process_dividend_payments():
+    try:
+        return jsonify(convert_numpy_types(_dividend_public_status(_dividend_portfolio().process_payments())))
+    except (ValueError, OSError) as exc:
+        return jsonify({'error': str(exc)}), 400
 
 
 @app.route('/api/market-movers')

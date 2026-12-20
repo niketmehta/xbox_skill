@@ -387,6 +387,17 @@ def run_swing_campaign_worker(monitor, stop):
         stop.wait(max(1, interval - (time.monotonic() - started)))
 
 
+def run_dividend_portfolio_worker(monitor, stop):
+    interval = max(60, monitor.config.DIVIDEND_PORTFOLIO_SCAN_SECONDS)
+    while not stop.is_set():
+        started = time.monotonic()
+        try:
+            monitor.scan()
+        except Exception:
+            logging.getLogger('daily_digest_runner').exception('Dividend paper monitor will retry')
+        stop.wait(max(1, interval - (time.monotonic() - started)))
+
+
 def scan_intraday_paper(scanner):
     logger = logging.getLogger("daily_digest_runner")
     try:
@@ -452,6 +463,10 @@ def run_daemon():
             )
 
     stop = threading.Event()
+    if getattr(config, 'DIVIDEND_PORTFOLIO_ENABLED', False):
+        from dividend_runner import DividendPortfolioMonitor
+        dividend_monitor = DividendPortfolioMonitor(config=config)
+        threading.Thread(target=run_dividend_portfolio_worker, args=(dividend_monitor, stop), daemon=True).start()
     if config.SWING_CAMPAIGN_ENABLED:
         monitor = SwingCampaignMonitor(config=config)
         threading.Thread(target=run_swing_campaign_worker, args=(monitor, stop), daemon=True).start()
@@ -495,6 +510,10 @@ def main():
                         help='Scan held exits and new paper entries once; --dry-run suppresses delivery.')
     parser.add_argument('--run-swing-campaign', action='store_true',
                         help='Run only the paper portfolio monitor; never connects a broker for execution.')
+    parser.add_argument('--dividend-portfolio-status', action='store_true',
+                        help='Show the separate dividend paper portfolio without market-data calls.')
+    parser.add_argument('--scan-dividend-portfolio', action='store_true',
+                        help='Run one dividend paper scan; --dry-run suppresses message delivery.')
     parser.add_argument(
         "--monitor-entry-alerts",
         action="store_true",
@@ -548,6 +567,14 @@ def main():
     args = parser.parse_args()
 
     configure_logging()
+    if args.dividend_portfolio_status:
+        from dividend_portfolio import DividendPortfolio
+        print(json.dumps(DividendPortfolio(Config.DIVIDEND_PORTFOLIO_DB_PATH).status(), indent=2))
+        return
+    if args.scan_dividend_portfolio:
+        from dividend_runner import DividendPortfolioMonitor
+        print(json.dumps(DividendPortfolioMonitor().scan(deliver=not args.dry_run), indent=2))
+        return
     if args.swing_campaign_status:
         print(json.dumps(campaign_status(), indent=2))
         return

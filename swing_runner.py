@@ -13,6 +13,7 @@ import pytz
 
 from config import Config
 from swing_campaign import SwingCampaign
+from trade_presentation import trade_presentation
 
 
 def campaign_has_started(config=None, now=None):
@@ -49,7 +50,11 @@ def format_campaign_signal(signal):
              f"{signal['quantity']} shares @ ${price:.2f}",
              str(signal.get('reason') or signal.get('strategy') or '')]
     if action == 'BUY':
+        presentation = trade_presentation(signal.get('entry_price'), signal.get('stop_loss'),
+                                           signal.get('target_price'), horizon='WEEK')
         lines.append(f"Stop ${signal.get('stop_loss', 0):.2f} | Target ${signal.get('target_price', 0):.2f}")
+        lines.append(presentation['risk_reward_label'])
+        lines.append('Target window from entry: ' + presentation['target_timeframe']['label'])
     elif 'realized_pnl' in signal:
         lines.append(f"Net modeled P/L ${signal['realized_pnl']:+.2f}")
     lines.extend([f"Signal {signal['id']} | {signal['created_at']}", 'Simulated fill; no brokerage order.'])

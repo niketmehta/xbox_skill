@@ -1,0 +1,431 @@
+"""Separate dividend-stock paper ledger. No network, broker, or delivery calls.
+
+Cash dividends require a supplied issuer declaration, ex-date eligibility, and a
+payment date that has arrived. Annualized regular dividends are planning rates,
+not guaranteed future receipts. Corporate actions require separate reconciliation.
+"""
+
+from contextlib import contextmanager
+from datetime import date, datetime, time, timezone
+import json
+import math
+from pathlib import Path
+import sqlite3
+from urllib.parse import urlparse
+
+import pytz
+
+from config import Config
+
+
+UTC = timezone.utc
+EASTERN = pytz.timezone('America/New_York')
+CANDIDATES = {
+    'O': 'REIT', 'ADC': 'REIT', 'MAIN': 'BDC', 'ARCC': 'BDC',
+    'VZ': 'Telecom', 'XOM': 'Energy', 'DUK': 'Utilities',
+    'JNJ': 'Health Care', 'PG': 'Consumer Staples', 'KO': 'Consumer Staples',
+}
+TARGET_WEIGHTS = {
+    'O': .10, 'ADC': .10, 'MAIN': .10, 'ARCC': .10, 'VZ': .10,
+    'XOM': .10, 'DUK': .10, 'JNJ': .10, 'PG': .10, 'KO': .10,
+}
+if set(TARGET_WEIGHTS) != set(CANDIDATES) or not math.isclose(sum(TARGET_WEIGHTS.values()), 1.0):
+    raise ValueError('Dividend target weights must cover the candidates and total 100%')
+
+ISSUER_DOMAINS = {
+    'O': 'realtyincome.com', 'ADC': 'agreerealty.com', 'MAIN': 'mainstcapital.com',
+    'ARCC': 'arescapitalcorp.com', 'VZ': 'verizon.com', 'XOM': 'exxonmobil.com',
+    'DUK': 'duke-energy.com', 'JNJ': 'jnj.com', 'PG': 'pginvestor.com',
+    'KO': 'coca-colacompany.com',
+}
+
+
+def _number(value):
+    if isinstance(value, bool):
+        raise ValueError('Invalid numeric value')
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError('Invalid numeric value') from error
+    if not math.isfinite(result):
+        raise ValueError('Non-finite numeric value')
+    return result
+
+
+def _stamp(value):
+    try:
+        result = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+        if result.tzinfo is None or result.utcoffset() is None:
+            raise ValueError('Timestamp must include timezone')
+        return result.astimezone(UTC)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError('A valid timezone-aware timestamp is required') from error
+
+
+class DividendPortfolio:
+    """Cash-funded, source-documented paper decisions; no automatic purchases."""
+
+    def __init__(self, db_path='dividend_paper.db', config=None, clock=None):
+        self.db_path = Path(db_path)
+        self.config = config if config is not None else Config()
+        self.clock = clock or (lambda: datetime.now(UTC))
+        self.policy = {'capital': _number(getattr(self.config, 'DIVIDEND_PORTFOLIO_CAPITAL', 25000)),
+                       'cost_bps': 5.0, 'max_position_pct': .10, 'max_sector_pct': .25}
+        self.goal_monthly = _number(getattr(self.config, 'DIVIDEND_PORTFOLIO_GOAL_MONTHLY', 1000))
+        if self.policy['capital'] <= 0 or self.goal_monthly <= 0:
+            raise ValueError('Capital and monthly goal must be positive')
+        now = self._now(None)
+        with self._connection() as conn:
+            conn.executescript('''
+                CREATE TABLE IF NOT EXISTS dividend_meta (
+                    id INTEGER PRIMARY KEY CHECK(id=1), policy_json TEXT NOT NULL,
+                    cash REAL NOT NULL, realized_pnl REAL NOT NULL DEFAULT 0,
+                    dividends_received REAL NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL, last_activity TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS dividend_positions (
+                    symbol TEXT PRIMARY KEY, quantity INTEGER NOT NULL,
+                    cost_basis REAL NOT NULL, last_price REAL NOT NULL,
+                    observed_at TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS dividend_trades (
+                    id INTEGER PRIMARY KEY, symbol TEXT NOT NULL, side TEXT NOT NULL,
+                    quantity INTEGER NOT NULL, price REAL NOT NULL, fee REAL NOT NULL,
+                    traded_at TEXT NOT NULL, observed_at TEXT NOT NULL, source TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS dividend_declarations (
+                    id INTEGER PRIMARY KEY, symbol TEXT NOT NULL,
+                    amount_per_share REAL NOT NULL, ex_date TEXT NOT NULL,
+                    pay_date TEXT NOT NULL, declared_at TEXT NOT NULL,
+                    source_url TEXT NOT NULL, kind TEXT NOT NULL, currency TEXT NOT NULL,
+                    payments_per_year INTEGER, tax_character TEXT NOT NULL DEFAULT 'unclassified',
+                    UNIQUE(symbol,ex_date,pay_date,kind));
+                CREATE TABLE IF NOT EXISTS dividend_payments (
+                    declaration_id INTEGER PRIMARY KEY, symbol TEXT NOT NULL,
+                    quantity INTEGER NOT NULL, amount REAL NOT NULL, paid_at TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS dividend_regular_rates (
+                    symbol TEXT NOT NULL, amount_per_share REAL NOT NULL,
+                    payments_per_year INTEGER NOT NULL, declared_at TEXT NOT NULL,
+                    source_url TEXT NOT NULL, tax_character TEXT NOT NULL,
+                    PRIMARY KEY(symbol,declared_at));
+            ''')
+            columns = {row['name'] for row in conn.execute('PRAGMA table_info(dividend_declarations)')}
+            if 'tax_character' not in columns:
+                conn.execute("ALTER TABLE dividend_declarations ADD COLUMN tax_character TEXT NOT NULL DEFAULT 'unclassified'")
+            conn.execute('BEGIN IMMEDIATE')
+            row = conn.execute('SELECT policy_json FROM dividend_meta WHERE id=1').fetchone()
+            if row and json.loads(row[0]) != self.policy:
+                raise ValueError('Dividend portfolio policy is frozen; cannot reset existing capital')
+            if not row:
+                conn.execute('INSERT INTO dividend_meta(id,policy_json,cash,created_at,last_activity) VALUES(1,?,?,?,?)',
+                             (json.dumps(self.policy, sort_keys=True), self.policy['capital'], now.isoformat(), now.isoformat()))
+
+    @contextmanager
+    def _connection(self):
+        conn = sqlite3.connect(self.db_path, timeout=30)
+        conn.row_factory = sqlite3.Row
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def _now(self, now):
+        return _stamp(now if now is not None else self.clock())
+
+    @staticmethod
+    def _symbol(symbol):
+        value = str(symbol or '').strip().upper()
+        if value not in CANDIDATES:
+            raise ValueError('Symbol is outside the reviewed dividend-stock candidate list')
+        return value
+
+    @staticmethod
+    def _quote(price, observed_at, source, now):
+        value, observed = _number(price), _stamp(observed_at)
+        if value <= 0:
+            raise ValueError('Price must be positive')
+        if not str(source or '').strip():
+            raise ValueError('Quote source is required')
+        age = (now - observed).total_seconds()
+        if age < 0 or age > 300:
+            raise ValueError('Quote is stale or from the future')
+        return value, observed
+
+    @staticmethod
+    def _advance(conn, now):
+        old = conn.execute('SELECT last_activity FROM dividend_meta WHERE id=1').fetchone()[0]
+        if now < _stamp(old):
+            raise ValueError('Financial activity cannot be backdated')
+        conn.execute('UPDATE dividend_meta SET last_activity=? WHERE id=1', (now.isoformat(),))
+
+    def _trade(self, side, symbol, quantity, price, observed_at, source, now):
+        now, symbol = self._now(now), self._symbol(symbol)
+        number = _number(quantity)
+        if number <= 0 or number != int(number):
+            raise ValueError('Quantity must be a positive whole number')
+        quantity = int(number)
+        price, observed = self._quote(price, observed_at, source, now)
+        value = quantity * price
+        fee = value * self.policy['cost_bps'] / 10000
+        with self._connection() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            self._advance(conn, now)
+            meta = dict(conn.execute('SELECT * FROM dividend_meta WHERE id=1').fetchone())
+            held = [dict(row) for row in conn.execute('SELECT * FROM dividend_positions')]
+            position = next((row for row in held if row['symbol'] == symbol), None)
+            if side == 'BUY':
+                if value + fee > meta['cash'] + 1e-8:
+                    raise ValueError('Insufficient cash including modeled costs')
+                old_basis = position['cost_basis'] if position else 0
+                current_exposure = max(old_basis, position['quantity'] * price) if position else 0
+                if current_exposure + value + fee > self.policy['capital'] * self.policy['max_position_pct'] + 1e-8:
+                    raise ValueError('Stock allocation exceeds 10% of initial capital')
+                sector = sum(max(row['cost_basis'], row['quantity'] * row['last_price'])
+                             for row in held if CANDIDATES[row['symbol']] == CANDIDATES[symbol])
+                if sector + value + fee > self.policy['capital'] * self.policy['max_sector_pct'] + 1e-8:
+                    raise ValueError('Sector allocation exceeds 25% of initial capital')
+                conn.execute('INSERT OR REPLACE INTO dividend_positions VALUES(?,?,?,?,?)',
+                             (symbol, quantity + (position['quantity'] if position else 0),
+                              old_basis + value + fee, price, observed.isoformat()))
+                conn.execute('UPDATE dividend_meta SET cash=cash-? WHERE id=1', (value + fee,))
+            else:
+                if not position or quantity > position['quantity']:
+                    raise ValueError('Cannot sell more shares than are held')
+                basis = position['cost_basis'] * quantity / position['quantity']
+                remaining = position['quantity'] - quantity
+                if remaining:
+                    conn.execute('UPDATE dividend_positions SET quantity=?,cost_basis=?,last_price=?,observed_at=? WHERE symbol=?',
+                                 (remaining, position['cost_basis'] - basis, price, observed.isoformat(), symbol))
+                else:
+                    conn.execute('DELETE FROM dividend_positions WHERE symbol=?', (symbol,))
+                conn.execute('UPDATE dividend_meta SET cash=cash+?,realized_pnl=realized_pnl+? WHERE id=1',
+                             (value - fee, value - fee - basis))
+            conn.execute('INSERT INTO dividend_trades(symbol,side,quantity,price,fee,traded_at,observed_at,source) VALUES(?,?,?,?,?,?,?,?)',
+                         (symbol, side, quantity, price, fee, now.isoformat(), observed.isoformat(), str(source).strip()))
+            return self._status(conn, now)
+
+    def record_paper_buy(self, symbol, quantity, price, observed_at, source, now=None):
+        return self._trade('BUY', symbol, quantity, price, observed_at, source, now)
+
+    def record_paper_sell(self, symbol, quantity, price, observed_at, source, now=None):
+        return self._trade('SELL', symbol, quantity, price, observed_at, source, now)
+
+    def mark_positions(self, observations, now=None):
+        now = self._now(now)
+        with self._connection() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            for row in conn.execute('SELECT symbol,observed_at FROM dividend_positions').fetchall():
+                observation = observations.get(row['symbol'])
+                if not observation:
+                    continue
+                price, observed = self._quote(observation.get('price'), observation.get('observed_at'),
+                                              observation.get('source'), now)
+                if observed < _stamp(row['observed_at']):
+                    raise ValueError('Mark timestamp regressed')
+                conn.execute('UPDATE dividend_positions SET last_price=?,observed_at=? WHERE symbol=?',
+                             (price, observed.isoformat(), row['symbol']))
+            return self._status(conn, now)
+
+    def record_dividend(self, symbol, amount_per_share, ex_date, pay_date, declared_at, source_url,
+                        kind='regular', currency='USD', payments_per_year=None, now=None,
+                        tax_character='unclassified'):
+        now, symbol = self._now(now), self._symbol(symbol)
+        amount = _number(amount_per_share)
+        ex_day, pay_day = date.fromisoformat(str(ex_date)), date.fromisoformat(str(pay_date))
+        declared = _stamp(declared_at)
+        if amount <= 0 or declared.astimezone(EASTERN).date() >= ex_day or pay_day < ex_day:
+            raise ValueError('Dividend requires positive amount and declaration before ex-date, then payment date')
+        if declared > now:
+            raise ValueError('Future declarations are not verified information')
+        parsed = urlparse(str(source_url))
+        if parsed.scheme != 'https' or not parsed.netloc:
+            raise ValueError('An HTTPS issuer source URL is required')
+        if currency != 'USD':
+            raise ValueError('Only verified USD dividends are supported; currency conversion is not inferred')
+        kind, tax_character = str(kind), str(tax_character)
+        if kind not in {'regular', 'supplemental'}:
+            raise ValueError('Dividend kind must be regular or supplemental')
+        if tax_character not in {'unclassified', 'dividend', 'return_of_capital', 'capital_gain'}:
+            raise ValueError('Unsupported distribution tax character')
+        if payments_per_year is not None:
+            frequency = _number(payments_per_year)
+            if frequency not in {1, 2, 4, 12} or kind != 'regular':
+                raise ValueError('Only regular dividends can have an annual payment frequency of 1, 2, 4 or 12')
+            payments_per_year = int(frequency)
+        data = (symbol, amount, ex_day.isoformat(), pay_day.isoformat(), declared.isoformat(),
+                str(source_url), kind, currency, payments_per_year, tax_character)
+        with self._connection() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            prior = conn.execute('SELECT * FROM dividend_declarations WHERE symbol=? AND ex_date=? AND pay_date=? AND kind=?',
+                                 (symbol, ex_day.isoformat(), pay_day.isoformat(), kind)).fetchone()
+            if prior:
+                fields = ('symbol', 'amount_per_share', 'ex_date', 'pay_date', 'declared_at',
+                          'source_url', 'kind', 'currency', 'payments_per_year', 'tax_character')
+                if tuple(prior[field] for field in fields) != data:
+                    raise ValueError('Existing dividend declaration cannot be silently rewritten')
+            else:
+                conn.execute('INSERT INTO dividend_declarations(symbol,amount_per_share,ex_date,pay_date,declared_at,source_url,kind,currency,payments_per_year,tax_character) VALUES(?,?,?,?,?,?,?,?,?,?)', data)
+            return self._status(conn, now)
+
+    def record_regular_rate(self, symbol, amount_per_share, payments_per_year, declared_at, source_url,
+                            now=None, tax_character='unclassified', currency='USD'):
+        """Store a sourced USD regular cash run-rate without inventing a payment.
+
+        A zero rate records a sourced suspension. This table never establishes
+        ex-date entitlement, creates receivables, or changes cash balances.
+        """
+        now, symbol = self._now(now), self._symbol(symbol)
+        amount, frequency = _number(amount_per_share), _number(payments_per_year)
+        declared = _stamp(declared_at)
+        if amount < 0 or frequency not in {1, 2, 4, 12}:
+            raise ValueError('Regular rate must be nonnegative with a valid annual frequency')
+        if declared > now:
+            raise ValueError('Future regular rates are not verified information')
+        if currency != 'USD':
+            raise ValueError('Only verified USD rates are supported')
+        parsed = urlparse(str(source_url))
+        hostname = (parsed.hostname or '').lower()
+        domains = (ISSUER_DOMAINS[symbol], 'sec.gov')
+        if (parsed.scheme != 'https' or parsed.username or parsed.password
+                or not any(hostname == domain or hostname.endswith('.' + domain) for domain in domains)):
+            raise ValueError('An HTTPS source on the reviewed issuer domain or SEC is required')
+        if tax_character not in {'unclassified', 'dividend', 'return_of_capital', 'capital_gain'}:
+            raise ValueError('Unsupported distribution tax character')
+        data = (symbol, amount, int(frequency), declared.isoformat(), str(source_url), tax_character)
+        with self._connection() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            prior = conn.execute('SELECT * FROM dividend_regular_rates WHERE symbol=? AND declared_at=?',
+                                 (symbol, declared.isoformat())).fetchone()
+            if prior:
+                if tuple(prior[key] for key in ('symbol', 'amount_per_share', 'payments_per_year',
+                                               'declared_at', 'source_url', 'tax_character')) != data:
+                    raise ValueError('Existing regular rate cannot be silently rewritten')
+            else:
+                conn.execute('INSERT INTO dividend_regular_rates VALUES(?,?,?,?,?,?)', data)
+            return self._status(conn, now)
+
+    @staticmethod
+    def _entitled(conn, declaration):
+        cutoff = EASTERN.localize(datetime.combine(date.fromisoformat(declaration['ex_date']), time.min)).astimezone(UTC)
+        return sum(row['quantity'] * (1 if row['side'] == 'BUY' else -1)
+                   for row in conn.execute('SELECT side,quantity,traded_at FROM dividend_trades WHERE symbol=?',
+                                           (declaration['symbol'],)) if _stamp(row['traded_at']) < cutoff)
+
+    def process_payments(self, now=None):
+        now = self._now(now)
+        today = now.astimezone(EASTERN).date().isoformat()
+        with self._connection() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            self._advance(conn, now)
+            payments = []
+            for row in conn.execute('SELECT d.* FROM dividend_declarations d LEFT JOIN dividend_payments p '
+                                    'ON p.declaration_id=d.id WHERE p.declaration_id IS NULL AND d.pay_date<=? '
+                                    'AND d.declared_at<=? ORDER BY d.pay_date,d.id', (today, now.isoformat())).fetchall():
+                declaration = dict(row)
+                quantity = self._entitled(conn, declaration)
+                amount = round(quantity * declaration['amount_per_share'], 2)
+                conn.execute('INSERT INTO dividend_payments VALUES(?,?,?,?,?)',
+                             (declaration['id'], declaration['symbol'], quantity, amount, now.isoformat()))
+                conn.execute('UPDATE dividend_meta SET cash=cash+?,dividends_received=dividends_received+? WHERE id=1',
+                             (amount, amount))
+                if quantity:
+                    payments.append({'symbol': declaration['symbol'], 'quantity': quantity, 'amount': amount,
+                                     'kind': declaration['kind'], 'pay_date': declaration['pay_date']})
+            return {**self._status(conn, now), 'new_payments': payments}
+
+    def _status(self, conn, now):
+        meta = dict(conn.execute('SELECT * FROM dividend_meta WHERE id=1').fetchone())
+        positions, missing, unclassified, excluded = [], [], [], []
+        known_annual, classified_annual = 0.0, 0.0
+        for row in conn.execute('SELECT * FROM dividend_positions ORDER BY symbol'):
+            position = dict(row)
+            position.update(sector=CANDIDATES[position['symbol']],
+                            market_value=position['quantity'] * position['last_price'],
+                            average_cost=position['cost_basis'] / position['quantity'],
+                            mark_stale=not 0 <= (now - _stamp(position['observed_at'])).total_seconds() <= 300)
+            position['unrealized_pnl'] = position['market_value'] - position['cost_basis']
+            # Explicit declarations and researched regular rates share a
+            # forecast basis; only declarations can create cash entitlements.
+            rate = conn.execute('''SELECT amount_per_share,payments_per_year,declared_at,source_url,tax_character
+                FROM (
+                    SELECT amount_per_share,payments_per_year,declared_at,source_url,tax_character,
+                           ex_date AS rate_order,1 AS priority
+                    FROM dividend_declarations WHERE symbol=? AND kind='regular' AND declared_at<=?
+                    UNION ALL
+                    SELECT amount_per_share,payments_per_year,declared_at,source_url,tax_character,
+                           '' AS rate_order,0 AS priority
+                    FROM dividend_regular_rates WHERE symbol=? AND declared_at<=?
+                ) ORDER BY declared_at DESC,priority DESC,rate_order DESC LIMIT 1''',
+                (position['symbol'], now.isoformat(), position['symbol'], now.isoformat())).fetchone()
+            if not rate or rate['tax_character'] == 'unclassified':
+                unclassified.append(position['symbol'])
+            if rate and rate['tax_character'] in {'return_of_capital', 'capital_gain'}:
+                excluded.append(position['symbol'])
+                position['projected_annual_dividends'] = None
+            elif rate and rate['payments_per_year']:
+                annual = position['quantity'] * rate['amount_per_share'] * rate['payments_per_year']
+                known_annual += annual
+                if rate['tax_character'] == 'dividend':
+                    classified_annual += annual
+                position.update(projected_annual_dividends=annual, regular_dividend_per_share=rate['amount_per_share'],
+                                payments_per_year=rate['payments_per_year'], rate_source=rate['source_url'],
+                                tax_character=rate['tax_character'])
+            else:
+                missing.append(position['symbol'])
+                position['projected_annual_dividends'] = None
+            positions.append(position)
+        market = sum(position['market_value'] for position in positions)
+        annual = None if missing or excluded else known_annual
+        calendar = []
+        paid_ids = {row[0] for row in conn.execute('SELECT declaration_id FROM dividend_payments')}
+        today = now.astimezone(EASTERN).date().isoformat()
+        receivable = 0.0
+        for row in conn.execute('SELECT * FROM dividend_declarations WHERE declared_at<=? ORDER BY pay_date,id', (now.isoformat(),)):
+            declaration = dict(row)
+            eligible = self._entitled(conn, declaration) if today >= declaration['ex_date'] else None
+            held = next((position['quantity'] for position in positions if position['symbol'] == declaration['symbol']), 0)
+            if eligible is not None and declaration['id'] not in paid_ids:
+                receivable += round(eligible * declaration['amount_per_share'], 2)
+            declaration.update(eligible_quantity=eligible, estimated_quantity_if_held=held,
+                               projected_cash_if_held=round((eligible if eligible is not None else held) * declaration['amount_per_share'], 2),
+                               payment_status='paid' if declaration['id'] in paid_ids else
+                               'eligible_unpaid' if eligible is not None else 'conditional_on_holding_before_ex_date')
+            calendar.append(declaration)
+        equity = meta['cash'] + market + receivable
+        classified_received = conn.execute("SELECT coalesce(sum(p.amount),0) FROM dividend_payments p "
+                                           "JOIN dividend_declarations d ON d.id=p.declaration_id WHERE d.tax_character='dividend'").fetchone()[0]
+        return {
+            'status': 'ready_for_review', 'paper_only': True, 'automatic_purchases': False,
+            'as_of': now.isoformat(), 'initial_capital': self.policy['capital'],
+            'cash': meta['cash'], 'market_value': market, 'equity': equity,
+            'realized_pnl': meta['realized_pnl'], 'unrealized_pnl': sum(position['unrealized_pnl'] for position in positions),
+            'dividends_received': meta['dividends_received'], 'total_pnl': equity - self.policy['capital'],
+            'cash_distributions_received': meta['dividends_received'],
+            'classified_dividend_income': classified_received, 'dividend_receivable': receivable,
+            'cash_distribution_basis': 'Cash distributions may include unclassified income or return of capital; classified dividend income is reported separately',
+            'positions': positions, 'stale_symbols': [position['symbol'] for position in positions if position['mark_stale']],
+            'goal_monthly': self.goal_monthly,
+            'required_annual_yield_pct': self.goal_monthly * 12 / self.policy['capital'] * 100,
+            'projected_annual_dividends': annual, 'projected_monthly_dividends': None if annual is None else annual / 12,
+            'projected_annual_regular_cash': annual, 'projected_monthly_regular_cash': None if annual is None else annual / 12,
+            'classified_projected_annual_dividend_income': classified_annual,
+            'known_annual_dividends': known_annual, 'missing_rate_symbols': missing,
+            'missing_classification_symbols': unclassified, 'excluded_income_symbols': excluded,
+            'projection_complete': not missing and not excluded,
+            'projection_basis': 'Last declared regular USD cash distribution annualized; gross before taxes, not guaranteed receipts or final tax-classified dividend income; known return of capital and capital gains excluded',
+            'uncertain_projected_months': ['Undeclared future payments and eligibility are not confirmed'],
+            'payment_calendar': calendar,
+            'allocation_weights': dict(TARGET_WEIGHTS),
+            'allocation_plan': [{'symbol': symbol, 'sector': sector, 'weight_pct': TARGET_WEIGHTS[symbol] * 100,
+                                 'budget': self.policy['capital'] * TARGET_WEIGHTS[symbol],
+                                 'next_step': 'Review issuer coverage and verify price, regular dividend and payment dates before paper purchase'}
+                                for symbol, sector in CANDIDATES.items()],
+            'yield_scenarios': [{'annual_yield_pct': rate, 'annual_income': self.policy['capital'] * rate / 100,
+                                 'monthly_average': self.policy['capital'] * rate / 1200,
+                                 'capital_needed_for_goal': self.goal_monthly * 1200 / rate, 'illustrative': True}
+                                for rate in (4, 6, 8, 12)],
+            'cost_assumption': '5 bps each side; paper fills, no brokerage orders',
+            'limits': dict(self.policy),
+        }
+
+    def status(self, now=None):
+        with self._connection() as conn:
+            return self._status(conn, self._now(now))

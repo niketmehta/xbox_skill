@@ -1,0 +1,90 @@
+from copy import deepcopy
+from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+
+from dividend_notifications import format_dividend_plan_message
+from dividend_portfolio import DividendPortfolio
+
+
+NOW = datetime(2026, 12, 21, 15, tzinfo=timezone.utc)
+
+
+class DividendNotificationTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self.folder.cleanup)
+        self.portfolio = DividendPortfolio(Path(self.folder.name) / 'income.db',
+                                           config=SimpleNamespace(), clock=lambda: NOW)
+
+    def test_preview_uses_actual_cash_and_marks_approval_and_deployment_state(self):
+        status = self.portfolio.status(NOW)
+        message = format_dividend_plan_message(status, test=True)
+        self.assertTrue(message.startswith('TEST PREVIEW - DIVIDEND PLANNER'))
+        self.assertIn('Monday, Dec 21, 2026 (pending your approval)', message)
+        self.assertIn('Separate paper capital $25,000.00 | Cash $25,000.00', message)
+        self.assertIn('Holdings: 0', message)
+        self.assertIn('Regular cash run-rate: $0.00/month (no holdings)', message)
+        self.assertIn('Cash distributions received: $0.00', message)
+        self.assertIn('Classified dividend income received: $0.00', message)
+        self.assertIn('Preview only; not deployed. No brokerage orders.', message)
+        self.assertLessEqual(len(message), 1800)
+
+    def test_goal_and_scenarios_are_not_reported_as_dividends_earned(self):
+        message = format_dividend_plan_message(self.portfolio.status(NOW), test=True)
+        self.assertIn('$1,000.00/month requires 48% annual cash yield before tax', message)
+        self.assertIn('Goal is unfunded', message)
+        self.assertIn('not a sustainable yield expectation', message)
+        self.assertIn('4% -> $83.33 | 6% -> $125.00 | 8% -> $166.67', message)
+        self.assertIn('Yield examples, not forecasts', message)
+
+    def test_proposed_stock_allocation_and_cadence_remain_a_plan(self):
+        message = format_dividend_plan_message(self.portfolio.status(NOW), test=True)
+        self.assertIn('Proposed allocation: $2,500.00 per name', message)
+        self.assertIn('O, ADC, MAIN, ARCC, VZ, XOM, DUK, JNJ, PG, KO', message)
+        self.assertIn('Monthly payers: O, ADC, MAIN', message)
+        self.assertIn('Entry caps: 10% per stock; 25% per sector', message)
+        self.assertIn('review quarterly', message)
+        self.assertIn('ex-date eligibility and the payment date', message)
+        self.assertIn('Dividend capture is not free profit', message)
+
+    def test_missing_held_dividend_rates_stay_unknown_instead_of_zero(self):
+        status = self.portfolio.record_paper_buy('O', 10, 50, NOW, 'paper quote', now=NOW)
+        self.assertIsNone(status['projected_monthly_regular_cash'])
+        message = format_dividend_plan_message(status, test=True)
+        self.assertIn('Holdings: 1', message)
+        self.assertIn('Regular cash run-rate: unknown/month', message)
+        self.assertNotIn('(no holdings)', message)
+        self.assertNotIn('no holdings assumed', message)
+
+    def test_formatter_does_not_mutate_the_status_or_portfolio(self):
+        status = self.portfolio.status(NOW)
+        previous = deepcopy(status)
+        format_dividend_plan_message(status, test=True)
+        self.assertEqual(status, previous)
+        self.assertEqual(self.portfolio.status(NOW), previous)
+
+    def test_non_test_format_does_not_claim_test_or_pending_deployment(self):
+        message = format_dividend_plan_message(self.portfolio.status(NOW), start_date='2026-12-28')
+        self.assertTrue(message.startswith('DIVIDEND PAPER PLANNER'))
+        self.assertIn('Monday, Dec 28, 2026', message)
+        self.assertNotIn('TEST PREVIEW', message)
+        self.assertNotIn('not deployed', message)
+        self.assertNotIn('pending your approval', message)
+        self.assertIn('Paper planning only; no brokerage orders.', message)
+
+    def test_nonfinite_values_do_not_turn_into_fake_income(self):
+        status = self.portfolio.status(NOW)
+        status.update(projected_monthly_regular_cash=float('nan'),
+                      cash_distributions_received=None, classified_dividend_income=float('inf'))
+        message = format_dividend_plan_message(status, test=True)
+        self.assertIn('Regular cash run-rate: unknown/month', message)
+        self.assertIn('Cash distributions received: unknown', message)
+        self.assertNotIn('$nan', message)
+        self.assertNotIn('$inf', message)
+
+
+if __name__ == '__main__':
+    unittest.main()

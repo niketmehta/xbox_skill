@@ -15,6 +15,7 @@ import pytz
 
 from config import Config
 from market_calendar import MarketCalendar
+from trade_presentation import trade_presentation
 
 
 UTC = timezone.utc
@@ -142,8 +143,13 @@ class SwingCampaign:
 
     def list_pending_signals(self):
         with self._connection() as conn:
-            return [{**json.loads(row["payload_json"]), "id": row["id"]} for row in conn.execute(
+            signals = [{**json.loads(row["payload_json"]), "id": row["id"]} for row in conn.execute(
                 "SELECT * FROM campaign_signals WHERE delivered_at IS NULL ORDER BY id")]
+        for signal in signals:
+            if signal.get('action') == 'BUY':
+                signal.update(trade_presentation(signal.get('entry_price'), signal.get('stop_loss'),
+                                                 signal.get('target_price'), horizon='WEEK'))
+        return signals
 
     def mark_signal_delivered(self, signal_id):
         with self._connection() as conn:
@@ -246,6 +252,9 @@ class SwingCampaign:
         self._update_pause(conn, now)
         meta, positions, equity = self._account(conn)
         for position in positions:
+            # Show the original trade's planned reward/risk even after a stop tightens.
+            position.update(trade_presentation(position['entry_price'], position['initial_stop'],
+                                               position['target_price'], horizon='WEEK'))
             position["unrealized_pnl"] = position["quantity"] * (position["last_price"] - position["entry_price"]) - position["entry_fee"]
             position["market_value"] = position["quantity"] * position["last_price"]
             position["stop_risk"] = self._stop_risk(position)
@@ -426,5 +435,6 @@ class SwingCampaign:
                 "entry_price": price, "stop_loss": stop, "target_price": target, "sector": sector,
                 "strategy": strategy, "entry_fee": fee, "entry_time": now.isoformat(),
                 "stop_risk": quantity * stop_unit_risk}
+        result.update(trade_presentation(price, stop, target, horizon='WEEK'))
         self._record_signal(conn, f"BUY:{cursor.lastrowid}", result, now)
         return result

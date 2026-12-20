@@ -2,6 +2,55 @@
 
 An equities research and paper trading system with explicit entry, target, stop and sell signals. The swing paper portfolio holds positions overnight until an exit rule triggers.
 
+## Recommendation displays and dividend paper portfolio
+
+Recommendations, watchlist rows, held swing positions and message previews now
+include a fixed **1-10 reward/risk score** beside the raw payoff ratio. The score
+is `floor(2 * reward/risk)`, bounded to 1-10: 2R maps to 4/10, 2.5R to 5/10,
+and 5R or more to 10/10. Invalid levels show N/A. This measures payoff magnitude,
+not trade probability or safety. Trade filters continue to use the raw ratio.
+
+Targets also show a planning window from entry: 3-10 trading sessions for WEEK,
+15-45 for MONTH. These are strategy review windows, not calibrated arrival
+forecasts. The swing campaign still exits by stop, target or trend failure.
+
+The separate **dividend-stock paper portfolio** starts with another $25,000 in
+`dividend_paper.db`. Its $1,000 monthly goal needs a 48% annual cash yield before
+tax; the planner treats that as an unfunded goal and shows yield/capital scenarios.
+The approved ten-stock allocation assigns **10% ($2,500 including costs)** to
+each of O, ADC, MAIN, ARCC, VZ, XOM, DUK, JNJ, PG and KO. Whole-share sizing
+leaves residual cash. See the [dividend income plan](reports/dividend-income-plan.md).
+
+`GET /api/dividends` shows the ledger and allocation plan. Source-documented
+paper buys/sells can be recorded with `POST /api/dividends/paper-trade`; it takes
+`side`, `symbol`, `quantity`, `price`, a timezone-aware `observed_at` and `source`.
+Only fresh prices and cash-funded allowed stocks qualify. Record verified USD
+declarations at `POST /api/dividends/declarations`, including the actual ex-date
+and payment date; `POST /api/dividends/payments/process` posts due eligible paper
+cash once. Regular versus supplemental payments, receivables, unclassified cash,
+and classified dividend income remain separate. No endpoint places broker orders.
+
+The full digest daemon owns the dividend paper worker when
+`DIVIDEND_PORTFOLIO_ENABLED=true`. Its planned start is December 21, 2026.
+It allocates each approved name once using fresh completed regular-session
+minute prices, after the first 30 minutes of the session. Missing/stale prices
+or research prevent that entry; later scans can retry unfilled names. Manual
+sales are never automatically bought back. Cash receipts are not automatically
+reinvested. No operation routes an order to a broker.
+
+Quiet checks run every five minutes. WhatsApp updates are weekly after 10 a.m.
+Eastern on the first trading session of the week, monthly after the final
+session closes, and quarterly for a review reminder. Funded paper purchases,
+verified payments and verified reference-rate cuts can trigger separate events.
+Durable event keys suppress repeats after restarts. Broader corporate news and
+payout coverage still require research; this is not a comprehensive live news
+feed. The December 20 reference has all ten regular rates and four verified
+future payment events. Missing ex-dates remain flagged and never create cash.
+
+`py -3 daily_digest_runner.py --dividend-portfolio-status` reads the ledger.
+`--scan-dividend-portfolio --dry-run` runs a paper scan without delivery;
+it can change the paper ledger when the worker is enabled and the session qualifies.
+
 ## Swing paper portfolio
 
 The independent campaign starts Monday, December 21, 2026 with $25,000. It

@@ -160,6 +160,7 @@ class IntradayAlertsTests(unittest.TestCase):
         self.config.SIMULATION_ENABLED = False
         self.config.SWING_CAMPAIGN_ENABLED = False
         self.config.INTRADAY_PAPER_ENABLED = False
+        self.config.DIVIDEND_PORTFOLIO_ENABLED = False
         with patch.object(daily_digest_runner, 'Config', return_value=self.config), \
              patch.object(daily_digest_runner, 'schedule_weekdays'), \
              patch.object(daily_digest_runner.schedule, 'every') as every, \

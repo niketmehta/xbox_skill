@@ -12,6 +12,13 @@ from config import Config
 from council_memory import CouncilLearningMemory
 from data_provider import MarketDataProvider
 from notifications import NotificationService
+from trade_presentation import (
+    format_reward_risk,
+    format_target_timeframe,
+    reward_risk_score,
+    target_timeframe,
+    trade_presentation,
+)
 
 
 class TradeSimulationEngine:
@@ -939,6 +946,9 @@ class TradeSimulationEngine:
             "exit_target": exit_target,
             "stop_loss": stop_loss,
             "risk_reward": round(risk_reward, 2),
+            "risk_reward_score": reward_risk_score(round(risk_reward, 2)),
+            "risk_reward_label": format_reward_risk(round(risk_reward, 2)),
+            "target_timeframe": target_timeframe(pick.get("horizon", "WEEK")),
             "target_upside_pct": round(target_upside_pct, 2),
             "stop_risk_pct": round(stop_risk_pct, 2),
             "drop_from_reference_pct": round(drop_from_reference_pct, 2),
@@ -1490,8 +1500,9 @@ def format_entry_alert_message(scan: Dict) -> str:
         lines.append(
             (
                 f"Target ${alert.get('exit_target', 0):.2f} | "
+                f"{format_target_timeframe(metrics.get('target_timeframe') or alert.get('horizon', 'WEEK'))} | "
                 f"stop ${alert.get('stop_loss', 0):.2f} | "
-                f"R/R {metrics.get('risk_reward', 0):.2f}x"
+                f"{format_reward_risk(metrics.get('risk_reward'))}"
             )
         )
         lines.append(
@@ -1575,7 +1586,9 @@ def format_open_capture_message(capture: Dict) -> str:
                 f"entry ${trade.get('entry_price', 0):.2f} | "
                 f"sim ${entry_value:.2f} x {trade.get('quantity', 0):.4f} | "
                 f"target ${trade.get('exit_target', 0):.2f} "
-                f"stop ${trade.get('stop_loss', 0):.2f}"
+                f"[{format_target_timeframe(trade.get('target_timeframe') or trade.get('horizon', 'WEEK'))}] "
+                f"stop ${trade.get('stop_loss', 0):.2f} | "
+                f"{trade_presentation(trade.get('entry_price'), trade.get('stop_loss'), trade.get('exit_target'))['risk_reward_label']}"
             )
         )
 
