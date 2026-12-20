@@ -2,7 +2,8 @@ import pandas as pd
 import numpy as np
 import requests
 from csv import DictReader
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from io import StringIO
 from typing import Dict, List, Optional, Tuple
 import logging
 from config import Config
@@ -61,6 +62,8 @@ class MarketDataProvider:
         # VIX / market regime cache
         self._regime_cache: Optional[Dict] = None
         self._regime_cache_time: Optional[datetime] = None
+        self._last_good_regime: Optional[Dict] = None
+        self._macro_context_provider = None
         # Fundamentals cache
         self._fundamentals_cache: Dict[str, Dict] = {}
         # SPY data for relative-strength calculations
@@ -655,45 +658,133 @@ class MarketDataProvider:
 
     # ── Market regime (VIX) — cached for 5 minutes ─────────────────
     def get_market_regime(self) -> Dict:
-        """Fetch VIX and classify market regime (cached 5 min).
+        """Classify a recent, completed daily VIX observation, never a default.
 
-        Returns:
-            dict with keys: vix, regime ('LOW_VOL', 'NORMAL', 'HIGH_VOL', 'EXTREME_FEAR'),
-            position_multiplier (0.0–1.0)
+        Unknown data retains the existing 0.8 sizing fallback for compatibility;
+        that fallback is a policy value and is not an observed market regime.
+        Daily date labels are not represented as live quote timestamps.
         """
-        if (self._regime_cache is not None and
-                self._cache_valid(self._regime_cache_time, self.VIX_CACHE_TTL)):
-            return self._regime_cache
+        now = self._regime_now()
+        today = now.astimezone(pytz.timezone('US/Eastern')).date()
+        cached = getattr(self, '_regime_cache', None)
+        cached_at = getattr(self, '_regime_cache_time', None)
+        if cached is not None and cached_at is not None:
+            if cached_at.tzinfo is None:
+                cached_at = cached_at.replace(tzinfo=timezone.utc)
+            age = (now - cached_at).total_seconds()
+            observation = cached.get('observed_at')
+            date_valid = (cached.get('data_status') != 'available' or not observation or
+                          0 <= (today - pd.Timestamp(observation).date()).days <= 4)
+            if 0 <= age < self.VIX_CACHE_TTL and date_valid:
+                return dict(cached)
 
-        default = {'vix': 20, 'regime': 'NORMAL', 'position_multiplier': 0.8}
-        try:
-            vix_data = self._get_history('^VIX', period='5d', interval='1d')
-            if vix_data.empty:
-                return self._regime_cache or default
+        failures = []
+        last_observation = None
+        source = 'configured_history_provider'
+        sources = [('configured_history_provider', self._get_vix_history)]
+        if getattr(self.config, 'VIX_CBOE_FALLBACK_ENABLED', True):
+            sources.append(('cboe_daily_csv', self._get_cboe_vix_history))
+        for source, fetch in sources:
+            try:
+                data = fetch()
+                vix, observation = self._validated_vix_close(data, today)
+                last_observation = observation
+                if (today - pd.Timestamp(observation).date()).days > 4:
+                    raise ValueError('Latest completed daily VIX observation is stale')
+                if vix < self.config.VIX_LOW:
+                    regime, multiplier = 'LOW_VOL', 1.0
+                elif vix < self.config.VIX_MODERATE:
+                    regime, multiplier = 'NORMAL', 0.8
+                elif vix < self.config.VIX_HIGH:
+                    regime, multiplier = 'HIGH_VOL', 0.5
+                else:
+                    regime, multiplier = 'EXTREME_FEAR', 0.25
+                result = {
+                    'vix': vix, 'regime': regime,
+                    'position_multiplier': multiplier,
+                    'position_multiplier_basis': 'observed_daily_vix_band',
+                    'data_status': 'available', 'is_stale': False,
+                    'source': source, 'observed_at': observation,
+                    'fetched_at': now.isoformat(), 'reason': None,
+                    'observation_type': 'completed_daily_close',
+                }
+                if source == 'cboe_daily_csv':
+                    result['source_url'] = self.CBOE_VIX_URL
+                self._last_good_regime = dict(result)
+                self._regime_cache, self._regime_cache_time = dict(result), now
+                return result
+            except Exception as error:
+                failures.append(f'{source}: {type(error).__name__}: {error}')
 
-            vix = float(vix_data['Close'].iloc[-1])
+        last_good = getattr(self, '_last_good_regime', None)
+        stale = bool(last_good or last_observation)
+        result = {
+            'vix': None, 'regime': 'UNKNOWN', 'position_multiplier': 0.8,
+            'position_multiplier_basis': 'conservative_legacy_fallback_not_observed',
+            'data_status': 'stale' if stale else 'unavailable',
+            'is_stale': stale, 'source': source,
+            'observed_at': last_observation or (
+                last_good.get('observed_at') if last_good else None),
+            'fetched_at': now.isoformat(), 'reason': '; '.join(failures),
+            'observation_type': 'completed_daily_close',
+        }
+        if last_good:
+            result['last_known_vix'] = last_good['vix']
+            result['last_known_source'] = last_good['source']
+            result['last_known_observed_at'] = last_good['observed_at']
+        self._regime_cache, self._regime_cache_time = dict(result), now
+        return result
 
-            if vix < self.config.VIX_LOW:
-                regime = 'LOW_VOL'
-                mult = 1.0
-            elif vix < self.config.VIX_MODERATE:
-                regime = 'NORMAL'
-                mult = 0.8
-            elif vix < self.config.VIX_HIGH:
-                regime = 'HIGH_VOL'
-                mult = 0.5
-            else:
-                regime = 'EXTREME_FEAR'
-                mult = 0.25
+    CBOE_VIX_URL = 'https://cdn-api.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv'
 
-            result = {'vix': vix, 'regime': regime, 'position_multiplier': mult}
-            self._regime_cache = result
-            self._regime_cache_time = datetime.now()
-            return result
+    def _regime_now(self):
+        clock = getattr(self, '_clock', None)
+        now = clock() if clock else datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        return now.astimezone(timezone.utc)
 
-        except Exception as e:
-            self.logger.error(f"Error fetching VIX: {e}")
-            return self._regime_cache or default
+    def _get_vix_history(self):
+        return self._get_history('^VIX', period='5d', interval='1d')
+
+    def _get_cboe_vix_history(self):
+        """Official daily history linked from Cboe's VIX historical-data page."""
+        response = self._http.get(self.CBOE_VIX_URL, timeout=5)
+        response.raise_for_status()
+        frame = pd.read_csv(StringIO(response.text))
+        if 'DATE' not in frame.columns or 'CLOSE' not in frame.columns:
+            raise ValueError('Unexpected Cboe VIX CSV columns')
+        frame.index = pd.to_datetime(frame['DATE'], format='%m/%d/%Y', errors='raise')
+        return frame.rename(columns={'CLOSE': 'Close'})
+
+    @staticmethod
+    def _validated_vix_close(data, today):
+        if data is None or data.empty or 'Close' not in data.columns:
+            raise ValueError('No daily VIX history is available')
+        dates = [pd.Timestamp(value).date() for value in data.index]
+        if any(pd.isna(value) for value in dates):
+            raise ValueError('Invalid VIX observation date')
+        if any(day > today for day in dates):
+            raise ValueError('Future-dated VIX observation')
+        # Current-session daily bars can still be forming. Use completed past days.
+        completed = [(day, value) for day, value in zip(dates, data['Close'])
+                     if day < today]
+        if not completed:
+            raise ValueError('No completed daily VIX observation is available')
+        day, raw_value = max(completed, key=lambda row: row[0])
+        value = float(raw_value)
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError('Invalid daily VIX close')
+        return value, day.isoformat()
+
+    def get_macro_context(self) -> Dict:
+        """Lazy read-only FRED context, independently cached for one hour."""
+        if getattr(self, '_macro_context_provider', None) is None:
+            from macro_context import MacroContextProvider
+            self._macro_context_provider = MacroContextProvider(
+                config=self.config, session=getattr(self, '_http', None),
+                clock=getattr(self, '_clock', None))
+        return self._macro_context_provider.get_context()
 
     # ── Relative strength vs SPY ────────────────────────────────────
     def get_relative_strength(self, symbol: str, period: str = '3mo') -> Dict:

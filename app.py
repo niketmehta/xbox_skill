@@ -17,6 +17,8 @@ from trading_agent import TradingAgent
 from swing_runner import campaign_status, SwingCampaignMonitor
 from trade_presentation import trade_presentation
 from dividend_portfolio import DividendPortfolio
+from swing_learning import SwingLearningJob
+from macro_context import MacroContextProvider
 
 # JSON encoder to handle numpy types
 class NumpyJSONEncoder(json.JSONEncoder):
@@ -38,6 +40,8 @@ CORS(app)
 # Global trading agent instance
 trading_agent = None
 agent_thread = None
+_macro_provider = None
+_macro_lock = threading.Lock()
 
 def start_trading_agent():
     global trading_agent
@@ -201,6 +205,27 @@ def get_status():
     try:
         status = trading_agent.get_status()
         return jsonify(status)
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/learning')
+def get_learning_health():
+    """Read audited learning coverage without running a job or fetching prices."""
+    try:
+        return jsonify(SwingLearningJob(config=Config()).health())
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/macro')
+def get_macro_context():
+    global _macro_provider
+    try:
+        with _macro_lock:
+            if _macro_provider is None:
+                _macro_provider = MacroContextProvider(config=Config())
+            return jsonify(_macro_provider.get_context())
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
@@ -1035,6 +1060,7 @@ def get_notification_config():
             'enabled': ns.is_enabled(),
             'openclaw_enabled': ns.is_openclaw_enabled(),
             'openclaw_target': ns.get_openclaw_target(),
+            'recipient_locked': True,
             'openclaw_allowed_targets': ns.get_openclaw_allowed_targets()
         })
     except Exception as e:

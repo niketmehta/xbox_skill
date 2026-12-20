@@ -241,8 +241,16 @@
         <span id="regime-value" class="regime-value regime-normal">Loading...</span>
         <span class="regime-label" style="margin-left:auto;">VIX:</span>
         <span id="regime-vix" class="regime-value">--</span>
-        <span class="regime-label">Position Sizing:</span>
+        <span class="regime-label">Legacy sizing factor:</span>
         <span id="regime-mult" class="regime-value">--</span>
+    </div>
+
+    <div class="card" style="margin-bottom:20px;">
+        <div class="card-header">Learning and macro data</div>
+        <p id="learning-health" class="metric-label">Loading learning audit...</p>
+        <p id="macro-health" class="metric-label">Loading macro observations...</p>
+        <div id="macro-observations" class="metric-label"></div>
+        <p class="metric-label">Closed paper outcomes and observed missed movers are recorded separately. Macro observations provide dated context; they do not automatically rewrite the strategy or risk limits.</p>
     </div>
 
     <div class="card" style="margin-bottom:20px;">
@@ -408,7 +416,7 @@
         <div class="card-header"><span class="card-header-icon">&#128241;</span> WhatsApp Notifications</div>
         <div class="notif-panel">
             <div class="notif-row">
-                <input type="text" class="notif-input" id="openclaw-target" placeholder="WhatsApp target (e.g. +1234567890)">
+                <input type="text" class="notif-input" id="openclaw-target" readonly title="Locked to the configured owner; groups and broadcasts are disabled.">
                 <button class="btn" style="background:#6366f1;padding:6px 14px;font-size:.9em;" onclick="saveNotifConfig()">Save</button>
                 <button class="btn" style="background:#22c55e;padding:6px 14px;font-size:.9em;" onclick="testOpenClawWhatsApp()">Test WhatsApp</button>
             </div>
@@ -441,6 +449,7 @@
         document.addEventListener('DOMContentLoaded', function() {
             refreshDashboard();
             refreshPaperResearch();
+            refreshEvidence();
             startAutoRefresh();
             initializeAutoWatchlist();
     loadNotifConfig();
@@ -527,6 +536,7 @@ async function refreshLight() {
 // Heavy refresh — market-data endpoints
 async function refreshHeavy() {
     try {
+        refreshEvidence();
         await refreshPaperResearch();
         await refreshWatchlist();
         // Small delay before market movers to avoid burst
@@ -711,26 +721,58 @@ async function refreshMarketRegime() {
         const data = await resp.json();
         if (data.error || !data.market_regime) return;
         const r = data.market_regime;
-        const vix = r.vix || 0;
-        const regime = r.regime || 'NORMAL';
-        const mult = r.position_multiplier || 1;
+        const vix = r.vix;
+        const regime = r.regime || 'UNKNOWN';
+        const mult = r.position_multiplier;
+        const known = regime !== 'UNKNOWN' && r.data_status === 'available' && !r.is_stale;
 
         const regimeLabels = {
             'LOW_VOL': 'Low Volatility', 'NORMAL': 'Normal',
-            'HIGH_VOL': 'High Volatility', 'EXTREME_FEAR': 'Extreme Fear'
+            'HIGH_VOL': 'High Volatility', 'EXTREME_FEAR': 'Extreme Fear',
+            'UNKNOWN': 'Unknown / data unavailable'
         };
         const regimeClasses = {
             'LOW_VOL': 'regime-low', 'NORMAL': 'regime-normal',
             'HIGH_VOL': 'regime-high', 'EXTREME_FEAR': 'regime-extreme'
         };
-        const cls = regimeClasses[regime] || 'regime-normal';
+        const cls = regimeClasses[regime] || 'regime-high';
 
         document.getElementById('regime-value').textContent = regimeLabels[regime] || regime;
         document.getElementById('regime-value').className = 'regime-value ' + cls;
-        document.getElementById('regime-vix').textContent = vix.toFixed(1);
+        document.getElementById('regime-vix').textContent = known && Number.isFinite(vix) ? vix.toFixed(1) : 'Unavailable';
+        document.getElementById('regime-strip').title = [r.source, r.observed_at, r.reason].filter(Boolean).join(' | ');
         document.getElementById('regime-vix').className = 'regime-value ' + cls;
-        document.getElementById('regime-mult').textContent = (mult * 100).toFixed(0) + '%';
+        document.getElementById('regime-mult').textContent = Number.isFinite(mult) ? (mult * 100).toFixed(0) + '%' + (known ? '' : ' fallback') : 'Unavailable';
     } catch (e) { /* silent */ }
+}
+
+async function refreshEvidence() {
+    await Promise.allSettled([
+        (async () => {
+            const response = await fetch('/api/learning');
+            const data = await response.json();
+            if (!response.ok || data.error) throw new Error(data.error || 'Learning audit unavailable');
+            const last = data.last_run;
+            document.getElementById('learning-health').textContent =
+                `Swing learning: ${data.enabled ? 'enabled' : 'disabled'}; starts ${data.start_date}. ` +
+                `${data.closed_outcomes_learned || 0} closed outcomes learned; ${data.lesson_count || 0} swing lessons. ` +
+                (last ? `Last session ${last.lesson_date}: ${last.status}. ` : 'No completed swing learning session yet. ') +
+                `All-source memory: ${data.all_sources_lesson_count || 0} lessons, latest ${data.all_sources_latest_lesson_date || 'none'}.`;
+        })().catch(error => { document.getElementById('learning-health').textContent = error.message; }),
+        (async () => {
+            const response = await fetch('/api/macro');
+            const data = await response.json();
+            if (!response.ok || data.error) throw new Error(data.error || 'Macro context unavailable');
+            document.getElementById('macro-health').textContent = `FRED macro context: ${data.data_status}. Latest revised observations; publication vintages unavailable.`;
+            const container = document.getElementById('macro-observations');
+            container.replaceChildren();
+            Object.values(data.series || {}).forEach(item => {
+                const line = document.createElement('p');
+                line.textContent = `${item.name}: ${item.value ?? 'unavailable'} ${item.unit || ''}; observed ${item.observed_at || 'unknown'}; ${item.data_status}.`;
+                container.append(line);
+            });
+        })().catch(error => { document.getElementById('macro-health').textContent = error.message; })
+    ]);
 }
 
 // ── Agent status ───────────────────────────────────────────

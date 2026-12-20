@@ -1,6 +1,8 @@
 import json
 import logging
+import math
 import sqlite3
+from contextlib import closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -17,6 +19,7 @@ class CouncilLearningMemory:
     SYMBOL_SCOPE = "SYMBOL"
     MISSED_SECTOR_SCOPE = "MISSED_SECTOR"
     MISSED_SYMBOL_SCOPE = "MISSED_SYMBOL"
+    SWING_PREFIX = "SWING_"
 
     SECTOR_FALLBACKS = {
         "AAPL": "Mega-cap Technology",
@@ -82,7 +85,7 @@ class CouncilLearningMemory:
         self._init_database()
 
     def _init_database(self):
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS council_learning_lessons (
@@ -296,22 +299,22 @@ class CouncilLearningMemory:
         max_lessons = max(1, int(limit or getattr(self.config, "COUNCIL_RAG_MAX_LESSONS", 6)))
         since = (datetime.now() - timedelta(days=lookback_days)).date().isoformat()
 
-        clauses = ["(scope_type = ? AND scope_key = ?)"]
-        params: List[str] = [self.MARKET_SCOPE, "ALL"]
+        clauses = ["(scope_type IN (?, ?) AND scope_key = ?)"]
+        params: List[str] = [self.MARKET_SCOPE, self.SWING_PREFIX + self.MARKET_SCOPE, "ALL"]
         if symbol:
-            clauses.append("(scope_type = ? AND scope_key = ?)")
-            params.extend([self.SYMBOL_SCOPE, symbol])
-            clauses.append("(scope_type = ? AND scope_key = ?)")
-            params.extend([self.MISSED_SYMBOL_SCOPE, symbol])
+            clauses.append("(scope_type IN (?, ?) AND scope_key = ?)")
+            params.extend([self.SYMBOL_SCOPE, self.SWING_PREFIX + self.SYMBOL_SCOPE, symbol])
+            clauses.append("(scope_type IN (?, ?) AND scope_key = ?)")
+            params.extend([self.MISSED_SYMBOL_SCOPE, self.SWING_PREFIX + self.MISSED_SYMBOL_SCOPE, symbol])
         if self._usable_sector(sector):
-            clauses.append("(scope_type = ? AND scope_key = ?)")
-            params.extend([self.SECTOR_SCOPE, sector])
-            clauses.append("(scope_type = ? AND scope_key = ?)")
-            params.extend([self.MISSED_SECTOR_SCOPE, sector])
+            clauses.append("(scope_type IN (?, ?) AND scope_key = ?)")
+            params.extend([self.SECTOR_SCOPE, self.SWING_PREFIX + self.SECTOR_SCOPE, sector])
+            clauses.append("(scope_type IN (?, ?) AND scope_key = ?)")
+            params.extend([self.MISSED_SECTOR_SCOPE, self.SWING_PREFIX + self.MISSED_SECTOR_SCOPE, sector])
         params.append(since)
 
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(sqlite3.connect(self.db_path)) as conn, conn:
                 conn.row_factory = sqlite3.Row
                 rows = conn.execute(
                     f"""
@@ -340,6 +343,7 @@ class CouncilLearningMemory:
         for row in rows:
             item = dict(row)
             scope_type = item["scope_type"]
+            base_scope = self._base_scope(scope_type)
             weight = self._scope_weight(scope_type)
             recency = self._recency_weight(item.get("lesson_date"), lookback_days)
             adjustment = self._safe_float(item.get("score_adjustment")) * weight * recency
@@ -356,18 +360,18 @@ class CouncilLearningMemory:
                 "trade_count": int(item.get("trade_count") or 0),
             }
             lessons.append(lesson)
-            if scope_type in (self.SYMBOL_SCOPE, self.MISSED_SYMBOL_SCOPE):
+            if base_scope in (self.SYMBOL_SCOPE, self.MISSED_SYMBOL_SCOPE):
                 symbol_count += 1
                 symbol_adjustment += adjustment
                 if (
-                    scope_type == self.SYMBOL_SCOPE
+                    base_scope == self.SYMBOL_SCOPE
                     and
                     lesson["trade_count"] >= max(2, int(getattr(self.config, "TOP_RECOMMENDATIONS_HISTORY_MIN_TRADES", 2)))
                     and lesson["avg_pnl_pct"] <= -2.0
                     and lesson["win_rate"] <= 0.25
                 ):
                     cooldown = True
-            elif scope_type in (self.SECTOR_SCOPE, self.MISSED_SECTOR_SCOPE):
+            elif base_scope in (self.SECTOR_SCOPE, self.MISSED_SECTOR_SCOPE):
                 sector_count += 1
                 sector_adjustment += adjustment
             else:
@@ -400,7 +404,7 @@ class CouncilLearningMemory:
         symbol = str(symbol or "").strip().upper()
         if not symbol or not self._usable_sector(sector):
             return
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute(
                 """
                 INSERT INTO council_symbol_sectors (symbol, sector, source, updated_at)
@@ -418,7 +422,7 @@ class CouncilLearningMemory:
         if not symbol:
             return self.UNKNOWN_SECTOR
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(sqlite3.connect(self.db_path)) as conn, conn:
                 row = conn.execute(
                     "SELECT sector FROM council_symbol_sectors WHERE symbol = ?",
                     (symbol,),
@@ -430,7 +434,7 @@ class CouncilLearningMemory:
         return self.SECTOR_FALLBACKS.get(symbol, self.UNKNOWN_SECTOR)
 
     def _load_trade_rows(self, trade_date: str) -> List[Dict]:
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 """
@@ -450,7 +454,7 @@ class CouncilLearningMemory:
             return {}
         placeholders = ",".join("?" for _ in run_ids)
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(sqlite3.connect(self.db_path)) as conn, conn:
                 conn.row_factory = sqlite3.Row
                 rows = conn.execute(
                     f"""
@@ -551,7 +555,7 @@ class CouncilLearningMemory:
         )
 
     def _upsert_lesson(self, lesson: Dict):
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute(
                 """
                 INSERT INTO council_learning_lessons
@@ -593,6 +597,7 @@ class CouncilLearningMemory:
             )
 
     def _scope_weight(self, scope_type: str) -> float:
+        scope_type = self._base_scope(scope_type)
         if scope_type == self.SYMBOL_SCOPE:
             return float(getattr(self.config, "COUNCIL_RAG_SYMBOL_WEIGHT", 1.0))
         if scope_type == self.MISSED_SYMBOL_SCOPE:
@@ -605,6 +610,117 @@ class CouncilLearningMemory:
                 * float(getattr(self.config, "COUNCIL_RAG_MISSED_MOVER_WEIGHT", 0.60))
             )
         return float(getattr(self.config, "COUNCIL_RAG_MARKET_WEIGHT", 0.20))
+
+    @classmethod
+    def _base_scope(cls, scope_type):
+        return scope_type[len(cls.SWING_PREFIX):] if scope_type.startswith(cls.SWING_PREFIX) else scope_type
+
+    def learn_from_swing_trades(self, lesson_date: str, trades: List[Dict]) -> Dict:
+        """Replace this date's source-isolated closed-outcome groups, never old simulations.
+
+        The caller verifies regular-session timing and ledger arithmetic. This
+        method also rejects missing/non-finite outcomes and retains trade IDs.
+        """
+        if not getattr(self.config, 'COUNCIL_RAG_ENABLED', True):
+            return {'enabled': False, 'lessons_written': 0}
+        valid = []
+        for row in trades:
+            try:
+                values = [float(row[name]) for name in ('pnl', 'pnl_pct')]
+                if not all(math.isfinite(value) for value in values) or not row.get('trade_id'):
+                    continue
+                if row.get('source') != 'swing_campaign_closed' or not row.get('symbol'):
+                    continue
+                valid.append(row)
+            except (TypeError, KeyError, ValueError, OverflowError):
+                continue
+        groups = {}
+        if valid:
+            groups[(self.MARKET_SCOPE, 'ALL')] = valid
+        for row in valid:
+            symbol = str(row['symbol']).strip().upper()
+            sector = str(row.get('sector') or self.sector_for_symbol(symbol))
+            self.remember_symbol_sector(symbol, sector, source='swing_campaign_closed')
+            groups.setdefault((self.SYMBOL_SCOPE, symbol), []).append(row)
+            if self._usable_sector(sector):
+                groups.setdefault((self.SECTOR_SCOPE, sector), []).append(row)
+        lessons = []
+        for (scope, key), rows in groups.items():
+            stats = self._summarize_rows(rows)
+            adjustment = self._lesson_adjustment(stats)
+            lessons.append({
+                'lesson_date': lesson_date, 'generated_at': datetime.now().isoformat(),
+                'scope_type': self.SWING_PREFIX + scope, 'scope_key': key,
+                'sector': key if scope == self.SECTOR_SCOPE else None,
+                'symbol': key if scope == self.SYMBOL_SCOPE else None,
+                **stats, 'score_adjustment': adjustment,
+                'lesson_text': self._lesson_text(lesson_date, scope, key, stats, adjustment)
+                    .replace('simulated trades', 'closed swing paper trades, net of modeled costs'),
+                'metadata': {'source': 'swing_campaign_closed', 'exit_session': lesson_date,
+                             'trade_ids': sorted(int(row['trade_id']) for row in rows),
+                             'outcomes': rows},
+            })
+        self._replace_swing_groups(lesson_date, lessons, missed=False)
+        return {'enabled': True, 'lesson_date': lesson_date, 'lessons_written': len(lessons),
+                'closed_trade_count': len(valid)}
+
+    def learn_from_swing_misses(self, lesson_date: str, observations: List[Dict]) -> Dict:
+        """Store opportunity observations without manufacturing trades or P/L.
+
+        Bounded research-priority feedback still requires the current council
+        and entry checks. A subsequent gainer is not a demonstrated missed win.
+        """
+        if not getattr(self.config, 'COUNCIL_RAG_ENABLED', True):
+            return {'enabled': False, 'lessons_written': 0}
+        groups = {}
+        for row in observations:
+            symbol = str(row.get('symbol') or '').strip().upper()
+            change = self._safe_float(row.get('observed_change_pct'))
+            if not symbol or not math.isfinite(change) or change <= 0:
+                continue
+            groups.setdefault((self.MISSED_SYMBOL_SCOPE, symbol), []).append(row)
+            sector = row.get('sector') or self.sector_for_symbol(symbol)
+            if self._usable_sector(sector):
+                groups.setdefault((self.MISSED_SECTOR_SCOPE, sector), []).append(row)
+        lessons = []
+        for (scope, key), rows in groups.items():
+            avg = sum(row['observed_change_pct'] for row in rows) / len(rows)
+            # Opportunity priority, never an estimated return or win rate.
+            adjustment = min(3.0, max(1.0, avg / 3))
+            lessons.append({
+                'lesson_date': lesson_date, 'generated_at': datetime.now().isoformat(),
+                'scope_type': self.SWING_PREFIX + scope, 'scope_key': key,
+                'sector': key if scope == self.MISSED_SECTOR_SCOPE else rows[0].get('sector'),
+                'symbol': key if scope == self.MISSED_SYMBOL_SCOPE else None,
+                'trade_count': 0, 'winners': 0, 'losers': 0, 'total_pnl': 0.0,
+                'avg_pnl_pct': 0.0, 'win_rate': 0.0, 'score_adjustment': round(adjustment, 2),
+                'lesson_text': f'{key} on {lesson_date}: observed session gainer(s), '
+                    f'average +{avg:.2f}%, absent from all published picks and holdings. '
+                    'Research priority only; no executable profitable entry or simulated win established.',
+                'metadata': {'source': 'swing_missed_observation', 'observation_only': True,
+                             'observations': rows},
+            })
+        self._replace_swing_groups(lesson_date, lessons, missed=True)
+        return {'enabled': True, 'lesson_date': lesson_date, 'lessons_written': len(lessons),
+                'missed_observations': len(observations)}
+
+    def _replace_swing_groups(self, lesson_date, lessons, missed):
+        scopes = [self.SWING_PREFIX + scope for scope in
+                  ((self.MISSED_SYMBOL_SCOPE, self.MISSED_SECTOR_SCOPE) if missed else
+                   (self.MARKET_SCOPE, self.SYMBOL_SCOPE, self.SECTOR_SCOPE))]
+        fields = ('lesson_date', 'generated_at', 'scope_type', 'scope_key', 'sector', 'symbol',
+                  'trade_count', 'winners', 'losers', 'total_pnl', 'avg_pnl_pct', 'win_rate',
+                  'score_adjustment', 'lesson_text')
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute('BEGIN IMMEDIATE')
+            conn.execute('DELETE FROM council_learning_lessons WHERE lesson_date=? AND scope_type IN (?,?,?)'
+                         if not missed else 'DELETE FROM council_learning_lessons WHERE lesson_date=? AND scope_type IN (?,?)',
+                         (lesson_date, *scopes))
+            for lesson in lessons:
+                values = [lesson.get(field) for field in fields]
+                conn.execute('INSERT INTO council_learning_lessons (' + ','.join(fields) + ',metadata_json) '
+                             'VALUES (' + ','.join('?' for _ in range(len(fields) + 1)) + ')',
+                             (*values, json.dumps(lesson['metadata'], sort_keys=True)))
 
     def _recency_weight(self, lesson_date: Optional[str], lookback_days: int) -> float:
         try:
@@ -621,6 +737,9 @@ class CouncilLearningMemory:
             return ""
         snippets = []
         for lesson in lessons[:3]:
+            if lesson['scope_type'].startswith(self.SWING_PREFIX + 'MISSED_'):
+                snippets.append(f"{lesson['scope_key']}: observed opportunity; research priority only")
+                continue
             snippets.append(
                 f"{lesson['scope_type']} {lesson['scope_key']} "
                 f"{lesson['score_adjustment']:+.1f}: {lesson['avg_pnl_pct']:+.2f}% avg"

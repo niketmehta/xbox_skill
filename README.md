@@ -51,6 +51,38 @@ future payment events. Missing ex-dates remain flagged and never create cash.
 `--scan-dividend-portfolio --dry-run` runs a paper scan without delivery;
 it can change the paper ledger when the worker is enabled and the session qualifies.
 
+## Learning, macro context and delivery boundaries
+
+The digest service runs an independent swing-learning check every five minutes.
+After an authoritative session close, it records net closed paper-trade outcomes
+from the swing ledger, with stable identities and separate `SWING_*` memory scopes.
+It can recover closed outcomes after downtime. Missed-mover observations compare
+all eligible same-session published runs and holdings against a limited mover
+sample, then verify dated daily closes. They are observations, not assumed trades
+or profits. Historical missed movers are not reconstructed from today's prices.
+Coverage gaps remain visible. Existing lessons are preserved; retrieval is not
+model retraining or evidence of improved returns.
+
+`GET /api/learning` and `--swing-learning-status` read the audit without running
+learning or sending messages. `--learn-swing-once` runs the guarded post-close job.
+`SWING_LEARNING_ENABLED` controls the independent worker.
+
+VIX data carries its source, observation date and freshness status. Unavailable
+or stale observations produce `UNKNOWN`, never an invented normal market. The
+legacy sizing factor remains a labeled conservative fallback when data is absent.
+`MACRO_CONTEXT_ENABLED=true` enables cached, dated FRED observations for the
+effective federal funds rate, 2- and 10-year Treasury yields, CPI and unemployment.
+`GET /api/macro` exposes their status. These latest revised observations are
+read-only context, lack publication vintages and do not automatically change
+strategy weights or the campaign's risk limits.
+
+WhatsApp delivery requires an explicit `OPENCLAW_ALLOWED_TARGETS` containing
+exactly the configured E.164 `OPENCLAW_WHATSAPP_TARGET`. Each sender checks that
+pin before invoking OpenClaw. API settings and test requests cannot redirect it.
+Groups, broadcasts, contact aliases and multiple recipients are blocked. Gateway
+configuration also uses one direct-message owner and disables groups. Learning
+continues when WhatsApp is disabled or delivery fails.
+
 ## Swing paper portfolio
 
 The independent campaign starts Monday, December 21, 2026 with $25,000. It

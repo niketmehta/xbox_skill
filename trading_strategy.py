@@ -31,7 +31,7 @@ class TradingStrategy:
         self.data_provider = data_provider
         self.config = Config()
         self.logger = logging.getLogger(__name__)
-        # Cache market regime for 30 min
+        # The provider owns VIX freshness and its five-minute cache.
         self._regime_cache: Optional[Dict] = None
         self._regime_cache_time: datetime = datetime.min
 
@@ -89,6 +89,7 @@ class TradingStrategy:
                 'timestamp': datetime.now(),
                 'current_price': quote.get('current_price', 0),
                 'market_regime': regime,
+                'macro_context': self._get_macro_context(),
                 'signals': {
                     'momentum': momentum_signal,
                     'reversal': reversal_signal,
@@ -118,13 +119,25 @@ class TradingStrategy:
     # ── Helpers ──────────────────────────────────────────────────────
 
     def _get_market_regime(self) -> Dict:
-        """Get cached market regime."""
-        now = datetime.now()
-        if (self._regime_cache is None or
-                (now - self._regime_cache_time).total_seconds() > 1800):
-            self._regime_cache = self.data_provider.get_market_regime()
-            self._regime_cache_time = now
+        """Let the provider validate freshness; do not extend its cache here."""
+        self._regime_cache = self.data_provider.get_market_regime()
+        self._regime_cache_time = datetime.now()
         return self._regime_cache
+
+    def _get_macro_context(self) -> Dict:
+        """Context is informational and cannot interrupt technical analysis."""
+        fetch = getattr(self.data_provider, 'get_macro_context', None)
+        if callable(fetch):
+            try:
+                return fetch()
+            except Exception as error:
+                self.logger.warning(f'Macro context unavailable: {error}')
+        return {
+            'enabled': False, 'data_status': 'unavailable', 'series': {},
+            'fetched_at': None, 'as_of': None, 'point_in_time': False,
+            'affects_strategy': False,
+            'reason': 'Macro context provider is unavailable',
+        }
 
     def _get_data_for_horizon(self, symbol: str, horizon: str) -> Optional[pd.DataFrame]:
         if horizon == 'MONTH':
@@ -776,6 +789,9 @@ class TradingStrategy:
         elif regime.get('regime') == 'EXTREME_FEAR':
             risk_score += 2
             risk_factors.append(f"Extreme fear (VIX {regime.get('vix', 0):.1f})")
+        elif regime.get('regime') == 'UNKNOWN':
+            risk_factors.append(
+                'VIX data unavailable or stale; market regime is unknown')
 
         return {
             'score': risk_score,

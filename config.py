@@ -19,7 +19,8 @@ class Config:
     OPENCLAW_CHANNEL = os.getenv('OPENCLAW_CHANNEL', 'whatsapp')
     OPENCLAW_ACCOUNT = os.getenv('OPENCLAW_ACCOUNT', '')
     OPENCLAW_WHATSAPP_TARGET = os.getenv('OPENCLAW_WHATSAPP_TARGET', '')
-    _OPENCLAW_ALLOWED_TARGETS_RAW = os.getenv('OPENCLAW_ALLOWED_TARGETS') or OPENCLAW_WHATSAPP_TARGET
+    # An absent or empty allowlist must never widen WhatsApp delivery.
+    _OPENCLAW_ALLOWED_TARGETS_RAW = os.getenv('OPENCLAW_ALLOWED_TARGETS', '')
     OPENCLAW_ALLOWED_TARGETS = [
         target.strip()
         for target in _OPENCLAW_ALLOWED_TARGETS_RAW.split(',')
@@ -51,6 +52,13 @@ class Config:
     SWING_CAMPAIGN_CANDIDATE_LIMIT = int(os.getenv('SWING_CAMPAIGN_CANDIDATE_LIMIT', '30'))
     SWING_CAMPAIGN_SCAN_SECONDS = int(os.getenv('SWING_CAMPAIGN_SCAN_SECONDS', '60'))
     SWING_CAMPAIGN_RESEARCH_MINUTES = int(os.getenv('SWING_CAMPAIGN_RESEARCH_MINUTES', '60'))
+    SWING_LEARNING_ENABLED = os.getenv('SWING_LEARNING_ENABLED', 'true').lower() == 'true'
+    SWING_LEARNING_SCAN_SECONDS = int(os.getenv('SWING_LEARNING_SCAN_SECONDS', '300'))
+
+    # Dated, official macro observations are context, not an unvalidated strategy switch.
+    MACRO_CONTEXT_ENABLED = os.getenv('MACRO_CONTEXT_ENABLED', 'false').lower() == 'true'
+    MACRO_CONTEXT_CACHE_SECONDS = int(os.getenv('MACRO_CONTEXT_CACHE_SECONDS', '3600'))
+    VIX_CBOE_FALLBACK_ENABLED = os.getenv('VIX_CBOE_FALLBACK_ENABLED', 'true').lower() == 'true'
 
     # Separate dividend-only paper ledger; enable its worker explicitly after review.
     DIVIDEND_PORTFOLIO_ENABLED = os.getenv('DIVIDEND_PORTFOLIO_ENABLED', 'false').lower() == 'true'

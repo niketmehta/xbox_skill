@@ -11,7 +11,6 @@ Sends alerts for:
 
 import logging
 import os
-import re
 import shutil
 import subprocess
 import time
@@ -20,6 +19,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from config import Config
+from whatsapp_recipient import normalize_e164, validate_single_recipient
 
 logger = logging.getLogger(__name__)
 
@@ -60,8 +60,23 @@ class NotificationService:
     def __init__(self):
         self.config = Config()
         self._openclaw_enabled = self.config.OPENCLAW_ENABLED
-        self._openclaw_target = self.config.OPENCLAW_WHATSAPP_TARGET
-        self._allowed_targets = set(self.config.OPENCLAW_ALLOWED_TARGETS)
+        # Snapshot the reviewed policy. Runtime API settings may confirm this
+        # recipient but cannot widen the allowlist or select a different user.
+        self._configured_target = self.config.OPENCLAW_WHATSAPP_TARGET
+        allowed = self.config.OPENCLAW_ALLOWED_TARGETS
+        self._configured_allowed_targets = tuple(allowed) if isinstance(allowed, (list, tuple, set, frozenset)) else allowed
+        try:
+            self._pinned_target = normalize_e164(self._configured_target)
+        except ValueError:
+            self._pinned_target = ''
+        self._openclaw_target = self._pinned_target
+        self._allowed_targets = set()
+        if isinstance(self._configured_allowed_targets, tuple):
+            for value in self._configured_allowed_targets:
+                try:
+                    self._allowed_targets.add(normalize_e164(value))
+                except ValueError:
+                    pass
         self._last_error = ""
 
     def is_enabled(self) -> bool:
@@ -79,16 +94,17 @@ class NotificationService:
         self._openclaw_enabled = bool(enabled)
 
     def set_openclaw_target(self, target: str) -> bool:
-        """Update the OpenClaw WhatsApp destination at runtime."""
-        target = str(target or "").strip()
+        """Confirm the pinned recipient; changing it requires reviewed config."""
+        if target is None:
+            return self._set_last_error('OpenClaw blocked: confirming the pinned recipient requires an explicit phone number')
         if not self._validate_openclaw_target(target):
             return False
-        self._openclaw_target = target
-        logger.info("OpenClaw WhatsApp target updated to %s", self._redact_target(target))
+        self._openclaw_target = self._pinned_target
+        logger.info("OpenClaw WhatsApp recipient confirmed as %s", self._redact_target(self._pinned_target))
         return True
 
     def get_openclaw_target(self) -> str:
-        return self._openclaw_target or ""
+        return self._pinned_target or ""
 
     def get_openclaw_allowed_targets(self) -> List[str]:
         return sorted(self._redact_target(target) for target in self._allowed_targets)
@@ -108,28 +124,15 @@ class NotificationService:
         return f"{target[:3]}...{target[-2:]}"
 
     def _validate_openclaw_target(self, target: str) -> bool:
-        target = str(target or "").strip()
-        if not target:
-            return self._set_last_error("OpenClaw WhatsApp target is not configured")
-
         if self.config.OPENCLAW_CHANNEL != "whatsapp":
             return self._set_last_error("OpenClaw blocked: only the WhatsApp channel is allowed")
-
-        lowered = re.sub(r"\s+", " ", target.lower()).strip()
-        if lowered in self.BLOCKED_TARGET_TOKENS:
-            return self._set_last_error(
-                f"OpenClaw blocked unsafe WhatsApp target: {self._redact_target(target)}"
-            )
-
-        if any(separator in target for separator in (",", ";", "\n", "\r")):
-            return self._set_last_error("OpenClaw blocked multi-recipient WhatsApp target")
-
-        if self._allowed_targets and target not in self._allowed_targets:
-            return self._set_last_error(
-                "OpenClaw blocked target outside OPENCLAW_ALLOWED_TARGETS: "
-                f"{self._redact_target(target)}"
-            )
-
+        try:
+            validated = validate_single_recipient(
+                self._configured_target, self._configured_allowed_targets, target)
+        except ValueError as error:
+            return self._set_last_error('OpenClaw blocked: ' + str(error))
+        if validated != self._pinned_target:
+            return self._set_last_error('OpenClaw blocked: the configured recipient changed; restart after reviewing configuration')
         return True
 
     def _resolve_openclaw_cli(self) -> str:
@@ -295,9 +298,12 @@ class NotificationService:
         if not self._openclaw_enabled:
             return self._set_last_error("OpenClaw WhatsApp delivery disabled")
 
-        destination = target or self._openclaw_target
+        destination = self._pinned_target if target is None else target
         if not self._validate_openclaw_target(destination):
             return False
+        # Never pass a caller's raw formatting or a mutable runtime target to
+        # the CLI, even when it canonicalizes to the same approved recipient.
+        destination = self._pinned_target
 
         openclaw_cmd = self._resolve_openclaw_command_prefix()
         first_line = body.splitlines()[0] if body else ""

@@ -398,6 +398,19 @@ def run_dividend_portfolio_worker(monitor, stop):
         stop.wait(max(1, interval - (time.monotonic() - started)))
 
 
+def run_swing_learning_worker(job, stop):
+    interval = max(60, job.config.SWING_LEARNING_SCAN_SECONDS)
+    while not stop.is_set():
+        started = time.monotonic()
+        try:
+            result = job.run()
+            if result.get('status') not in {'scheduled', 'before_close', 'disabled', 'market_closed'}:
+                logging.getLogger('daily_digest_runner').info('Swing learning audit: %s', result)
+        except Exception:
+            logging.getLogger('daily_digest_runner').exception('Swing learning job will retry independently of message delivery')
+        stop.wait(max(1, interval - (time.monotonic() - started)))
+
+
 def scan_intraday_paper(scanner):
     logger = logging.getLogger("daily_digest_runner")
     try:
@@ -463,6 +476,10 @@ def run_daemon():
             )
 
     stop = threading.Event()
+    if config.SWING_CAMPAIGN_ENABLED and getattr(config, 'SWING_LEARNING_ENABLED', True):
+        from swing_learning import SwingLearningJob
+        learning_job = SwingLearningJob(config=config)
+        threading.Thread(target=run_swing_learning_worker, args=(learning_job, stop), daemon=True).start()
     if getattr(config, 'DIVIDEND_PORTFOLIO_ENABLED', False):
         from dividend_runner import DividendPortfolioMonitor
         dividend_monitor = DividendPortfolioMonitor(config=config)
@@ -512,6 +529,10 @@ def main():
                         help='Run only the paper portfolio monitor; never connects a broker for execution.')
     parser.add_argument('--dividend-portfolio-status', action='store_true',
                         help='Show the separate dividend paper portfolio without market-data calls.')
+    parser.add_argument('--swing-learning-status', action='store_true',
+                        help='Inspect learning freshness and audit coverage without sending messages.')
+    parser.add_argument('--learn-swing-once', action='store_true',
+                        help='Run the independent post-close swing learning job once; never sends messages.')
     parser.add_argument('--scan-dividend-portfolio', action='store_true',
                         help='Run one dividend paper scan; --dry-run suppresses message delivery.')
     parser.add_argument(
@@ -567,6 +588,11 @@ def main():
     args = parser.parse_args()
 
     configure_logging()
+    if args.swing_learning_status or args.learn_swing_once:
+        from swing_learning import SwingLearningJob
+        job = SwingLearningJob()
+        print(json.dumps(job.run() if args.learn_swing_once else job.health(), indent=2))
+        return
     if args.dividend_portfolio_status:
         from dividend_portfolio import DividendPortfolio
         print(json.dumps(DividendPortfolio(Config.DIVIDEND_PORTFOLIO_DB_PATH).status(), indent=2))

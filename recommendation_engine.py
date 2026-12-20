@@ -8,6 +8,7 @@ before the final arbiter ranks actionable BUY candidates.
 
 import json
 import logging
+import math
 import sqlite3
 import uuid
 from datetime import datetime, timedelta
@@ -112,6 +113,8 @@ class TopRecommendationEngine:
             "candidate_count": len(candidates),
             "actionable_count": len(actionable),
             "council_agents": self.COUNCIL_AGENTS,
+            "macro_context": next((analysis.get('macro_context') for analysis in analyses.values()
+                                   if analysis.get('macro_context')), {}),
             "recommendations": [
                 {**pick, "rank": rank}
                 for rank, pick in enumerate(top, start=1)
@@ -379,6 +382,11 @@ class TopRecommendationEngine:
         regime_name = regime.get("regime", "UNKNOWN")
         if risk_level == "HIGH" or regime_name == "EXTREME_FEAR":
             return "CHALLENGE", f"Macro/risk check is elevated ({risk_level}, {regime_name})"
+        vix = self._safe_float(regime.get('vix'))
+        if (regime_name not in {'LOW_VOL', 'NORMAL', 'HIGH_VOL', 'EXTREME_FEAR'}
+                or regime.get('data_status') != 'available' or not math.isfinite(vix) or vix <= 0
+                or regime.get('is_stale')):
+            return 'NEUTRAL', 'Volatility data unavailable or stale; no verified calm-market approval'
         if regime.get("position_multiplier", 1.0) >= 0.75 and risk_level == "LOW":
             return "APPROVE", f"Risk backdrop is acceptable ({risk_level}, {regime_name})"
         return "NEUTRAL", f"Risk backdrop is mixed ({risk_level}, {regime_name})"
@@ -618,6 +626,8 @@ class TopRecommendationEngine:
                     FROM simulated_recommendation_trades
                     WHERE pnl_pct IS NOT NULL
                       AND trade_date >= ?
+                      AND coalesce(open_source, '') NOT LIKE 'historical_backfill:%'
+                      AND coalesce(mark_source, '') != 'entry_fallback'
                     ORDER BY trade_date ASC, updated_at ASC
                     """,
                     (since,),
