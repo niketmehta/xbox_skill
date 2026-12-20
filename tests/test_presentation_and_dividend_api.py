@@ -21,6 +21,7 @@ class PresentationAndDividendApiTests(unittest.TestCase):
         self.config.SWING_CAMPAIGN_DB_PATH = str(Path(self.folder.name) / 'swing.db')
         self.config.DIVIDEND_PORTFOLIO_CAPITAL = 25000
         self.config.DIVIDEND_PORTFOLIO_GOAL_MONTHLY = 1000
+        self.config.SWING_CAMPAIGN_ENABLED = True
         self.config_patch = patch.object(app, 'Config', return_value=self.config)
         self.config_patch.start()
         self.addCleanup(self.config_patch.stop)

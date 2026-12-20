@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 import sqlite3
+from unittest.mock import patch
 
 from swing_campaign import SwingCampaign
 from scripts.reschedule_swing_campaign import reschedule_campaign
@@ -207,7 +208,8 @@ class SwingCampaignTests(unittest.TestCase):
     def test_explicit_reschedule_preserves_pristine_balance_and_audits_change(self):
         self.engine(start_date='2027-01-01')
         today = datetime(2026, 12, 19, 16, tzinfo=timezone.utc)
-        result = reschedule_campaign(self.path, '2026-12-21', now=today)
+        with patch('scripts.reschedule_swing_campaign.Config.SWING_CAMPAIGN_ENABLED', True):
+            result = reschedule_campaign(self.path, '2026-12-21', now=today)
         self.assertEqual(result['status'], 'scheduled')
         self.assertEqual(result['start_date'], '2026-12-21')
         self.assertEqual(result['cash'], 25000)
