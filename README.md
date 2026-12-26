@@ -102,6 +102,16 @@ continues when WhatsApp is disabled or delivery fails.
 
 ## Swing paper portfolio
 
+An explicitly requested restart can create new date-suffixed paper ledgers
+without replacing the previous ones. `scripts/restart_paper_portfolios.py`
+prepares two fresh $25,000 books for the next confirmed exchange session and
+returns an activation manifest. Operators must stop workers, preserve backups,
+apply its environment settings and restart services. Preparation itself never
+activates a portfolio or sends messages. Historical research is retained;
+learning-health counts for the new book begin at its new start date.
+See the [December 28 restart review](reports/2026-12-28-restart-review.md) for
+the data limitations and strategy-validation work identified during the reset.
+
 The independent campaign starts Monday, December 21, 2026 with $25,000. It
 preserves historical research in its existing databases and keeps its own
 cash, positions and realized/unrealized P/L in

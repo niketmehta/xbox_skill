@@ -251,6 +251,18 @@ class SwingLearningTests(unittest.TestCase):
         self.assertIn('SYMBOL', [row['scope_type'] for row in feedback['lessons']])
         self.assertIn('SWING_SYMBOL', [row['scope_type'] for row in feedback['lessons']])
 
+    def test_new_campaign_health_keeps_old_lessons_as_history_without_counting_old_outcomes(self):
+        self.trade()
+        self.job.run(stamp(21))
+        old_health = self.job.health()
+        self.assertGreater(old_health['all_sources_lesson_count'], 0)
+        self.config.SWING_CAMPAIGN_START_DATE = '2026-12-28'
+        health = self.job.health()
+        self.assertIsNone(health['last_run'])
+        self.assertEqual(health['closed_outcomes_learned'], 0)
+        self.assertEqual(health['lesson_count'], 0)
+        self.assertEqual(health['all_sources_lesson_count'], old_health['all_sources_lesson_count'])
+
 
 if __name__ == '__main__':
     unittest.main()

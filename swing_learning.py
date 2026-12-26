@@ -384,13 +384,15 @@ class SwingLearningJob:
                   'last_successful_date': None, 'last_run': None, 'lesson_count': 0,
                   'last_outcome_date': None, 'latest_lesson_date': None,
                   'days_since_latest_lessons': None, 'closed_outcomes_learned': 0, 'errors': []}
+        start_date = result['start_date']
         if not self.memory_db.exists():
             return result
         with closing(sqlite3.connect(f'file:{self.memory_db.as_posix()}?mode=ro', uri=True)) as conn:
             conn.row_factory = sqlite3.Row
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if 'swing_learning_runs' in tables:
-                rows = conn.execute('SELECT lesson_date,result_json FROM swing_learning_runs ORDER BY lesson_date DESC').fetchall()
+                rows = conn.execute('SELECT lesson_date,result_json FROM swing_learning_runs '
+                                    'WHERE lesson_date >= ? ORDER BY lesson_date DESC', (start_date,)).fetchall()
                 for row in rows:
                     audit = json.loads(row['result_json'])
                     if result['last_run'] is None:
@@ -401,7 +403,8 @@ class SwingLearningJob:
                     if result['last_outcome_date'] is None and audit.get('outcome_status') == 'complete':
                         result['last_outcome_date'] = row['lesson_date']
             if 'council_learning_lessons' in tables:
-                row = conn.execute("SELECT COUNT(*),MAX(lesson_date) FROM council_learning_lessons WHERE scope_type LIKE 'SWING_%'").fetchone()
+                row = conn.execute("SELECT COUNT(*),MAX(lesson_date) FROM council_learning_lessons "
+                                   "WHERE scope_type LIKE 'SWING_%' AND lesson_date >= ?", (start_date,)).fetchone()
                 result['lesson_count'], result['latest_lesson_date'] = row
                 row = conn.execute('SELECT COUNT(*),MAX(lesson_date) FROM council_learning_lessons').fetchone()
                 result['all_sources_lesson_count'], result['all_sources_latest_lesson_date'] = row
