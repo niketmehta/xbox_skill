@@ -115,7 +115,8 @@ def format_portfolio_snapshot(trading_status, dividend_status=None, label='EOD',
                              f"| {position.get('quantity')} shares | Stop {_money(position.get('stop_price'))}")
         else:
             lines.append('No actual buys recorded. Paper proposals and fills do not establish actual ownership.')
-    lines.extend(['', 'Separate cash and positions. No brokerage orders are placed.',
+    lines.extend(['', 'Paper holdings, P/L and income are simulated; each book keeps separate cash and positions.',
+                  'Automatic simulation. No reply or broker confirmation required. No brokerage orders.',
                   'Equity uses last observed marks; marks may be stale.'])
     return '\n'.join(lines)
 
@@ -185,7 +186,8 @@ def format_trading_research_message(trading_status, research=None,
             lines.append(f'{invalid} candidate(s) omitted because reference levels were incomplete.')
         if research.get('errors'):
             lines.append(f"Research coverage is partial; {len(research['errors'])} analysis error(s) recorded.")
-    lines.extend(['', 'Fresh prices, entry triggers and risk limits must pass before a paper fill.',
-                  'Actual paper BUY/SELL alerts are separate. No brokerage orders.',
+    lines.extend(['', 'Fresh prices, entry triggers and risk limits must pass before an automatic simulated fill.',
+                  'Separate simulated BUY = recorded, then HOLD; simulated SELL = recorded exit.',
+                  'No reply or broker confirmation required. No brokerage orders.',
                   'R/R describes planned reward/risk, not probability of profit.'])
     return '\n'.join(lines)

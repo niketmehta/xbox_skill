@@ -54,6 +54,7 @@ class ApprovalExecutionTests(unittest.TestCase):
         self.config.SWING_CAMPAIGN_START_DATE = self.config.DIVIDEND_PORTFOLIO_START_DATE = '2026-12-21'
         self.config.SWING_CAMPAIGN_ENABLED = self.config.DIVIDEND_PORTFOLIO_ENABLED = True
         self.config.PAPER_PROPOSALS_ENABLED = True
+        self.config.CONFIRMED_HOLDINGS_ENABLED = True
         self.config.OPENCLAW_ENABLED = False
         self.now = NOW
         self.trading = SwingCampaign(self.config.SWING_CAMPAIGN_DB_PATH, self.config, clock=lambda: self.now)

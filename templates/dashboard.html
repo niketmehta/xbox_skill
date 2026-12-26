@@ -6,6 +6,7 @@
     <title>Trading Agent Dashboard</title>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
+        [hidden] { display: none !important; }
 
         body {
             font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
@@ -242,7 +243,7 @@
         <div class="controls">
             <button class="btn btn-start" onclick="startAgent()">&#9654; Start Agent</button>
             <button class="btn btn-stop" onclick="stopAgent()">&#9632; Stop Agent</button>
-            <button class="btn btn-liquidate" disabled title="Legacy sandbox action disabled. Manage actual orders through your broker.">&#9888; Legacy liquidation disabled</button>
+            <button class="btn btn-liquidate" disabled title="Legacy sandbox action disabled. Active portfolios use automatic paper simulation.">&#9888; Legacy liquidation disabled</button>
         </div>
     </div>
 
@@ -269,7 +270,7 @@
         <p class="metric-label">Goal: $100,000 by December 31, 2027. Risk limits still apply.</p>
         <p id="campaign-status" class="metric-label">Loading portfolio...</p>
         <div id="campaign-metrics" class="returns-grid"></div>
-        <p class="metric-label">Research watchlists contain ideas. A new paper position needs your approval of an unexpired proposal below. Recorded positions are held until the target, stop or trend fails. New buys pause at 5% drawdown.</p>
+        <p class="metric-label">The agent automatically records PAPER entries when fresh prices, quality checks and risk limits qualify. Watchlist ideas alone do not open positions. No reply or broker confirmation is needed. Recorded positions are held until the target, stop or trend fails. New buys pause at 5% drawdown.</p>
         <p class="metric-label">R/R score: 1 is lowest, 10 highest; 2R = 4/10, 2.5R = 5/10, 5R+ = 10/10. Higher reward/risk is not a probability of success. Target windows count from entry. Swing campaign positions are reviewed when the window passes; they do not automatically expire.</p>
         <div style="overflow-x:auto;">
             <table><thead><tr><th>Stock</th><th>Shares</th><th>Entry</th><th>Last mark</th><th>Stop</th><th>Target</th><th>R/R score</th><th>Target window</th><th>Open P/L</th></tr></thead>
@@ -279,7 +280,7 @@
         <div id="campaign-sells"></div>
     </div>
 
-    <div class="card" style="margin-bottom:20px;">
+    <div id="paper-proposal-panel" class="card" style="margin-bottom:20px;" hidden>
         <div class="card-header">Review paper BUY proposals</div>
         <p class="metric-label">Each proposal names its portfolio, maximum buy price and expiry. Approving creates a simulated entry only after current price, cash and safety checks pass. WhatsApp delivery alone does not create a position.</p>
         <p id="paper-proposal-status" class="metric-label" aria-live="polite">Loading paper proposals...</p>
@@ -287,7 +288,7 @@
         <div id="paper-proposal-list" class="proposal-list"></div>
     </div>
 
-    <div class="card" style="margin-bottom:20px;">
+    <div id="actual-holdings-panel" class="card" style="margin-bottom:20px;" hidden>
         <div class="card-header">Confirmed actual holdings &middot; alerts only</div>
         <p class="metric-label">Use a proposal's “Record actual BUY already made” form after you buy through your broker. These holdings receive review and exit alerts; they are separate from both paper portfolios. Record an actual SELL only after you complete it through your broker.</p>
         <p id="actual-holdings-status" class="metric-label" aria-live="polite">Loading confirmed holdings...</p>
@@ -310,7 +311,7 @@
             <table><thead><tr><th>Candidate</th><th>Sector</th><th>Target weight</th><th>Budget including costs</th><th>Status</th></tr></thead>
                 <tbody id="dividend-plan"></tbody></table>
         </div>
-        <p class="metric-label">Target weights: 10% per stock, subject to current quality and risk checks. Missing payout-coverage, debt or dividend-review evidence keeps new entries in cash. Eligible names become time-limited proposals for your paper approval; target allocations are not purchases.</p>
+        <p class="metric-label">Target weights: 10% per stock, subject to current quality and risk checks. Missing payout-coverage, debt or dividend-review evidence keeps new entries in cash. Eligible allocations become automatic PAPER purchases only when fresh session prices and all entry checks qualify. No reply or broker confirmation is needed. SELL REVIEW alerts call for review; they do not record a sale.</p>
         <p id="dividend-safety-status" class="metric-label" aria-live="polite">Loading dividend quality checks...</p>
         <div style="overflow-x:auto;">
             <table><thead><tr><th>Dividend candidate</th><th>Quality check</th><th>New paper entry</th><th>Why / what is missing</th></tr></thead>
@@ -365,7 +366,7 @@
             <span class="card-header-icon">&#128270;</span> Research Watchlist
             <button class="refresh-btn" onclick="refreshWatchlist()">&#8635; Refresh</button>
         </div>
-        <p class="metric-label">Research ideas are not executed buys. Review funded paper entries in the proposal panel above; record actual brokerage purchases separately.</p>
+        <p class="metric-label">Watchlist BUY ideas become funded PAPER positions only after fresh price, quality, cash and risk checks pass. The agent records qualifying paper entries automatically and reports their simulated performance separately from research ideas.</p>
             
         <!-- Horizon selector + auto watchlist -->
         <div style="background:rgba(40,40,80,.5);padding:14px;border-radius:8px;margin:10px 0;display:flex;gap:14px;flex-wrap:wrap;align-items:center;">
@@ -612,6 +613,14 @@ async function refreshHeavy() {
 
 // ── Returns by window ──────────────────────────────────────
 const paperProposalActions = new Set();
+let paperProposalsEnabled = false;
+let confirmedHoldingsEnabled = false;
+
+function setConfirmedHoldingsMode(enabled) {
+    confirmedHoldingsEnabled = enabled === true;
+    if (!confirmedHoldingsEnabled) document.getElementById('actual-holdings-panel').hidden = true;
+    for (const form of document.querySelectorAll('[data-actual-trade]')) form.hidden = !confirmedHoldingsEnabled;
+}
 
 function paperBookLabel(book) {
     return book === 'trading' ? 'GENERAL TRADING' : book === 'dividend' ? 'DIVIDEND INCOME' : 'Unknown portfolio';
@@ -671,6 +680,7 @@ function paperProposalReady(proposal) {
 
 async function submitPaperProposalAction(proposal, action) {
     const status = document.getElementById('proposal-action-status');
+    if (!paperProposalsEnabled) return;
     if (!['trading', 'dividend'].includes(proposal.book) || !/^[a-f0-9]{32}$/i.test(String(proposal.id))) return;
     if (paperProposalActions.has(proposal.id)) return;
     if (action === 'approve' && !paperProposalReady(proposal)) {
@@ -712,6 +722,8 @@ function actualSaleEventId() {
 function actualTradeRecordForm(kind, record) {
     const details = document.createElement('details');
     details.className = 'actual-holding-details';
+    details.dataset.actualTrade = kind;
+    details.hidden = !confirmedHoldingsEnabled;
     paperText(details, 'summary', 'Record actual ' + kind + ' already made', '');
     paperText(details, 'p', 'Use the shares, price and time on your broker confirmation. This form records a completed trade for alerts; it does not place an order.');
     const form = document.createElement('form');
@@ -745,6 +757,7 @@ function actualTradeRecordForm(kind, record) {
     let saleEventId = null;
     form.addEventListener('submit', async event => {
         event.preventDefault();
+        if (!confirmedHoldingsEnabled) return;
         const feedback = document.getElementById('actual-fill-status');
         if (!form.reportValidity() || !alreadyExecuted.checked) return;
         const shares = Number(quantity.value), paid = Number(price.value), stamp = new Date(timestamp.value);
@@ -779,12 +792,23 @@ function actualTradeRecordForm(kind, record) {
 }
 
 async function refreshPaperProposals(force = false) {
-    if (!force && paperFormOpen('paper-proposal-list')) return;
+    const preserveForm = !force && paperFormOpen('paper-proposal-list');
+    const panel = document.getElementById('paper-proposal-panel');
     const status = document.getElementById('paper-proposal-status');
     const container = document.getElementById('paper-proposal-list');
     try {
         const data = await paperResponse(await fetch('/api/paper-proposals'));
+        paperProposalsEnabled = data.enabled === true;
+        setConfirmedHoldingsMode(data.actual_holdings_enabled);
+        panel.hidden = !paperProposalsEnabled;
+        if (!paperProposalsEnabled) {
+            container.replaceChildren();
+            status.textContent = '';
+            document.getElementById('proposal-action-status').textContent = '';
+            return;
+        }
         if (!Array.isArray(data.proposals)) throw new Error('Proposal list unavailable.');
+        if (preserveForm) return;
         const priority = {OPEN: 0, PENDING_DELIVERY: 1, EXECUTING: 2};
         const proposals = [...data.proposals].sort((a, b) => (priority[a.status] ?? 3) - (priority[b.status] ?? 3)
             || (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0));
@@ -818,10 +842,12 @@ async function refreshPaperProposals(force = false) {
             decline.disabled = expired || !['OPEN', 'PENDING_DELIVERY'].includes(proposal.status) || paperProposalActions.has(proposal.id);
             decline.addEventListener('click', () => submitPaperProposalAction(proposal, 'reject'));
             item.append(actions);
-            if (['trading', 'dividend'].includes(proposal.book) && /^[a-f0-9]{32}$/i.test(String(proposal.id))) item.append(actualTradeRecordForm('BUY', proposal));
+            if (confirmedHoldingsEnabled && ['trading', 'dividend'].includes(proposal.book) && /^[a-f0-9]{32}$/i.test(String(proposal.id))) item.append(actualTradeRecordForm('BUY', proposal));
             container.append(item);
         }
     } catch (error) {
+        paperProposalsEnabled = false;
+        panel.hidden = true;
         container.replaceChildren();
         status.textContent = 'Paper proposals unavailable: ' + error.message;
     }
@@ -835,10 +861,10 @@ async function refreshDividendSafety() {
         if (!data.checks || typeof data.checks !== 'object' || Array.isArray(data.checks)) throw new Error('Dividend checks unavailable.');
         rows.replaceChildren();
         const checks = Object.entries(data.checks);
-        status.textContent = 'Current reviewed evidence is required before a new paper BUY proposal. Missing evidence keeps that allocation in cash.';
+        status.textContent = 'Current reviewed evidence is required before a new PAPER purchase. Missing evidence keeps that allocation in cash.';
         for (const [symbol, check] of checks) {
             const reasons = Array.isArray(check?.reasons) ? check.reasons.map(reason => typeof reason === 'string' ? reason : JSON.stringify(reason)) : [];
-            paperTableRow(rows, [symbol, check?.status || 'UNKNOWN', check?.eligible === true ? 'Eligible for proposal checks' : 'Wait / review required', reasons.join('; ') || 'Reviewed evidence unavailable.']);
+            paperTableRow(rows, [symbol, check?.status || 'UNKNOWN', check?.eligible === true ? 'Eligible for entry checks' : 'Wait / review required', reasons.join('; ') || 'Reviewed evidence unavailable.']);
         }
         if (!checks.length) paperTableRow(rows, ['All candidates', 'UNKNOWN', 'Wait in cash', 'No current reviewed evidence available.']);
     } catch (error) {
@@ -849,13 +875,24 @@ async function refreshDividendSafety() {
 }
 
 async function refreshConfirmedHoldings(force = false) {
-    if (!force && paperFormOpen('actual-holdings-rows')) return;
+    const preserveForm = !force && paperFormOpen('actual-holdings-rows');
+    const panel = document.getElementById('actual-holdings-panel');
     const status = document.getElementById('actual-holdings-status');
     const rows = document.getElementById('actual-holdings-rows');
     const alerts = document.getElementById('actual-holdings-alerts');
     try {
         const data = await paperResponse(await fetch('/api/confirmed-holdings'));
+        setConfirmedHoldingsMode(data.enabled);
+        if (!confirmedHoldingsEnabled) {
+            rows.replaceChildren();
+            alerts.replaceChildren();
+            status.textContent = '';
+            document.getElementById('actual-fill-status').textContent = '';
+            return;
+        }
         if (!Array.isArray(data.positions)) throw new Error('Confirmed holdings unavailable.');
+        panel.hidden = false;
+        if (preserveForm) return;
         rows.replaceChildren();
         status.textContent = data.positions.length + ' confirmed actual holding(s). These are user-recorded broker fills, separate from paper balances.';
         for (const position of data.positions) {
@@ -875,6 +912,7 @@ async function refreshConfirmedHoldings(force = false) {
                 + (alert.reason || alert.message || 'Review your actual holding.') + ' | ' + paperDate(alert.triggered_at || alert.created_at));
         }
     } catch (error) {
+        setConfirmedHoldingsMode(false);
         rows.replaceChildren();
         alerts.replaceChildren();
         status.textContent = 'Confirmed actual holdings unavailable: ' + error.message;

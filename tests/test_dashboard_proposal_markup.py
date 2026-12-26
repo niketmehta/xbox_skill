@@ -19,11 +19,13 @@ const html = fs.readFileSync(process.argv[1], 'utf8');
 const start = html.indexOf('const paperProposalActions = new Set();');
 const end = html.indexOf('async function refreshCampaign()', start);
 assert.ok(start > 0 && end > start);
+assert.match(html, /id="paper-proposal-panel"[^>]*\bhidden\b/);
+assert.match(html, /id="actual-holdings-panel"[^>]*\bhidden\b/);
 function descendants(element) {
     return element.children.flatMap(child => [child, ...descendants(child)]);
 }
 class Element {
-    constructor(tag) { this.tagName = tag; this.children = []; this.dataset = {}; this.handlers = {}; this._text = ''; this.open = false; }
+    constructor(tag) { this.tagName = tag; this.children = []; this.dataset = {}; this.handlers = {}; this._text = ''; this.open = false; this.hidden = false; }
     set textContent(value) { this._text = String(value); this.children = []; }
     get textContent() { return this._text + this.children.map(child => child.textContent).join(' '); }
     set innerHTML(value) { throw new Error('Untrusted proposal/holding content must not use innerHTML'); }
@@ -38,7 +40,8 @@ const document = {
     createElement: tag => new Element(tag),
     getElementById: id => nodes[id] ||= new Element('div'),
     querySelectorAll: selector => Object.values(nodes).flatMap(node => descendants(node))
-        .filter(node => selector === '[data-proposal-action]' && node.dataset.proposalAction)
+        .filter(node => selector === '[data-proposal-action]' && node.dataset.proposalAction
+            || selector === '[data-actual-trade]' && node.dataset.actualTrade)
 };
 const future = new Date(Date.now() + 600000).toISOString();
 const past = new Date(Date.now() - 600000).toISOString();
@@ -49,11 +52,15 @@ const proposals = [record('a', 'AAPL', 'OPEN'), record('b', 'MSFT', 'PENDING_DEL
     record('c', 'NVDA', 'OPEN', past), record('d', 'PG', 'FILLED', past)];
 const requests = [];
 let firstSaleFails = true;
+let proposalsEnabled = true;
+let actualEnabled = true;
+let includeModeFlags = true;
 const response = data => ({ok: true, json: async () => data});
 async function fetch(url, options = {}) {
     const body = options.body ? JSON.parse(options.body) : null;
     requests.push({url, method: options.method || 'GET', body});
-    if (url === '/api/paper-proposals') return response({proposals});
+    if (url === '/api/paper-proposals') return response({proposals,
+        ...(includeModeFlags ? {enabled: proposalsEnabled, actual_holdings_enabled: actualEnabled} : {})});
     if (url.endsWith('/approve')) {
         assert.deepEqual(body, {acknowledge_proposal: true});
         proposals[0].status = 'FILLED';
@@ -64,7 +71,8 @@ async function fetch(url, options = {}) {
         if (firstSaleFails) { firstSaleFails = false; throw new Error('Uncertain response'); }
         return response({recorded: true});
     }
-    if (url === '/api/confirmed-holdings') return response({positions: [], alerts: []});
+    if (url === '/api/confirmed-holdings') return response({positions: [], alerts: [],
+        ...(includeModeFlags ? {enabled: actualEnabled} : {})});
     if (url === '/api/dividends/safety') return response({checks: {O: {status: 'UNKNOWN', eligible: false,
         reasons: ['Current payout coverage unavailable', '<img src=x onerror=bad()>']}}});
     throw new Error('Unexpected URL ' + url);
@@ -86,6 +94,9 @@ function fillActualForm(details, quantity, price, checked) {
 }
 (async () => {
     await context.refreshPaperProposals();
+    assert.equal(nodes['paper-proposal-panel'].hidden, false);
+    await context.refreshConfirmedHoldings();
+    assert.equal(nodes['actual-holdings-panel'].hidden, false);
     assert.equal(context.paperMoney(null), 'Unknown');
     assert.equal(context.paperMoney(false), 'Unknown');
     assert.equal(context.paperProposalReady({...proposals[0], max_price: null}), false);
@@ -126,6 +137,29 @@ function fillActualForm(details, quantity, price, checked) {
     assert.ok(quality.includes('Wait / review required'));
     assert.ok(quality.includes('Current payout coverage unavailable'));
     assert.ok(quality.includes('<img src=x onerror=bad()>'));
+    const totalPosts = requests.filter(request => request.method === 'POST').length;
+    proposalsEnabled = false;
+    actualEnabled = false;
+    await context.refreshPaperProposals();
+    await context.refreshConfirmedHoldings();
+    assert.equal(nodes['paper-proposal-panel'].hidden, true);
+    assert.equal(nodes['actual-holdings-panel'].hidden, true);
+    assert.equal(nodes['paper-proposal-list'].children.length, 0);
+    assert.equal(nodes['actual-holdings-rows'].children.length, 0);
+    assert.equal(nodes['actual-holdings-alerts'].children.length, 0);
+    await context.submitPaperProposalAction(proposals[1], 'approve');
+    await buyForm.handlers.submit({preventDefault() {}});
+    assert.equal(requests.filter(request => request.method === 'POST').length, totalPosts);
+    proposalsEnabled = true;
+    await context.refreshPaperProposals();
+    assert.equal(nodes['paper-proposal-panel'].hidden, false);
+    assert.ok(!descendants(nodes['paper-proposal-list']).some(node => node.dataset.actualTrade));
+    includeModeFlags = false;
+    await context.refreshPaperProposals();
+    await context.refreshConfirmedHoldings();
+    assert.equal(nodes['paper-proposal-panel'].hidden, true);
+    assert.equal(nodes['actual-holdings-panel'].hidden, true);
+    assert.equal(nodes['paper-proposal-list'].children.length, 0);
     assert.ok(!html.includes('onclick="quickBuy('));
     assert.ok(!html.includes('onclick="quickSell('));
 })().catch(error => { console.error(error); process.exitCode = 1; });

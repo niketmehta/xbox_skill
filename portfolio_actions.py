@@ -61,6 +61,9 @@ def _ledger(config, key, table):
 def _proposal_state(path, book, config, now):
     result = {'available': False, 'open': 0, 'pending_delivery': 0,
               'executing': 0, 'proposals': [], 'error': None}
+    if not getattr(config, 'PAPER_PROPOSALS_ENABLED', False):
+        return {**result, 'available': True, 'enabled': False}
+    result['enabled'] = True
     if path is None:
         result['error'] = 'Current paper ledger unavailable'
         return result
@@ -162,7 +165,9 @@ def enrich_trading_status(status, config=None, now=None):
     if audit.get('proposal_rejections'):
         reason = 'No active buy proposal: ' + _text(audit['proposal_rejections'][0].get('reason'), 200)
     elif audit.get('status') in {'proposals_ready', 'entries_ready'}:
-        reason = 'Last entry check found candidates, but no active buy proposal remains. No additional purchase is assumed.'
+        reason = ('Last entry check found candidates, but no active buy proposal remains. No additional purchase is assumed.'
+                  if proposals['enabled'] else
+                  'The last check found candidates; only recorded simulated fills count as positions. No confirmation is required.')
     elif not reason:
         reason = 'The saved entry check did not record a complete explanation; no new entry is assumed.'
     return _set_action(result, 'WAIT', 'Latest recorded check: ' + _text(reason, 280), details)
@@ -265,4 +270,5 @@ def enrich_dividend_status(status, config=None, now=None):
     if dates['missing_verified_events']:
         return _set_action(result, 'WAIT', 'Verified upcoming ex-dividend and payment dates are still needed for '
                            + ', '.join(dates['missing_verified_events']) + '.', details)
-    return _set_action(result, 'WAIT', 'Financial reviews and dividend dates pass; waiting for a fresh session price and buy proposal.', details)
+    next_step = ('buy proposal' if proposals['enabled'] else 'automatic simulated entry; no confirmation is required')
+    return _set_action(result, 'WAIT', 'Financial reviews and dividend dates pass; waiting for a fresh session price and ' + next_step + '.', details)

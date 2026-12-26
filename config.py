@@ -10,7 +10,7 @@ class Config:
     ALPACA_SECRET_KEY = os.getenv('ALPACA_SECRET_KEY', '')
     ALPACA_BASE_URL = os.getenv('ALPACA_BASE_URL', 'https://paper-api.alpaca.markets')
     ALPACA_DATA_FEED = os.getenv('ALPACA_DATA_FEED', 'iex')
-    BROKER_EXECUTION_ENABLED = os.getenv('BROKER_EXECUTION_ENABLED', 'true').lower() == 'true'
+    BROKER_EXECUTION_ENABLED = os.getenv('BROKER_EXECUTION_ENABLED', 'false').lower() == 'true'
     STOOQ_API_KEY = os.getenv('STOOQ_API_KEY', '')
     
     # OpenClaw WhatsApp delivery
@@ -35,8 +35,8 @@ class Config:
     # Live execution is opt-in. The default flow produces alerts and simulations only.
     AUTO_TRADE_ENABLED = os.getenv('AUTO_TRADE_ENABLED', 'false').lower() == 'true'
 
-    # New funded entries are reviewed proposals; approval records paper fills only.
-    PAPER_PROPOSALS_ENABLED = os.getenv('PAPER_PROPOSALS_ENABLED', 'true').lower() == 'true'
+    # Automatic paper simulation by default; manual proposal review is optional.
+    PAPER_PROPOSALS_ENABLED = os.getenv('PAPER_PROPOSALS_ENABLED', 'false').lower() == 'true'
     PAPER_PROPOSAL_VALID_SECONDS = int(os.getenv('PAPER_PROPOSAL_VALID_SECONDS', '900'))
     PAPER_PROPOSAL_PRICE_BUFFER_PCT = float(os.getenv('PAPER_PROPOSAL_PRICE_BUFFER_PCT', '0.0025'))
     DIVIDEND_SAFETY_REQUIRED = os.getenv('DIVIDEND_SAFETY_REQUIRED', 'true').lower() == 'true'
@@ -53,7 +53,7 @@ class Config:
     DIVIDEND_TRAILING_STOP_PCT = float(os.getenv('DIVIDEND_TRAILING_STOP_PCT', '0.08'))
     DIVIDEND_PORTFOLIO_DRAWDOWN_PCT = float(os.getenv('DIVIDEND_PORTFOLIO_DRAWDOWN_PCT', '0.05'))
     CONFIRMED_HOLDINGS_DB_PATH = os.getenv('CONFIRMED_HOLDINGS_DB_PATH', 'confirmed_holdings.db')
-    CONFIRMED_HOLDINGS_ENABLED = os.getenv('CONFIRMED_HOLDINGS_ENABLED', 'true').lower() == 'true'
+    CONFIRMED_HOLDINGS_ENABLED = os.getenv('CONFIRMED_HOLDINGS_ENABLED', 'false').lower() == 'true'
     CONFIRMED_HOLDINGS_TRAILING_STOP_PCT = float(os.getenv('CONFIRMED_HOLDINGS_TRAILING_STOP_PCT', '0.08'))
     CONFIRMED_HOLDINGS_MAX_DRAWDOWN_PCT = float(os.getenv('CONFIRMED_HOLDINGS_MAX_DRAWDOWN_PCT', '0.05'))
     CONFIRMED_HOLDINGS_WARNING_PCT = float(os.getenv('CONFIRMED_HOLDINGS_WARNING_PCT', '0.03'))

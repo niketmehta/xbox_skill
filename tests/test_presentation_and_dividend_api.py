@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 import app
 from config import Config
+from dividend_portfolio import DividendPortfolio
 from swing_campaign import SwingCampaign
 from swing_runner import format_campaign_signal
 
@@ -25,6 +26,7 @@ class PresentationAndDividendApiTests(unittest.TestCase):
         # These legacy manual-fill cases exercise cash isolation. Production
         # proposal-only admission is covered by test_approval_execution.
         self.config.PAPER_PROPOSALS_ENABLED = False
+        DividendPortfolio(self.config.DIVIDEND_PORTFOLIO_DB_PATH, config=self.config)
         self.config_patch = patch.object(app, 'Config', return_value=self.config)
         self.config_patch.start()
         self.addCleanup(self.config_patch.stop)

@@ -806,9 +806,12 @@ def get_swing_campaign():
     try:
         from portfolio_actions import enrich_trading_status
         config = Config()
-        if getattr(config, 'PAPER_PROPOSALS_ENABLED', False) and not Path(config.SWING_CAMPAIGN_DB_PATH).is_file():
+        if not Path(config.SWING_CAMPAIGN_DB_PATH).is_file():
             raise ValueError('The active trading ledger is missing; no empty replacement was created')
-        return jsonify(convert_numpy_types(enrich_trading_status(campaign_status(config=config), config=config)))
+        state = enrich_trading_status(campaign_status(config=config), config=config)
+        state['automatic_purchases'] = bool(config.SWING_CAMPAIGN_ENABLED and not config.PAPER_PROPOSALS_ENABLED)
+        state['proposals_enabled'] = bool(config.SWING_CAMPAIGN_ENABLED and config.PAPER_PROPOSALS_ENABLED)
+        return jsonify(convert_numpy_types(state))
     except (ValueError, OSError) as exc:
         return jsonify({'error': str(exc)}), 400
 
@@ -829,7 +832,7 @@ def get_intraday_paper_research():
 
 def _dividend_portfolio():
     config = Config()
-    if getattr(config, 'PAPER_PROPOSALS_ENABLED', False) and not Path(config.DIVIDEND_PORTFOLIO_DB_PATH).is_file():
+    if not Path(config.DIVIDEND_PORTFOLIO_DB_PATH).is_file():
         raise ValueError('The active dividend ledger is missing; no empty replacement was created')
     return DividendPortfolio(db_path=config.DIVIDEND_PORTFOLIO_DB_PATH, config=config)
 
@@ -851,7 +854,8 @@ def _dividend_public_status(state):
         'weekly_update': 'First trading session each week, after 10:00 a.m. Eastern',
         'monthly_update': 'Final trading session of the month, after the close',
         'quarterly_review': 'Final trading session of each calendar quarter',
-        'event_alerts': 'Time-limited buy proposals, recorded paper fills, SELL risk signals and verified payout reviews',
+        'event_alerts': ('Time-limited buy proposals, ' if proposal_mode else 'Automatic simulated buys, ')
+                        + 'recorded paper fills, SELL risk signals and verified payout reviews',
         'research_coverage': 'Verified declaration reference; not a comprehensive live corporate-news feed',
     }
     if automatic:
@@ -878,11 +882,16 @@ def get_paper_proposals():
     from proposal_execution import book_path
     from trade_proposals import PaperProposalStore
     config, rows = Config(), []
+    if not config.PAPER_PROPOSALS_ENABLED:
+        return jsonify({'paper_only': True, 'enabled': False, 'proposals': [],
+                        'actual_holdings_enabled': bool(config.CONFIRMED_HOLDINGS_ENABLED)})
     for book in ('trading', 'dividend'):
         path = book_path(config, book)
         if path.is_file():
             rows.extend(PaperProposalStore(path, config=config).list(book=book))
-    return jsonify({'paper_only': True, 'proposals': sorted(rows, key=lambda row: row['created_at'], reverse=True)[:50]})
+    return jsonify({'paper_only': True, 'enabled': bool(config.PAPER_PROPOSALS_ENABLED),
+                    'actual_holdings_enabled': bool(config.CONFIRMED_HOLDINGS_ENABLED),
+                    'proposals': sorted(rows, key=lambda row: row['created_at'], reverse=True)[:50]})
 
 
 @app.route('/api/paper-proposals/<book>/<proposal_id>/approve', methods=['POST'])
@@ -945,8 +954,10 @@ def record_dividend_safety_review():
 
 @app.route('/api/confirmed-holdings')
 def get_confirmed_holdings():
+    if not Config().CONFIRMED_HOLDINGS_ENABLED:
+        return jsonify({'enabled': False, 'positions': [], 'alerts': [], 'broker_orders': False})
     from confirmed_holdings import ConfirmedHoldingsMonitor
-    return jsonify(ConfirmedHoldingsMonitor(config=Config()).status())
+    return jsonify({**ConfirmedHoldingsMonitor(config=Config()).status(), 'enabled': True})
 
 
 @app.route('/api/confirmed-holdings/buy', methods=['POST'])
@@ -955,6 +966,8 @@ def record_confirmed_actual_buy():
     from proposal_execution import book_path
     from trade_proposals import PaperProposalStore
     try:
+        if not Config().CONFIRMED_HOLDINGS_ENABLED:
+            raise ValueError('Actual-holdings recording is disabled; this system is paper simulation only')
         data = _action_json()
         if data.get('confirmed_actual_fill') is not True:
             raise ValueError('Confirm that this BUY was already executed in your brokerage account')
@@ -978,6 +991,8 @@ def record_confirmed_actual_buy():
 def record_confirmed_actual_sell():
     from confirmed_holdings import ConfirmedHoldingsMonitor
     try:
+        if not Config().CONFIRMED_HOLDINGS_ENABLED:
+            raise ValueError('Actual-holdings recording is disabled; this system is paper simulation only')
         data = _action_json()
         if data.get('confirmed_actual_fill') is not True:
             raise ValueError('Confirm that this SELL was already executed in your brokerage account')

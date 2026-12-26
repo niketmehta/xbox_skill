@@ -429,8 +429,10 @@ def build_portfolio_summary_message(label='EOD'):
         except Exception:
             dividend_error = True
             logging.getLogger('daily_digest_runner').exception('Dividend snapshot unavailable; keeping trading summary')
-    from confirmed_holdings import ConfirmedHoldingsMonitor
-    confirmed = ConfirmedHoldingsMonitor(config=config).status()
+    confirmed = None
+    if getattr(config, 'CONFIRMED_HOLDINGS_ENABLED', False):
+        from confirmed_holdings import ConfirmedHoldingsMonitor
+        confirmed = ConfirmedHoldingsMonitor(config=config).status()
     return format_portfolio_snapshot(trading, dividend_status=dividend, label=label,
                                      as_of=now, dividend_error=dividend_error, confirmed_status=confirmed)
 

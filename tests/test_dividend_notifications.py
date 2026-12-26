@@ -19,18 +19,20 @@ class DividendNotificationTests(unittest.TestCase):
         self.portfolio = DividendPortfolio(Path(self.folder.name) / 'income.db',
                                            config=SimpleNamespace(), clock=lambda: NOW)
 
-    def test_preview_uses_actual_cash_and_marks_approval_and_deployment_state(self):
+    def test_preview_uses_ledger_cash_without_requesting_trade_approval(self):
         status = self.portfolio.status(NOW)
         message = format_dividend_plan_message(status, test=True)
-        self.assertTrue(message.startswith('TEST PREVIEW - DIVIDEND PLANNER'))
+        self.assertTrue(message.startswith('TEST PREVIEW - DIVIDEND SIMULATION'))
         self.assertIn('DIVIDEND INCOME | $25,000.00 PAPER', message)
-        self.assertIn('Monday, Dec 21, 2026 (pending your approval)', message)
+        self.assertIn('Preview start: Monday, Dec 21, 2026.', message)
+        self.assertNotIn('pending your approval', message)
         self.assertIn('Separate paper capital $25,000.00 | Cash $25,000.00', message)
         self.assertIn('Holdings: 0', message)
         self.assertIn('Regular cash run-rate: $0.00/month (no holdings)', message)
         self.assertIn('Cash distributions received: $0.00', message)
         self.assertIn('Classified dividend income received: $0.00', message)
-        self.assertIn('Preview only; not deployed. No brokerage orders.', message)
+        self.assertIn('Preview only; no simulated trades recorded by this message.', message)
+        self.assertIn('No reply or broker confirmation required', message)
         self.assertLessEqual(len(message), 1800)
 
     def test_goal_and_scenarios_are_not_reported_as_dividends_earned(self):
@@ -69,12 +71,15 @@ class DividendNotificationTests(unittest.TestCase):
 
     def test_non_test_format_does_not_claim_test_or_pending_deployment(self):
         message = format_dividend_plan_message(self.portfolio.status(NOW), start_date='2026-12-28')
-        self.assertTrue(message.startswith('DIVIDEND PAPER PLANNER'))
+        self.assertTrue(message.startswith('DIVIDEND PAPER SIMULATION'))
         self.assertIn('Monday, Dec 28, 2026', message)
         self.assertNotIn('TEST PREVIEW', message)
         self.assertNotIn('not deployed', message)
         self.assertNotIn('pending your approval', message)
-        self.assertIn('Paper planning only; no brokerage orders.', message)
+        self.assertIn('Automatic paper simulation; BUY = recorded, then HOLD.', message)
+        self.assertIn('SELL = recorded exit; SELL REVIEW = no exit recorded.', message)
+        self.assertIn('No reply or broker confirmation required. No brokerage orders.', message)
+        self.assertIn('Waiting for passing safety checks and fresh eligible prices', message)
 
     def test_nonfinite_values_do_not_turn_into_fake_income(self):
         status = self.portfolio.status(NOW)

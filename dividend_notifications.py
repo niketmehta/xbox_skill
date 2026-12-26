@@ -27,7 +27,7 @@ def _percent(value):
 def format_dividend_plan_message(status, start_date='2026-12-21', test=False):
     """Render current paper state separately from allocations and yield scenarios.
 
-    A test message explicitly awaits approval and makes no deployment claim.
+    A test message previews the format without claiming to change the ledger.
     A zero estimate is shown only when supplied by the ledger; unknown verified
     rates remain unknown. Monthly averages never stand in for actual receipts.
     """
@@ -39,16 +39,15 @@ def format_dividend_plan_message(status, start_date='2026-12-21', test=False):
     plan = status.get('allocation_plan') or []
     limits = status.get('limits') or {}
     lines = [
-        'TEST PREVIEW - DIVIDEND PLANNER' if test else 'DIVIDEND PAPER PLANNER',
+        'TEST PREVIEW - DIVIDEND SIMULATION' if test else 'DIVIDEND PAPER SIMULATION',
         f"DIVIDEND INCOME | {_money(status.get('initial_capital'))} PAPER",
-        ('Proposed start: ' if test else 'Planned start: ') + start_label
-        + (' (pending your approval).' if test else '.'),
+        ('Preview start: ' if test else 'Simulation start: ') + start_label + '.',
         f"Separate paper capital {_money(status.get('initial_capital'))} | Cash {_money(status.get('cash'))}",
         f"Holdings: {len(positions)} | Equity {_money(status.get('equity'))}",
         'Income allocations and holdings; separate from general trading picks.',
     ]
     if not positions:
-        lines.append('Allocation is pending review and fresh paper prices; no holdings assumed.')
+        lines.append('Waiting for passing safety checks and fresh eligible prices; no simulated holdings opened yet.')
     lines.extend([
         f"Regular cash run-rate: {_money(estimate)}/month"
         + (' (no holdings).' if not positions and estimate == 0 else ' (not guaranteed).'),
@@ -86,6 +85,8 @@ def format_dividend_plan_message(status, start_date='2026-12-21', test=False):
         'Hold for months/years; review quarterly or when payout coverage deteriorates.',
         'Cash requires ex-date eligibility and the payment date. Supplemental cash and return of capital stay separate.',
         'Dividend capture is not free profit: the share price can adjust for the payout.',
-        'Preview only; not deployed. No brokerage orders.' if test else 'Paper planning only; no brokerage orders.',
+        'Preview only; no simulated trades recorded by this message.' if test else
+        'Automatic paper simulation; BUY = recorded, then HOLD. SELL = recorded exit; SELL REVIEW = no exit recorded.',
+        'No reply or broker confirmation required. No brokerage orders.',
     ])
     return '\n'.join(lines)

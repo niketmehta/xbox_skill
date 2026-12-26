@@ -50,7 +50,7 @@ class PortfolioActionTests(unittest.TestCase):
     def setUp(self):
         self.temp = TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.temp.cleanup)
-        self.config = SimpleNamespace(SWING_CAMPAIGN_ENABLED=True,
+        self.config = SimpleNamespace(SWING_CAMPAIGN_ENABLED=True, PAPER_PROPOSALS_ENABLED=True,
                                       SWING_CAMPAIGN_START_DATE='2026-12-28',
                                       SWING_CAMPAIGN_DB_PATH=str(Path(self.temp.name) / 'trading.db'),
                                       DIVIDEND_PORTFOLIO_START_DATE='2026-12-28',

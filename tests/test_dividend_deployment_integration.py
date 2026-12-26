@@ -18,6 +18,8 @@ class DividendDeploymentIntegrationTests(unittest.TestCase):
         self.config.DIVIDEND_PORTFOLIO_DB_PATH = str(Path(self.folder.name) / 'income.db')
         self.config.DIVIDEND_PORTFOLIO_ENABLED = True
         self.config.CONFIRMED_HOLDINGS_DB_PATH = str(Path(self.folder.name) / 'confirmed.db')
+        self.config.CONFIRMED_HOLDINGS_ENABLED = False
+        self.config.PAPER_PROPOSALS_ENABLED = False
         self.config.DIVIDEND_PORTFOLIO_AUTO_ALLOCATE = True
         self.config.DIVIDEND_PORTFOLIO_START_DATE = '2099-01-05'
         DividendPortfolio(self.config.DIVIDEND_PORTFOLIO_DB_PATH, config=self.config)
@@ -32,8 +34,8 @@ class DividendDeploymentIntegrationTests(unittest.TestCase):
         self.assertEqual(status['status'], 'scheduled')
         self.assertEqual(status['start_date'], '2099-01-05')
         self.assertEqual(status['cash'], 25000)
-        self.assertFalse(status['automatic_purchases'])
-        self.assertTrue(status['proposals_enabled'])
+        self.assertTrue(status['automatic_purchases'])
+        self.assertFalse(status['proposals_enabled'])
         self.assertTrue(status['automation']['paper_only'])
         self.assertEqual(sum(row['weight_pct'] for row in status['allocation_plan']), 100)
         self.assertTrue(all(row['weight_pct'] == 10 and row['budget'] == 2500 for row in status['allocation_plan']))
@@ -41,27 +43,30 @@ class DividendDeploymentIntegrationTests(unittest.TestCase):
         broker.assert_not_called()
         market.assert_not_called()
 
-    def test_full_digest_daemon_owns_dividend_worker_when_legacy_simulations_are_off(self):
+    def test_full_digest_daemon_owns_both_paper_workers_without_actual_monitors(self):
         self.config.SIMULATION_ENABLED = False
-        self.config.SWING_CAMPAIGN_ENABLED = False
+        self.config.SWING_CAMPAIGN_ENABLED = True
+        self.config.SWING_LEARNING_ENABLED = False
         self.config.INTRADAY_PAPER_ENABLED = False
         self.config.INTRADAY_COUNCIL_ALERTS_ENABLED = False
         with patch.object(daily_digest_runner, 'Config', return_value=self.config), \
              patch.object(daily_digest_runner, 'schedule_weekdays'), \
              patch.object(daily_digest_runner.schedule, 'run_pending', side_effect=KeyboardInterrupt), \
              patch('dividend_runner.DividendPortfolioMonitor') as monitor, \
+             patch.object(daily_digest_runner, 'SwingCampaignMonitor') as swing_monitor, \
              patch('confirmed_holdings.ConfirmedHoldingsMonitor') as actual_monitor, \
              patch.object(daily_digest_runner.threading, 'Thread') as thread:
             with self.assertRaises(KeyboardInterrupt):
                 daily_digest_runner.run_daemon()
         monitor.assert_called_once_with(config=self.config)
-        self.assertEqual(thread.call_count, 3)
-        actual_monitor.assert_called_once_with(config=self.config)
-        self.assertIs(thread.call_args_list[0].kwargs['target'], daily_digest_runner.run_confirmed_holdings_worker)
-        self.assertIs(thread.call_args_list[1].kwargs['target'], daily_digest_runner.run_confirmed_delivery_worker)
-        self.assertIs(thread.call_args.kwargs['target'], daily_digest_runner.run_dividend_portfolio_worker)
-        self.assertIs(thread.call_args.kwargs['args'][0], monitor.return_value)
-        self.assertEqual(thread.return_value.start.call_count, 3)
+        swing_monitor.assert_called_once_with(config=self.config)
+        self.assertEqual(thread.call_count, 2)
+        actual_monitor.assert_not_called()
+        self.assertIs(thread.call_args_list[0].kwargs['target'], daily_digest_runner.run_dividend_portfolio_worker)
+        self.assertIs(thread.call_args_list[0].kwargs['args'][0], monitor.return_value)
+        self.assertIs(thread.call_args_list[1].kwargs['target'], daily_digest_runner.run_swing_campaign_worker)
+        self.assertIs(thread.call_args_list[1].kwargs['args'][0], swing_monitor.return_value)
+        self.assertEqual(thread.return_value.start.call_count, 2)
 
     def test_worker_checks_quietly_at_the_configured_interval(self):
         monitor = Mock()

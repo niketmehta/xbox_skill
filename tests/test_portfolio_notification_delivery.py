@@ -26,6 +26,7 @@ class PortfolioNotificationDeliveryTests(unittest.TestCase):
         self.config.DIVIDEND_PORTFOLIO_DB_PATH = str(Path(self.temp.name) / 'income.db')
         self.config.DIVIDEND_PORTFOLIO_ENABLED = True
         self.config.CONFIRMED_HOLDINGS_DB_PATH = str(Path(self.temp.name) / 'confirmed.db')
+        self.config.CONFIRMED_HOLDINGS_ENABLED = False
         self.config.TOP_RECOMMENDATIONS_ENABLED = True
         self.config.TOP_RECOMMENDATIONS_UNIVERSE_SIZE = 100
         self.config.TOP_RECOMMENDATIONS_HORIZON = 'WEEK'
@@ -70,6 +71,29 @@ class PortfolioNotificationDeliveryTests(unittest.TestCase):
         self.assertIn('unavailable', body.lower())
         self.assertFalse(Path(self.config.DIVIDEND_PORTFOLIO_DB_PATH).exists())
         income.assert_not_called()
+
+    def test_paper_summary_never_reads_or_creates_actual_holdings_when_disabled(self):
+        self.config.DIVIDEND_PORTFOLIO_ENABLED = False
+        with patch.object(runner, 'campaign_status', return_value=self.trading), \
+                patch('confirmed_holdings.ConfirmedHoldingsMonitor') as actual:
+            body = runner.build_portfolio_summary_message()
+        actual.assert_not_called()
+        self.assertFalse(Path(self.config.CONFIRMED_HOLDINGS_DB_PATH).exists())
+        self.assertNotIn('CONFIRMED ACTUAL HOLDINGS', body)
+        self.assertNotIn('No actual buys recorded', body)
+
+    def test_summary_reads_actual_holdings_only_with_explicit_opt_in(self):
+        self.config.DIVIDEND_PORTFOLIO_ENABLED = False
+        self.config.CONFIRMED_HOLDINGS_ENABLED = True
+        with patch.object(runner, 'campaign_status', return_value=self.trading), \
+                patch('confirmed_holdings.ConfirmedHoldingsMonitor') as actual:
+            actual.return_value.status.return_value = {'positions': [
+                {'book': 'trading', 'symbol': 'XYZ', 'quantity': 2, 'stop_price': 90}]}
+            body = runner.build_portfolio_summary_message()
+        actual.assert_called_once_with(config=self.config)
+        actual.return_value.status.assert_called_once_with()
+        self.assertIn('CONFIRMED ACTUAL HOLDINGS', body)
+        self.assertIn('XYZ | 2 shares | Stop $90.00', body)
 
     def test_holiday_skips_research_and_summary_before_fetching_or_sending(self):
         with patch.object(runner, 'should_run_market_job', return_value=False), \

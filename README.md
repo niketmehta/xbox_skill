@@ -4,36 +4,38 @@ An equities research and paper trading system with explicit entry, target, stop 
 
 ## Current buy, hold and sell workflow
 
-The funded books use time-limited **BUY PROPOSALS** by default. A proposal shows
-its portfolio, maximum price, share count, budget, reason and expiry. Sending it
-does not buy shares. Reviewing and approving it in the private dashboard runs
-fresh price, session, risk and dividend-quality checks before recording a paper
-fill. Expired, undelivered/unacknowledged, over-limit or failing proposals cannot
-spend paper cash. Fill receipts say **PAPER BUY RECORDED — HOLD**. Trading stop,
-target and trend exits are labeled **SELL SIGNAL — PAPER EXIT RECORDED**.
+The system automatically simulates two separate **$25,000 paper portfolios**:
+general stock trading and dividend income. Eligible entries pass current price,
+session, cash, position-size and risk checks before the ledger records a simulated
+fill. No dashboard approval, WhatsApp reply or broker confirmation is required.
+Simulation continues independently of WhatsApp delivery; a missed message does
+not prevent a qualifying paper trade or erase its record. No brokerage orders
+are placed, and paper gains do not represent profits in a brokerage account.
 
-Actual brokerage fills are separate. Use **Record actual BUY already made** with
-the actual quantity, price and time; paper approval never confirms real ownership.
-The independent actual-holding monitor sends stop, trailing-stop, target, verified
-financial/trend review and portfolio-drawdown alerts. Record actual sales only
-after executing them with your broker. Alerts never place orders or assume that
-you sold. The default actual watch uses the proposal stop when valid, otherwise
-an 8% initial stop, an 8% trailing stop, a 3% book warning and 5% book drawdown
-alert. Dividend paper holdings also receive 8% price/trailing and 5% book review
-alerts. Gaps, stale data, notification delay and execution can exceed these
-levels. Price monitoring uses completed regular-session minute bars; this is
-not continuous after-hours protection or a comprehensive breaking-news service.
+**PAPER BUY RECORDED — HOLD** means the simulation bought shares and now holds
+them. **SELL SIGNAL — PAPER EXIT RECORDED** means the simulation recorded an
+exit. **SELL REVIEW** identifies a concern without claiming a sale. Trading
+positions stay open until a stop, target or trend exit triggers. Dividend paper
+holdings receive 8% entry-loss/trailing and 5% book drawdown reviews; these
+review alerts do not themselves record exits. Gaps, stale data and notification
+delays can exceed these levels. Monitoring uses completed regular-session
+minute bars; it does not provide continuous after-hours coverage or a
+comprehensive breaking-news service.
 
-Dividend proposals require current sourced coverage, business-specific debt,
+Actual-holding recording and monitoring are disabled by default
+(`CONFIRMED_HOLDINGS_ENABLED=false`). The optional legacy actual-holdings
+workflow remains separate from the two paper ledgers.
+
+Dividend entries require current sourced coverage, business-specific debt,
 valuation and dividend-history reviews, plus verified future ex/pay dates.
 Unknown evidence blocks new entries. Policy thresholds are review heuristics,
 not guarantees of dividend safety. Two deliberately partial issuer reviews are
-included; neither is an invented buy approval. Financial and valuation coverage
+included; neither establishes entry eligibility. Financial and valuation coverage
 must still be completed before those names can qualify. The combined REIT/BDC
 entry cap is 40% of initial capital.
 
-The dashboard and midday/EOD messages explain **WAIT**, **HOLD**, **REVIEW BUY
-PROPOSALS** and **SELL REVIEW** separately. Scan audits retain missing-price,
+The dashboard and midday/EOD messages explain **WAIT**, **HOLD**, simulated
+**BUY/SELL** and **SELL REVIEW** separately. Scan audits retain missing-price,
 unmet-trigger and cash/risk rejection reasons. Missing fundamentals and historical
 quote dates remain explicit rather than appearing as current verified facts.
 
@@ -51,7 +53,7 @@ describe dividend holdings. Missing income-ledger data is reported as unavailabl
 The daily general-trading research digest runs at `TOP_RECOMMENDATIONS_TIME`
 (05:35 Pacific on the deployed host), including when the funded campaign is
 active. Its candidates are a watchlist, not executed paper buys. A separate
-BUY/SELL alert identifies an actual paper fill. Research outages and empty
+BUY/SELL alert identifies a recorded simulated fill. Research outages and empty
 candidate lists are reported explicitly. Midday and EOD snapshots run at 09:00
 and 13:10 Pacific on exchange trading days. Dividend-specific recommendations
 retain their weekly/monthly/event cadence; including holdings in a daily status
@@ -85,11 +87,10 @@ cash once. Regular versus supplemental payments, receivables, unclassified cash,
 and classified dividend income remain separate. No endpoint places broker orders.
 
 The full digest daemon owns the dividend paper worker when
-`DIVIDEND_PORTFOLIO_ENABLED=true`. Its planned start is December 21, 2026.
-With proposal mode enabled, it proposes eligible names using fresh completed
-regular-session minute prices after the first 30 minutes. A new proposal in a
-later session can replace an expired idea; one proposal per name/session avoids
-repeated prompts. Missing/stale prices or research prevent an entry. Manual
+`DIVIDEND_PORTFOLIO_ENABLED=true`. From the configured start session, automatic
+paper allocation uses fresh completed regular-session minute prices after the
+first 30 minutes. Missing/stale prices, failed financial reviews or portfolio
+limits prevent an entry; later scans can try again when the gates pass. Manual
 sales are never automatically bought back. Cash receipts are not automatically
 reinvested. No operation routes an order to a broker.
 

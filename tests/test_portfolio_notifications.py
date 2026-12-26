@@ -36,6 +36,9 @@ class PortfolioSnapshotTests(unittest.TestCase):
         self.assertNotIn('Open positions: 0', dividend)
         self.assertIn('Total P/L since inception: $+0.00', general)
         self.assertIn('marks may be stale', message)
+        self.assertIn('Paper holdings, P/L and income are simulated', message)
+        self.assertIn('No reply or broker confirmation required', message)
+        self.assertNotIn('CONFIRMED ACTUAL HOLDINGS', message)
         self.assertLessEqual(len(message), 2400)
 
     def test_estimated_income_is_distinct_from_received_cash(self):
@@ -84,6 +87,13 @@ class PortfolioSnapshotTests(unittest.TestCase):
         format_portfolio_snapshot(general, dividend)
         self.assertEqual((general, dividend), before)
 
+    def test_explicit_actual_status_retains_opt_in_reporting(self):
+        actual = {'positions': [{'book': 'trading', 'symbol': 'XYZ',
+                                 'quantity': 2, 'stop_price': 90}]}
+        message = format_portfolio_snapshot(trading(), income(), confirmed_status=actual)
+        self.assertIn('CONFIRMED ACTUAL HOLDINGS | User-recorded fills; alerts only', message)
+        self.assertIn('trading: XYZ | 2 shares | Stop $90.00', message)
+
 
 class TradingResearchMessageTests(unittest.TestCase):
     def test_research_references_and_planning_window_are_not_fills(self):
@@ -97,7 +107,8 @@ class TradingResearchMessageTests(unittest.TestCase):
         self.assertIn('R/R 5/10', message)
         self.assertIn('3-10 trading sessions (planning estimate) from entry', message)
         self.assertIn('Fresh prices, entry triggers and risk limits must pass', message)
-        self.assertIn('Actual paper BUY/SELL alerts are separate', message)
+        self.assertIn('Separate simulated BUY = recorded, then HOLD; simulated SELL = recorded exit.', message)
+        self.assertIn('No reply or broker confirmation required', message)
 
     def test_at_most_five_unique_eligible_buy_candidates(self):
         picks = [candidate(action='SELL'), candidate(actionable=False), candidate('AAPL'), candidate('AAPL')]
