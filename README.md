@@ -4,6 +4,23 @@ An equities research and paper trading system with explicit entry, target, stop 
 
 ## Recommendation displays and dividend paper portfolio
 
+The two paper portfolios each have $25,000 of initial capital: **general stock
+trading** in `swing_campaign.db` and **dividend income** in `dividend_paper.db`.
+General trading does not require a stock to pay dividends. Each WhatsApp alert
+names its portfolio. Midday and EOD snapshots show both books with separate
+position counts, holdings, cash and equity; a trading count of zero does not
+describe dividend holdings. Missing income-ledger data is reported as unavailable.
+
+The daily general-trading research digest runs at `TOP_RECOMMENDATIONS_TIME`
+(05:35 Pacific on the deployed host), including when the funded campaign is
+active. Its candidates are a watchlist, not executed paper buys. A separate
+BUY/SELL alert identifies an actual paper fill. Research outages and empty
+candidate lists are reported explicitly. Midday and EOD snapshots run at 09:00
+and 13:10 Pacific on exchange trading days. Dividend-specific recommendations
+retain their weekly/monthly/event cadence; including holdings in a daily status
+message does not generate daily dividend trades. All messages use the same
+single-owner WhatsApp guard.
+
 Recommendations, watchlist rows, held swing positions and message previews now
 include a fixed **1-10 reward/risk score** beside the raw payoff ratio. The score
 is `floor(2 * reward/risk)`, bounded to 1-10: 2R maps to 4/10, 2.5R to 5/10,

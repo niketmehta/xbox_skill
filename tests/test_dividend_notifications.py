@@ -23,6 +23,7 @@ class DividendNotificationTests(unittest.TestCase):
         status = self.portfolio.status(NOW)
         message = format_dividend_plan_message(status, test=True)
         self.assertTrue(message.startswith('TEST PREVIEW - DIVIDEND PLANNER'))
+        self.assertIn('DIVIDEND INCOME | $25,000.00 PAPER', message)
         self.assertIn('Monday, Dec 21, 2026 (pending your approval)', message)
         self.assertIn('Separate paper capital $25,000.00 | Cash $25,000.00', message)
         self.assertIn('Holdings: 0', message)

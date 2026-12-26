@@ -101,11 +101,13 @@ class SwingIntegrationTests(unittest.TestCase):
         self.campaign.process_scan([], {'AAA': dict(price=113, observed_at=NOW.isoformat())}, now=NOW)
         signals = self.campaign.list_pending_signals()
         message = format_campaign_signal(signals[-1])
+        self.assertTrue(message.startswith('GENERAL TRADING | PAPER\n'))
         self.assertIn('PAPER SELL: AAA', message)
         self.assertIn('12 shares @ $112.50', message)
         self.assertIn('Net modeled P/L $+148.72', message)
         self.assertIn('Target reached', message)
         summary = format_campaign_summary(self.campaign.status(NOW))
+        self.assertTrue(summary.startswith('GENERAL TRADING | $25,000.00 PAPER\n'))
         self.assertIn('Open positions 0', summary)
 
     def test_intraday_cache_expires_before_a_protective_scan_goes_stale(self):
@@ -149,12 +151,14 @@ class SwingIntegrationTests(unittest.TestCase):
 
     def test_campaign_suppresses_unfunded_legacy_scheduled_alerts(self):
         with patch.object(daily_digest_runner, 'campaign_has_started', return_value=True), \
+             patch.object(daily_digest_runner, 'send_trading_research_once', return_value=True) as research, \
              patch.object(daily_digest_runner, 'TradingAgent') as agent, \
              patch.object(daily_digest_runner, 'TradeSimulationEngine') as legacy:
             self.assertTrue(daily_digest_runner.monitor_entry_alerts_once())
             self.assertTrue(daily_digest_runner.monitor_council_alerts_once())
             self.assertTrue(daily_digest_runner.send_digest_once())
             self.assertTrue(daily_digest_runner.capture_open_simulation_once())
+        research.assert_called_once_with()
         agent.assert_not_called()
         legacy.assert_not_called()
 

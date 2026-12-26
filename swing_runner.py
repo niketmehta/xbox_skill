@@ -30,6 +30,7 @@ def campaign_status(config=None, now=None):
 
 def format_campaign_summary(status):
     return '\n'.join([
+        f"GENERAL TRADING | ${status['initial_capital']:,.2f} PAPER",
         'SWING PAPER PORTFOLIO - ' + str(status['status']).upper(),
         f"Start {status['start_date']} | Initial ${status['initial_capital']:,.2f}",
         f"Equity ${status['equity']:,.2f} | Cash ${status['cash']:,.2f}",
@@ -44,9 +45,9 @@ def format_campaign_summary(status):
 def format_campaign_signal(signal):
     action = signal['action']
     if action == 'PAUSE':
-        return 'SWING PAPER PORTFOLIO: PAUSE NEW BUYS\n' + str(signal.get('reason', 'Drawdown limit reached'))
+        return 'GENERAL TRADING | PAPER\nSWING PAPER PORTFOLIO: PAUSE NEW BUYS\n' + str(signal.get('reason', 'Drawdown limit reached'))
     price = signal.get('fill_price', signal.get('entry_price', 0))
-    lines = [f"SWING PAPER {action}: {signal['symbol']}",
+    lines = ['GENERAL TRADING | PAPER', f"SWING PAPER {action}: {signal['symbol']}",
              f"{signal['quantity']} shares @ ${price:.2f}",
              str(signal.get('reason') or signal.get('strategy') or '')]
     if action == 'BUY':

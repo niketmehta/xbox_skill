@@ -90,6 +90,10 @@ class DividendPortfolioMonitor:
         return load_reference()
 
     def _queue(self, key, body, now):
+        label = f"DIVIDEND INCOME | ${self.portfolio.policy['capital']:,.2f} PAPER"
+        # Every event starts with its book, including batched fills and cash.
+        # Planner text already contains the same label for standalone previews.
+        body = label + '\n' + body.replace(label + '\n', '', 1)
         with self._connection() as conn:
             conn.execute('INSERT OR IGNORE INTO dividend_monitor_outbox VALUES(?,?,?,NULL)',
                          (key, body, now.isoformat()))

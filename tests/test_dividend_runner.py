@@ -88,6 +88,9 @@ class DividendRunnerTests(unittest.TestCase):
         with restarted._connection() as conn:
             self.assertEqual(conn.execute('SELECT count(*) FROM dividend_trades').fetchone()[0], 10)
         self.assertEqual(len(self.outbox()), 11)  # ten entries and one weekly update
+        for _, body, _ in self.outbox():
+            self.assertTrue(body.startswith('DIVIDEND INCOME | $25,000.00 PAPER\n'))
+            self.assertEqual(body.count('DIVIDEND INCOME | $25,000.00 PAPER'), 1)
 
     def test_initial_allocation_waits_thirty_minutes_and_uses_exact_session_hours(self):
         self.now = NOW.replace(hour=14, minute=45)
@@ -234,6 +237,7 @@ class DividendRunnerTests(unittest.TestCase):
         self.assertIn('Verified reference as of: 2026-12-20', weekly)
         self.assertIn('Upcoming ex/pay dates still unverified: O', weekly)
         self.assertIn('Scan/data errors: 0', weekly)
+        self.assertIn('Income allocations and holdings; separate from general trading picks.', weekly)
 
     def test_monthly_income_reports_month_cash_separately_from_inception_snapshot(self):
         self.monitor.scan(deliver=False)

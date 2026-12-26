@@ -3,7 +3,7 @@ import json
 import logging
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 import pytz
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -16,6 +16,7 @@ from trading_agent import TradingAgent
 from intraday_alerts import council_session_bounds
 from intraday_paper import IntradayPaperScanner, paper_status
 from swing_runner import SwingCampaignMonitor, campaign_status, campaign_has_started, format_campaign_summary
+from portfolio_notifications import format_portfolio_snapshot, format_trading_research_message
 from trade_simulator import (
     TradeSimulationEngine,
     format_entry_alert_message,
@@ -76,8 +77,7 @@ def send_digest_once() -> bool:
     config = Config()
     logger = logging.getLogger("daily_digest_runner")
     if campaign_has_started(config):
-        logger.info('Funded campaign signals replace the legacy unfunded picks digest')
-        return True
+        return send_trading_research_once()
 
     if not config.TOP_RECOMMENDATIONS_ENABLED:
         logger.warning("Top recommendations digest is disabled")
@@ -100,6 +100,48 @@ def send_digest_once() -> bool:
     logger.info("Digest sent=%s symbols=%s", sent, symbols)
     if not sent:
         logger.error("Digest delivery failed: %s", result.get("delivery", {}).get("error"))
+    return sent
+
+
+def send_trading_research_once(dry_run=False):
+    """Daily research for the funded general book, separate from entry signals."""
+    from data_provider import MarketDataProvider
+    from recommendation_engine import TopRecommendationEngine
+    from stock_screener import StockScreener
+    from trading_strategy import TradingStrategy
+    from notifications import NotificationService
+
+    config = Config()
+    logger = logging.getLogger('daily_digest_runner')
+    if not config.TOP_RECOMMENDATIONS_ENABLED:
+        logger.info('General trading research digest is disabled')
+        return True
+    if not dry_run and not should_run_market_job('general trading research'):
+        return True
+    status = campaign_status(config=config)
+    research, research_error = None, False
+    try:
+        # Research creates no broker client and never calls a paper fill path.
+        provider = MarketDataProvider()
+        size = max(5, min(120, int(config.TOP_RECOMMENDATIONS_UNIVERSE_SIZE)))
+        symbols = StockScreener(provider).get_smart_watchlist(size=size)
+        engine = TopRecommendationEngine(TradingStrategy(provider))
+        research = engine.get_top_recommendations(
+            symbols=symbols, horizon=config.TOP_RECOMMENDATIONS_HORIZON,
+            limit=5, universe_size=size,
+        )
+        research_error = not research.get('candidate_count')
+    except Exception:
+        research_error = True
+        logger.exception('General trading research unavailable; reporting the data gap')
+    body = format_trading_research_message(status, research=research,
+                                          research_error=research_error,
+                                          as_of=datetime.now(timezone.utc))
+    if dry_run:
+        print(body)
+        return True
+    sent = NotificationService().send_openclaw_whatsapp(body)
+    logger.info('General trading research sent=%s research_unavailable=%s', sent, research_error)
     return sent
 
 
@@ -365,13 +407,34 @@ def send_period_summary_once(period: str, dry_run: bool = False) -> bool:
     return sent
 
 
+def build_portfolio_summary_message(label='EOD'):
+    """Read both ledgers without marking prices, trading, or collecting income."""
+    from dividend_portfolio import DividendPortfolio
+
+    config = Config()
+    now = datetime.now(timezone.utc)
+    trading = campaign_status(config=config, now=now)
+    dividend, dividend_error = None, False
+    if getattr(config, 'DIVIDEND_PORTFOLIO_ENABLED', False):
+        try:
+            path = Path(config.DIVIDEND_PORTFOLIO_DB_PATH)
+            if not path.is_file():
+                raise FileNotFoundError('Dividend ledger unavailable')
+            dividend = DividendPortfolio(path, config=config).status(now=now)
+        except Exception:
+            dividend_error = True
+            logging.getLogger('daily_digest_runner').exception('Dividend snapshot unavailable; keeping trading summary')
+    return format_portfolio_snapshot(trading, dividend_status=dividend, label=label,
+                                     as_of=now, dividend_error=dividend_error)
+
+
 def send_campaign_summary_once(dry_run=False, label='EOD'):
     from notifications import NotificationService
-    body = label + '\n' + format_campaign_summary(campaign_status())
+    if not dry_run and not should_run_market_job('portfolio summary'):
+        return True
+    body = build_portfolio_summary_message(label=label)
     if dry_run:
         print(body)
-        return True
-    if not should_run_market_job('campaign summary'):
         return True
     return NotificationService().send_openclaw_whatsapp(body)
 

@@ -40,10 +40,12 @@ def format_dividend_plan_message(status, start_date='2026-12-21', test=False):
     limits = status.get('limits') or {}
     lines = [
         'TEST PREVIEW - DIVIDEND PLANNER' if test else 'DIVIDEND PAPER PLANNER',
+        f"DIVIDEND INCOME | {_money(status.get('initial_capital'))} PAPER",
         ('Proposed start: ' if test else 'Planned start: ') + start_label
         + (' (pending your approval).' if test else '.'),
         f"Separate paper capital {_money(status.get('initial_capital'))} | Cash {_money(status.get('cash'))}",
         f"Holdings: {len(positions)} | Equity {_money(status.get('equity'))}",
+        'Income allocations and holdings; separate from general trading picks.',
     ]
     if not positions:
         lines.append('Allocation is pending review and fresh paper prices; no holdings assumed.')
