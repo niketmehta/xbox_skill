@@ -6,6 +6,7 @@ import sqlite3
 import threading
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -15,6 +16,11 @@ import pytz
 from config import Config
 from swing_campaign import SwingCampaign
 from trade_presentation import trade_presentation
+
+
+def _sector_key(value):
+    value = str(value or 'Unknown').strip().casefold()
+    return 'unknown' if value in {'unknown', 'n/a', 'none', 'unmapped', ''} else value
 
 
 def campaign_has_started(config=None, now=None):
@@ -160,10 +166,16 @@ class SwingCampaignMonitor:
         if getattr(self.config, 'PAPER_PROPOSALS_ENABLED', False):
             from trade_proposals import format_buy_proposal
             store = self._proposal_store()
+            selected, messages = [], []
             for proposal in store.pending_delivery(book='trading', now=self.clock()):
-                if not self.notifications.send_openclaw_whatsapp(format_buy_proposal(proposal)):
-                    return
-                store.mark_delivered(proposal['id'], now=self.clock())
+                body = format_buy_proposal(proposal)
+                if messages and sum(map(len, messages)) + len(body) + 2 * len(messages) > 2400:
+                    break
+                selected.append(proposal)
+                messages.append(body)
+            if messages and self.notifications.send_openclaw_whatsapp('\n\n'.join(messages)):
+                for proposal in selected:
+                    store.mark_delivered(proposal['id'], now=self.clock())
 
     def _proposal_store(self):
         if self.proposal_store is None:
@@ -194,9 +206,72 @@ class SwingCampaignMonitor:
         buffer = float(getattr(self.config, 'PAPER_PROPOSAL_PRICE_BUFFER_PCT', .0025))
         if not math.isfinite(buffer) or not 0 <= buffer <= .01:
             raise ValueError('Proposal price buffer must be between zero and 1%')
+        active = store.list(book='trading', statuses=['PENDING_DELIVERY', 'OPEN', 'EXECUTING'], now=now)
+        # Filled-but-unreconciled claims are already represented by holdings.
+        # Read holdings AFTER this check; a concurrent approval can therefore
+        # only double-reserve conservatively, never free unspent capacity.
+        reserved = [proposal for proposal in active if self.campaign.proposal_fill(proposal['id']) is None]
+        state = self.campaign.status(now=now)
+        policy, fee = self.campaign.policy, self.campaign.policy['cost_bps'] / 10000
+        capital = policy['capital']
+        held = state['positions']
+        existing_risk = sum(position['stop_risk'] for position in held)
+        available = max(0, state['cash'] - capital * policy['reserve_pct'])
+        actual_symbols, sector_exposure, unknown_actual = set(), {}, 0
+        for position in held:
+            sector = _sector_key(position.get('sector'))
+            sector_exposure[sector] = sector_exposure.get(sector, 0) + position['market_value']
+        actual_path = getattr(self.config, 'CONFIRMED_HOLDINGS_DB_PATH', None)
+        if actual_path and Path(actual_path).is_file():
+            from confirmed_holdings import ConfirmedHoldingsMonitor
+            actual = ConfirmedHoldingsMonitor(config=self.config, clock=lambda: now).status()['books']['trading']
+            if actual['cash'] is None or actual.get('cash_reconciliation_required'):
+                return self._record_proposal_pause(scanner, 'Confirmed actual cash needs reconciliation; new buy proposals are paused')
+            if actual.get('drawdown_pct', 0) >= policy['max_drawdown_pct'] * 100:
+                return self._record_proposal_pause(scanner, 'Confirmed actual trading drawdown limit reached; new buy proposals are paused')
+            available = min(available, max(0, actual['cash'] - capital * policy['reserve_pct']))
+            actual_symbols = {position['symbol'] for position in actual['positions']}
+            actual_risk = sum(max(0, position['quantity'] * (position['entry_price'] - position['stop_price']))
+                              + max(0, position['cost_basis'] - position['quantity'] * position['entry_price'])
+                              + position['quantity'] * position['stop_price'] * fee
+                              for position in actual['positions'])
+            existing_risk = max(existing_risk, actual_risk)
+            proposal_sectors = {}
+            for historical in reversed(store.list(book='trading', now=now)):
+                proposal_sectors.setdefault(historical['symbol'], _sector_key(
+                    (historical.get('evidence') or {}).get('candidate', {}).get('sector')))
+            actual_sectors = {}
+            for position in actual['positions']:
+                sector = proposal_sectors.get(position['symbol'], 'unknown')
+                actual_sectors[sector] = actual_sectors.get(sector, 0) + position['market_value']
+            unknown_actual = actual_sectors.get('unknown', 0)
+            for sector, value in actual_sectors.items():
+                sector_exposure[sector] = max(sector_exposure.get(sector, 0), value)
+        risk_available = max(0, capital * policy['max_open_risk_pct'] - existing_risk)
+        held_symbols = {position['symbol'] for position in held} | actual_symbols
+        position_capacity = max(0, policy['max_positions'] - len(held_symbols))
+        for proposal in reserved:
+            quantity, price, stop = proposal['quantity'], proposal['max_price'], proposal['stop_loss']
+            available -= quantity * price * (1 + fee)
+            risk_available -= quantity * (price - stop + fee * (price + stop))
+            sector = _sector_key((proposal.get('evidence') or {}).get('candidate', {}).get('sector'))
+            sector_exposure[sector] = sector_exposure.get(sector, 0) + quantity * price
+        position_capacity -= len(reserved)
+        active_symbols = {proposal['symbol'] for proposal in active}
+        active_count = len(reserved)
         created, rejected = [], []
         for candidate in candidates:
             symbol = candidate['symbol']
+            if symbol in actual_symbols:
+                rejected.append({'symbol': symbol, 'reason': 'Already recorded as an actual holding; no duplicate buy proposal'})
+                continue
+            if symbol in active_symbols:
+                # Its budget was reserved once above. Deduplication must never
+                # consume the same cash/risk capacity again on a later scan.
+                continue
+            if active_count >= 5 or position_capacity <= 0:
+                rejected.append({'symbol': symbol, 'reason': 'Active proposal or position-count limit reached'})
+                continue
             observation = scanner.last_observations.get(symbol)
             if not observation:
                 rejected.append({'symbol': symbol, 'reason': 'Fresh proposal price unavailable'})
@@ -211,9 +286,18 @@ class SwingCampaignMonitor:
             if not isinstance(preview, dict):
                 rejected.append({'symbol': symbol, 'reason': str(preview)})
                 continue
-            cost = preview['quantity'] * maximum * (1 + self.campaign.policy['cost_bps'] / 10000)
+            sector = _sector_key(preview.get('sector'))
+            sector_remaining = max(0, capital * policy['sector_cap_pct'] - sector_exposure.get(sector, 0)
+                                   - (unknown_actual if sector != 'unknown' else 0))
+            unit_risk = maximum - float(candidate['stop_loss']) + fee * (maximum + float(candidate['stop_loss']))
+            quantity = math.floor(min(preview['quantity'], available / (maximum * (1 + fee)),
+                                      risk_available / unit_risk, sector_remaining / maximum) + 1e-10)
+            if quantity < 1:
+                rejected.append({'symbol': symbol, 'reason': 'Outstanding proposals and holdings exhaust cash, sector or stop-risk capacity'})
+                continue
+            cost = quantity * maximum * (1 + fee)
             proposal = store.create(
-                book='trading', symbol=symbol, quantity=preview['quantity'], max_price=maximum,
+                book='trading', symbol=symbol, quantity=quantity, max_price=maximum,
                 valid_until=expiry, stop_loss=float(candidate['stop_loss']),
                 target_price=float(candidate['target_price']), horizon='WEEK', budget=cost,
                 reason=str(candidate.get('reason') or candidate.get('strategy') or 'Entry conditions passed'),
@@ -225,11 +309,21 @@ class SwingCampaignMonitor:
             )
             if proposal['status'] in {'PENDING_DELIVERY', 'OPEN'}:
                 created.append(proposal)
+                available -= cost
+                risk_available -= quantity * unit_risk
+                sector_exposure[sector] = sector_exposure.get(sector, 0) + quantity * maximum
+                position_capacity -= 1
+                active_count += 1
+                active_symbols.add(symbol)
             else:
                 rejected.append({'symbol': symbol,
                                  'reason': 'Today\'s proposal is already ' + proposal['status'].lower() + '; no duplicate proposal sent'})
         scanner.last_scan['proposal_count'] = len(created)
         scanner.last_scan['proposal_rejections'] = rejected
+        scanner.last_scan['proposal_capacity'] = {'remaining_cash_after_reserve': max(0, available),
+                                                 'remaining_stop_risk': max(0, risk_available),
+                                                 'active_proposal_count': active_count,
+                                                 'maximum_active_proposals': 5}
         if rejected and not created:
             scanner.last_scan.update(status='risk_limited', reason='No paper buy proposals; ledger sizing/risk checks rejected candidates')
         try:
@@ -238,6 +332,16 @@ class SwingCampaignMonitor:
         except Exception as error:
             self.logger.warning('Proposal sizing audit unavailable (%s)', type(error).__name__)
         return created
+
+    def _record_proposal_pause(self, scanner, reason):
+        scanner.last_scan.update(status='risk_limited', reason=reason, proposal_count=0,
+                                 proposal_rejections=[{'symbol': '*', 'reason': reason}])
+        try:
+            from scan_health import record_scan_health
+            record_scan_health(self.campaign.db_path, scanner.last_scan)
+        except Exception as error:
+            self.logger.warning('Proposal pause audit unavailable (%s)', type(error).__name__)
+        return []
 
     def scan(self, deliver=True, refresh_research=False):
         from swing_scanner import SwingCampaignScanner

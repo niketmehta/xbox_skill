@@ -17,6 +17,12 @@ archived books and research history are retained. No brokerage orders are enable
   closes a real position or places an order.
 - Same-proposal retries cannot duplicate paper fills. Unique trade references
   reconcile the case where a fill commits before the acknowledgement is saved.
+- Outstanding proposals reserve their combined cash and risk budget. General
+  trading has at most five active buy proposals, with fees, reserve cash, stop
+  risk and sector capacity considered together. Confirmed actual spending also
+  constrains future proposals, and already recorded actual holdings are not
+  proposed again. A proposal list is not permission to exceed its share counts
+  or price limits at a broker.
 
 ## Dividend entry checks
 

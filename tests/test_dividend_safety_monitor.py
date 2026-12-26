@@ -6,12 +6,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pandas as pd
 
 from config import Config
-from dividend_portfolio import DividendPortfolio
+from confirmed_holdings import ConfirmedHoldingsMonitor
+from dividend_portfolio import CANDIDATES, DividendPortfolio
 from dividend_runner import DividendPortfolioMonitor
 from dividend_safety import DividendSafetyStore
 from trade_proposals import PaperProposalStore
@@ -44,6 +45,7 @@ class DividendSafetyMonitorTests(unittest.TestCase):
         self.config = SimpleNamespace(**{key: getattr(Config, key) for key in dir(Config) if key.isupper()})
         self.config.DIVIDEND_PORTFOLIO_DB_PATH = str(Path(self.temp.name) / 'income.db')
         self.config.SWING_CAMPAIGN_DB_PATH = str(Path(self.temp.name) / 'trading.db')
+        self.config.CONFIRMED_HOLDINGS_DB_PATH = str(Path(self.temp.name) / 'actual.db')
         self.config.DIVIDEND_PORTFOLIO_START_DATE = '2026-12-21'
         self.config.DIVIDEND_PORTFOLIO_ENABLED = self.config.DIVIDEND_PORTFOLIO_AUTO_ALLOCATE = True
         self.config.PAPER_PROPOSALS_ENABLED = self.config.DIVIDEND_SAFETY_REQUIRED = True
@@ -169,6 +171,44 @@ class DividendSafetyMonitorTests(unittest.TestCase):
         self.assertIn('SELL SIGNAL', calls[1])
         self.assertIn('PAPER BUY PROPOSAL', calls[2])
         self.assertEqual(store.get(proposal['id'])['status'], 'OPEN')
+
+    def test_outstanding_proposal_budgets_never_exceed_cash_across_all_candidates(self):
+        item = deepcopy(self.reference['stocks']['O'])
+        self.reference['stocks'] = {symbol: deepcopy(item) for symbol in CANDIDATES}
+        passing = {'status': 'PASS', 'eligible': True, 'review_id': 1, 'reasons': []}
+        with patch.object(self.monitor.safety, 'evaluate', return_value=passing):
+            state = self.monitor.scan(deliver=False)
+            first = self.proposals()
+            self.assertGreater(len(first), 1)
+            self.assertLessEqual(sum(row['budget'] for row in first), 25000)
+            self.monitor.scan(deliver=False)
+        repeated = self.proposals()
+        self.assertEqual({row['id'] for row in first}, {row['id'] for row in repeated})
+        self.assertLessEqual(sum(row['budget'] for row in repeated), state['cash'])
+        self.assertEqual(state['cash'], 25000)
+        self.assertEqual(state['positions'], [])
+        with self.monitor._connection() as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM dividend_trades').fetchone()[0], 0)
+
+    def test_confirmed_actual_spending_caps_new_proposals_and_skips_actual_holdings(self):
+        item = deepcopy(self.reference['stocks']['O'])
+        self.reference['stocks'] = {symbol: deepcopy(item) for symbol in CANDIDATES}
+        actual = ConfirmedHoldingsMonitor(config=self.config, clock=lambda: self.now)
+        actual.record_buy(book='dividend', proposal_id='already-executed-vz', symbol='VZ',
+                          quantity=200, entry_price=100, entry_at=(NOW-timedelta(minutes=1)).isoformat())
+        actual_cash = actual.status()['books']['dividend']['cash']
+        self.assertEqual(actual_cash, 5000)
+        passing = {'status': 'PASS', 'eligible': True, 'review_id': 1, 'reasons': []}
+        with patch.object(self.monitor.safety, 'evaluate', return_value=passing), \
+                patch('confirmed_holdings.ConfirmedHoldingsMonitor', return_value=actual):
+            state = self.monitor.scan(deliver=False)
+        proposals = self.proposals()
+        self.assertGreater(len(proposals), 0)
+        self.assertNotIn('VZ', [row['symbol'] for row in proposals])
+        self.assertLessEqual(sum(row['budget'] for row in proposals), actual_cash)
+        self.assertEqual(state['positions'], [])
+        self.assertEqual(state['cash'], 25000)
+        self.assertEqual(actual.status()['positions'][0]['quantity'], 200)
 
 
 if __name__ == '__main__':

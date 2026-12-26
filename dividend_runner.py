@@ -203,18 +203,18 @@ class DividendPortfolioMonitor:
         # Stable ledger IDs recover an outbox event even if a process died just
         # after committing the paper fill/payment and before queuing its alert.
         with self._connection() as conn:
-            trades = conn.execute('SELECT id,symbol,side,quantity,price,fee FROM dividend_trades').fetchall()
+            trades = conn.execute('SELECT id,symbol,side,quantity,price,fee,traded_at FROM dividend_trades').fetchall()
             payments = conn.execute('SELECT p.declaration_id,p.symbol,p.quantity,p.amount,d.pay_date,d.kind '
                                     'FROM dividend_payments p JOIN dividend_declarations d ON d.id=p.declaration_id '
                                     'WHERE p.amount>0').fetchall()
         for trade in trades:
-            key, symbol, side, quantity, price, fee = trade
+            key, symbol, side, quantity, price, fee, traded_at = trade
             budget = self.portfolio.policy['capital'] / 10
             action_label = 'PAPER BUY RECORDED - HOLD' if side == 'BUY' else 'PAPER SELL RECORDED'
             next_action = (f'Approved initial weight 10% (${budget:,.2f} budget). Hold for income; risk checks continue.'
                            if side == 'BUY' else 'This quantity was sold in the paper ledger. Review any remaining holding separately.')
             self._queue('trade:' + str(key), f'{action_label}\nDIVIDEND PAPER {side}: {symbol}\n{quantity} shares @ ${price:.2f}'
-                        f' | modeled cost ${fee:.2f}\n' + next_action + ' No brokerage order.', now)
+                        f' | modeled cost ${fee:.2f}\nRecorded {traded_at}\n' + next_action + ' No brokerage order.', now)
         for payment in payments:
             key, symbol, quantity, amount, pay_day, kind = payment
             self._queue('payment:' + str(key), f'DIVIDEND PAPER CASH: {symbol}\n${amount:.2f} '
@@ -369,7 +369,25 @@ class DividendPortfolioMonitor:
                 with self._connection() as conn:
                     already = {row[0] for row in conn.execute("SELECT DISTINCT symbol FROM dividend_trades WHERE side='BUY'")}
                 held = {row['symbol'] for row in self.portfolio.status(self._now())['positions']}
+                proposal_mode = bool(getattr(self.config, 'PAPER_PROPOSALS_ENABLED', False))
+                proposal_store = PaperProposalStore(self.portfolio.db_path, config=self.config, clock=self.clock) if proposal_mode else None
+                active = proposal_store.list(book='dividend', statuses=['OPEN', 'PENDING_DELIVERY', 'EXECUTING'], now=self._now()) if proposal_store else []
+                reserved_cash = sum(row['budget'] for row in active)
+                used_today = {row['symbol'] for row in proposal_store.list(book='dividend', now=self._now())
+                              if row['session_date'] == self._now().astimezone(EASTERN).date().isoformat()} if proposal_store else set()
+                actual_cash, actual_held, actual_positions = None, set(), []
+                actual_path = getattr(self.config, 'CONFIRMED_HOLDINGS_DB_PATH', None)
+                if proposal_mode and actual_path:
+                    from pathlib import Path
+                    if Path(actual_path).is_file():
+                        from confirmed_holdings import ConfirmedHoldingsMonitor
+                        actual = ConfirmedHoldingsMonitor(config=self.config, clock=self.clock).status()['books']['dividend']
+                        actual_cash = actual['cash'] if actual['cash'] is not None else 0
+                        actual_positions = actual['positions']
+                        actual_held = {row['symbol'] for row in actual['positions']}
                 for symbol in CANDIDATES:
+                    if symbol not in held and (symbol in used_today or symbol in actual_held):
+                        continue
                     if symbol not in held and (not status['entry_research_enabled']
                                                 or symbol in already or symbol not in qualified):
                         continue
@@ -379,8 +397,8 @@ class DividendPortfolioMonitor:
                             self.portfolio.mark_positions({symbol: quote}, now=committed)
                         elif committed >= bounds[0] + timedelta(minutes=30):
                             cash = self.portfolio.status(committed)['cash']
-                            budget = min(self.portfolio.policy['capital'] / 10, cash)
-                            proposal_mode = bool(getattr(self.config, 'PAPER_PROPOSALS_ENABLED', False))
+                            available = min(cash, actual_cash) if actual_cash is not None else cash
+                            budget = min(self.portfolio.policy['capital'] / 10, max(0, available-reserved_cash))
                             maximum = quote['price'] * (1 + float(getattr(self.config, 'PAPER_PROPOSAL_PRICE_BUFFER_PCT', .0025))) if proposal_mode else quote['price']
                             quantity = math.floor(budget / (maximum * 1.0005))
                             if quantity > 0:
@@ -388,15 +406,25 @@ class DividendPortfolioMonitor:
                                                                         quantity*maximum*1.0005, self.portfolio.policy['capital'])
                                 if not exposure['eligible']:
                                     raise ValueError('; '.join(exposure['reasons']))
+                                if actual_positions:
+                                    real_exposure = self.safety.allocation_check(symbol, actual_positions,
+                                                                                quantity*maximum*1.0005, self.portfolio.policy['capital'])
+                                    real_sector = sum(max(row['cost_basis'], row['market_value']) for row in actual_positions
+                                                      if CANDIDATES.get(row['symbol']) == CANDIDATES[symbol])
+                                    if not real_exposure['eligible'] or real_sector+quantity*maximum*1.0005 > self.portfolio.policy['capital']*.25+1e-8:
+                                        raise ValueError('Confirmed actual holdings leave insufficient sector or REIT/BDC capacity')
                                 if proposal_mode:
                                     expiry = min(bounds[1], committed+timedelta(seconds=max(60, min(3600, int(getattr(self.config, 'PAPER_PROPOSAL_VALID_SECONDS', 900))))))
                                     check = self.safety.evaluate(symbol, now=committed)
-                                    PaperProposalStore(self.portfolio.db_path, config=self.config, clock=self.clock).create(
+                                    created = proposal_store.create(
                                         book='dividend', symbol=symbol, quantity=quantity, max_price=maximum,
                                         valid_until=expiry, budget=budget, horizon='INCOME', now=committed,
                                         reason='Reviewed regular payout, financial coverage, debt and dividend history; hold for income with ongoing risk review.',
                                         evidence={'initial_capital': self.portfolio.policy['capital'], 'safety_review_id': check.get('review_id'),
                                                   'quote': {**quote, 'observed_at': str(quote['observed_at'])}, 'reference_as_of': reference_date})
+                                    if created['status'] in {'OPEN', 'PENDING_DELIVERY', 'EXECUTING'}:
+                                        reserved_cash += created['budget']
+                                        used_today.add(symbol)
                                 else:
                                     self.portfolio.record_paper_buy(symbol, quantity, now=committed, **quote)
                     except Exception as error:
