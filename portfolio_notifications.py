@@ -68,6 +68,9 @@ def _book_lines(title, status):
     lines = [title + ' | Initial ' + _money(status.get('initial_capital')),
              f"Cash {_money(status.get('cash'))} | Equity {_money(status.get('equity'))}",
              *_holding_lines(status)]
+    action = status.get('action_summary') or {}
+    if action:
+        lines.append('Action: ' + _text(action.get('action'), 40) + ' - ' + _text(action.get('reason'), 240))
     stale = [_text(symbol, 12).upper() for symbol in (status.get('stale_symbols') or [])]
     stale = [symbol for symbol in stale if _SYMBOL.fullmatch(symbol)]
     if stale:
@@ -76,7 +79,7 @@ def _book_lines(title, status):
 
 
 def format_portfolio_snapshot(trading_status, dividend_status=None, label='EOD',
-                              as_of=None, dividend_error=False):
+                              as_of=None, dividend_error=False, confirmed_status=None):
     """Render both books without aggregating their cash or position counts.
 
     ``as_of`` identifies the report, not a promise that each saved mark is live.
@@ -102,7 +105,17 @@ def format_portfolio_snapshot(trading_status, dividend_status=None, label='EOD',
             'Cash distributions received: ' + _money(dividend_status.get('cash_distributions_received')),
             'Classified dividend income received: ' + _money(dividend_status.get('classified_dividend_income')),
         ])
-    lines.extend(['', 'Separate cash and positions. Paper only; no brokerage orders.',
+    lines.append('')
+    if confirmed_status is not None:
+        actual = confirmed_status.get('positions') or []
+        lines.append('CONFIRMED ACTUAL HOLDINGS | User-recorded fills; alerts only')
+        if actual:
+            for position in actual[:10]:
+                lines.append(f"{_text(position.get('book'), 12)}: {_text(position.get('symbol'), 12)} "
+                             f"| {position.get('quantity')} shares | Stop {_money(position.get('stop_price'))}")
+        else:
+            lines.append('No actual buys recorded. Paper proposals and fills do not establish actual ownership.')
+    lines.extend(['', 'Separate cash and positions. No brokerage orders are placed.',
                   'Equity uses last observed marks; marks may be stale.'])
     return '\n'.join(lines)
 

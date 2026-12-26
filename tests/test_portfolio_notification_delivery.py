@@ -25,6 +25,7 @@ class PortfolioNotificationDeliveryTests(unittest.TestCase):
         self.config = SimpleNamespace(**{key: getattr(Config, key) for key in dir(Config) if key.isupper()})
         self.config.DIVIDEND_PORTFOLIO_DB_PATH = str(Path(self.temp.name) / 'income.db')
         self.config.DIVIDEND_PORTFOLIO_ENABLED = True
+        self.config.CONFIRMED_HOLDINGS_DB_PATH = str(Path(self.temp.name) / 'confirmed.db')
         self.config.TOP_RECOMMENDATIONS_ENABLED = True
         self.config.TOP_RECOMMENDATIONS_UNIVERSE_SIZE = 100
         self.config.TOP_RECOMMENDATIONS_HORIZON = 'WEEK'

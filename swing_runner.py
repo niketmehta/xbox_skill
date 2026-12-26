@@ -1,6 +1,7 @@
 """Scheduled paper portfolio monitoring; deliberately has no broker dependency."""
 
 import logging
+import math
 import sqlite3
 import threading
 from contextlib import closing
@@ -51,13 +52,17 @@ def format_campaign_signal(signal):
              f"{signal['quantity']} shares @ ${price:.2f}",
              str(signal.get('reason') or signal.get('strategy') or '')]
     if action == 'BUY':
+        lines.insert(1, 'PAPER BUY RECORDED - HOLD')
         presentation = trade_presentation(signal.get('entry_price'), signal.get('stop_loss'),
                                            signal.get('target_price'), horizon='WEEK')
         lines.append(f"Stop ${signal.get('stop_loss', 0):.2f} | Target ${signal.get('target_price', 0):.2f}")
         lines.append(presentation['risk_reward_label'])
         lines.append('Target window from entry: ' + presentation['target_timeframe']['label'])
-    elif 'realized_pnl' in signal:
-        lines.append(f"Net modeled P/L ${signal['realized_pnl']:+.2f}")
+        lines.append('This purchase is already recorded in the paper book. Do not buy it again from this receipt.')
+    elif action == 'SELL':
+        lines.insert(1, 'SELL SIGNAL - PAPER EXIT RECORDED')
+        if 'realized_pnl' in signal:
+            lines.append(f"Net modeled P/L ${signal['realized_pnl']:+.2f}")
     lines.extend([f"Signal {signal['id']} | {signal['created_at']}", 'Simulated fill; no brokerage order.'])
     return '\n'.join(lines)
 
@@ -73,6 +78,7 @@ class SwingCampaignMonitor:
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.logger = logging.getLogger(__name__)
         self.research_thread = None
+        self.proposal_store = None
         with closing(sqlite3.connect(self.campaign.db_path)) as conn, conn:
             conn.execute('CREATE TABLE IF NOT EXISTS campaign_scan_lock (id INTEGER PRIMARY KEY, owner TEXT, expires_at TEXT)')
             conn.execute('CREATE TABLE IF NOT EXISTS campaign_research_lock (id INTEGER PRIMARY KEY, owner TEXT, expires_at TEXT)')
@@ -149,8 +155,89 @@ class SwingCampaignMonitor:
             self.notifications = NotificationService()
         for signal in self.campaign.list_pending_signals():
             if not self.notifications.send_openclaw_whatsapp(format_campaign_signal(signal)):
-                break
+                return
             self.campaign.mark_signal_delivered(signal['id'])
+        if getattr(self.config, 'PAPER_PROPOSALS_ENABLED', False):
+            from trade_proposals import format_buy_proposal
+            store = self._proposal_store()
+            for proposal in store.pending_delivery(book='trading', now=self.clock()):
+                if not self.notifications.send_openclaw_whatsapp(format_buy_proposal(proposal)):
+                    return
+                store.mark_delivered(proposal['id'], now=self.clock())
+
+    def _proposal_store(self):
+        if self.proposal_store is None:
+            from trade_proposals import PaperProposalStore
+            self.proposal_store = PaperProposalStore(self.campaign.db_path, config=self.config, clock=self.clock)
+        return self.proposal_store
+
+    def _proposal_expiry(self, now):
+        eastern = now.astimezone(pytz.timezone('US/Eastern'))
+        session = self._context().market_calendar.get_session(eastern.date())
+        if not session.get('is_trading_day') or not session.get('open') or not session.get('close'):
+            raise ValueError('Confirmed exchange hours unavailable for proposal')
+        bounds = [pytz.timezone('US/Eastern').localize(datetime.combine(
+            eastern.date(), pd.Timestamp(str(session[key])).time())) for key in ('open', 'close')]
+        if not bounds[0] <= now < bounds[1]:
+            raise ValueError('Proposal cannot be created outside the confirmed exchange session')
+        ttl = float(getattr(self.config, 'PAPER_PROPOSAL_VALID_SECONDS', 900))
+        if not math.isfinite(ttl) or not 0 < ttl <= 3600:
+            raise ValueError('Proposal lifetime must be between 1 and 3600 seconds')
+        return min(now + timedelta(seconds=ttl), bounds[1]).astimezone(timezone.utc)
+
+    def _create_entry_proposals(self, scanner, candidates):
+        if not candidates:
+            return []
+        store = self._proposal_store()
+        now = self.clock()
+        expiry = self._proposal_expiry(now)
+        buffer = float(getattr(self.config, 'PAPER_PROPOSAL_PRICE_BUFFER_PCT', .0025))
+        if not math.isfinite(buffer) or not 0 <= buffer <= .01:
+            raise ValueError('Proposal price buffer must be between zero and 1%')
+        created, rejected = [], []
+        for candidate in candidates:
+            symbol = candidate['symbol']
+            observation = scanner.last_observations.get(symbol)
+            if not observation:
+                rejected.append({'symbol': symbol, 'reason': 'Fresh proposal price unavailable'})
+                continue
+            reference = float(observation['price'])
+            maximum = round(reference * (1 + buffer), 6)
+            # These prices are explicitly hypothetical sizing inputs, not marks
+            # or fills. The ledger preview cannot change cash or positions.
+            sizing_candidate = {**candidate, 'entry_price': maximum}
+            sizing_observation = {**observation, 'price': maximum}
+            preview = self.campaign.preview_entry(sizing_candidate, sizing_observation, now=now)
+            if not isinstance(preview, dict):
+                rejected.append({'symbol': symbol, 'reason': str(preview)})
+                continue
+            cost = preview['quantity'] * maximum * (1 + self.campaign.policy['cost_bps'] / 10000)
+            proposal = store.create(
+                book='trading', symbol=symbol, quantity=preview['quantity'], max_price=maximum,
+                valid_until=expiry, stop_loss=float(candidate['stop_loss']),
+                target_price=float(candidate['target_price']), horizon='WEEK', budget=cost,
+                reason=str(candidate.get('reason') or candidate.get('strategy') or 'Entry conditions passed'),
+                evidence={'candidate': candidate, 'observation': observation,
+                          'original_reference_price': reference,
+                          'sizing_basis': 'maximum permitted price; not an observed fill',
+                          'initial_capital': self.campaign.policy['capital'],
+                          'max_cost_including_modeled_fee': cost}, now=now,
+            )
+            if proposal['status'] in {'PENDING_DELIVERY', 'OPEN'}:
+                created.append(proposal)
+            else:
+                rejected.append({'symbol': symbol,
+                                 'reason': 'Today\'s proposal is already ' + proposal['status'].lower() + '; no duplicate proposal sent'})
+        scanner.last_scan['proposal_count'] = len(created)
+        scanner.last_scan['proposal_rejections'] = rejected
+        if rejected and not created:
+            scanner.last_scan.update(status='risk_limited', reason='No paper buy proposals; ledger sizing/risk checks rejected candidates')
+        try:
+            from scan_health import record_scan_health
+            record_scan_health(self.campaign.db_path, scanner.last_scan)
+        except Exception as error:
+            self.logger.warning('Proposal sizing audit unavailable (%s)', type(error).__name__)
+        return created
 
     def scan(self, deliver=True, refresh_research=False):
         from swing_scanner import SwingCampaignScanner
@@ -182,7 +269,23 @@ class SwingCampaignMonitor:
                     self.logger.warning('Campaign research refresh failed: %s', exc)
                 current = self.clock()
                 if self._session_open(current):
-                    status = scanner.scan()
+                    if getattr(self.config, 'PAPER_PROPOSALS_ENABLED', False):
+                        status = scanner.scan(proposals_only=True)
+                        try:
+                            proposals = self._create_entry_proposals(scanner, status.get('entry_proposals') or [])
+                            status['buy_proposals'] = proposals
+                        except Exception as error:
+                            self.logger.exception('Paper proposal preparation failed; protective scans and recorded exits continue')
+                            scanner.last_scan.update(status='proposal_unavailable',
+                                                     reason='Buy proposals unavailable: ' + type(error).__name__)
+                            status['buy_proposals'] = []
+                            try:
+                                from scan_health import record_scan_health
+                                record_scan_health(self.campaign.db_path, scanner.last_scan)
+                            except Exception:
+                                pass  # An audit failure cannot suppress recorded exit delivery.
+                    else:
+                        status = scanner.scan()
             if deliver:
                 self._deliver_pending()
             return {**status, 'scan_diagnostics': getattr(scanner, 'last_scan', {})}

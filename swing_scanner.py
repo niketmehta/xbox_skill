@@ -20,6 +20,8 @@ class SwingCampaignScanner:
         self.last_scan = {}
         self._expected_day = None
         self._session = None
+        self.last_candidates = []
+        self.last_observations = {}
 
     @staticmethod
     def _utc(value):
@@ -190,15 +192,44 @@ class SwingCampaignScanner:
             "reason": "Confirmed trend, relative strength, liquidity and " + strategy.replace("_", " "),
         }, None
 
-    def scan(self, now=None, allow_entries=True):
+    def scan(self, now=None, allow_entries=True, proposals_only=False):
+        """Audit entry decisions even when data fails, preserving protective exits."""
+        self.last_scan = {}
+        try:
+            return self._scan(now=now, allow_entries=allow_entries, proposals_only=proposals_only)
+        except Exception as error:
+            self.last_scan.update(status='error', reason='Scan failed: ' + type(error).__name__)
+            raise
+        finally:
+            path = getattr(self.agent.swing_campaign, 'db_path', None)
+            if path is not None and self.last_scan.get('scanned_at'):
+                try:
+                    from scan_health import record_scan_health
+                    record_scan_health(path, self.last_scan)
+                except Exception as error:
+                    # Reporting cannot prevent a hard stop or target observation.
+                    self.last_scan['audit_error'] = type(error).__name__
+                    self.logger.warning('Scan audit could not be saved (%s)', type(error).__name__)
+
+    def _scan(self, now=None, allow_entries=True, proposals_only=False):
         fixed_time = now is not None
         now = self._utc(now if fixed_time else self.clock())
         observations, candidates, daily_cache, previous_prices = {}, [], {}, {}
         self._expected_day, self._session = None, None
-        self.last_scan = {"observation_errors": {}, "entry_rejections": {}, "benchmark": "unavailable"}
+        self.last_candidates, self.last_observations = [], {}
+        self.last_scan = {"version": 1, "scanned_at": now.isoformat(),
+                          "session_date": now.tz_convert('America/New_York').date().isoformat(),
+                          "allow_entries": bool(allow_entries), "proposals_only": bool(proposals_only),
+                          "status": "monitoring", "reason": "Protective exits and saved marks checked",
+                          "observation_errors": {}, "entry_rejections": {}, "benchmark": "not_checked",
+                          "benchmark_status": "not_checked", "held_candidates": [],
+                          "candidate_count": 0, "observations_verified": 0, "entry_candidates": 0,
+                          "source_timestamps": {}, "feed": getattr(self.agent.config, 'ALPACA_DATA_FEED', 'unknown')}
         status = self.agent.swing_campaign.status(now=now.to_pydatetime())
         if (status.get("status") == "scheduled" or not status.get("enabled", True)
                 or not getattr(self.agent.config, "SWING_CAMPAIGN_ENABLED", True)):
+            self.last_scan.update(status='scheduled' if status.get('status') == 'scheduled' else 'disabled',
+                                  reason='Waiting for portfolio start date' if status.get('status') == 'scheduled' else 'Portfolio disabled')
             return status
         positions = status.get("positions") or []
         held = list(positions) if isinstance(positions, dict) else [row["symbol"] for row in positions]
@@ -212,6 +243,8 @@ class SwingCampaignScanner:
                 self.last_scan["observation_errors"][symbol] = str(exc)
                 return None
             observations[symbol] = observation
+            self.last_scan['source_timestamps'][symbol] = observation['observed_at']
+            self.last_scan['observations_verified'] += 1
             try:
                 daily = daily_cache[symbol] = self._daily(symbol, now)
                 observation["atr"] = float(daily.iloc[-1]["atr"])
@@ -233,13 +266,22 @@ class SwingCampaignScanner:
                 benchmark = self._daily("SPY", now)
                 regime_ok = benchmark.iloc[-1]["Close"] > benchmark.iloc[-1]["sma200"]
                 self.last_scan["benchmark"] = "uptrend" if regime_ok else "entries paused: SPY below SMA200"
+                self.last_scan['benchmark_status'] = 'available'
                 picks = self._latest_candidates(now) if regime_ok else []
+                if not regime_ok:
+                    self.last_scan.update(status='no_entry', reason='SPY is below its 200-session average; new entries paused')
+                elif not picks:
+                    self.last_scan.update(status='no_research', reason='No eligible same-session council research candidates')
             except Exception as exc:
                 self.last_scan["benchmark"] = str(exc)
+                self.last_scan['benchmark_status'] = 'unavailable'
+                self.last_scan.update(status='data_unavailable', reason='Benchmark or research data unavailable: ' + str(exc))
                 picks = []
+            self.last_scan['candidate_count'] = len(picks)
             for pick in picks:
                 symbol = pick["symbol"]
                 if symbol in held:
+                    self.last_scan['held_candidates'].append(symbol)
                     continue
                 try:
                     observation = observe(symbol)
@@ -257,8 +299,37 @@ class SwingCampaignScanner:
         # freshness at commit time, not at the beginning of a slow scan. An
         # explicitly supplied time remains fixed for deterministic replay/tests.
         committed_at = now if fixed_time else self._utc(self.clock())
+        if proposals_only:
+            current_candidates = []
+            for candidate in candidates:
+                age = (committed_at - self._utc(candidate['observed_at'])).total_seconds()
+                if 0 <= age <= 300:
+                    current_candidates.append(candidate)
+                else:
+                    self.last_scan['entry_rejections'][candidate['symbol']] = 'Price became stale before proposal creation'
+            candidates = current_candidates
         if self._session is not None and not self._session[0] <= committed_at < self._session[1]:
             candidates, observations = [], {}
             self.last_scan["deferred_outside_session"] = True
-        return self.agent.swing_campaign.process_scan(candidates, observations,
+            self.last_scan.update(status='outside_session', reason='Session ended before the scan could commit')
+        self.last_candidates, self.last_observations = list(candidates), dict(observations)
+        self.last_scan['entry_candidates'] = len(candidates)
+        self.last_scan['committed_at'] = committed_at.isoformat()
+        if candidates:
+            self.last_scan.update(status='proposals_ready' if proposals_only else 'entries_ready',
+                                  reason='Entry conditions passed; paper approval still required' if proposals_only else
+                                         'Entry candidates passed scanner checks; ledger risk checks still apply')
+        elif self.last_scan['candidate_count'] and self.last_scan['status'] != 'outside_session':
+            self.last_scan.update(status='partial_data' if self.last_scan['observation_errors'] else 'no_entry',
+                                  reason='No entry candidates; some price/history checks unavailable' if self.last_scan['observation_errors'] else
+                                         'No candidates met all trend, liquidity, price-trigger and stop-distance checks')
+        result = self.agent.swing_campaign.process_scan([] if proposals_only else candidates, observations,
                                                        now=committed_at.to_pydatetime())
+        self.last_scan['ledger_rejections'] = result.get('rejections', [])
+        self.last_scan['paper_entries_recorded'] = len(result.get('new_entries') or [])
+        self.last_scan['paper_exits_recorded'] = len(result.get('new_exits') or [])
+        if candidates and not proposals_only and self.last_scan['ledger_rejections'] and not self.last_scan['paper_entries_recorded']:
+            self.last_scan.update(status='risk_limited', reason='Ledger checks rejected entries; see recorded rejection reasons')
+        if proposals_only:
+            return {**result, 'entry_proposals': list(candidates)}
+        return result

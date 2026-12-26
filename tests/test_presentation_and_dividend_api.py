@@ -22,6 +22,9 @@ class PresentationAndDividendApiTests(unittest.TestCase):
         self.config.DIVIDEND_PORTFOLIO_CAPITAL = 25000
         self.config.DIVIDEND_PORTFOLIO_GOAL_MONTHLY = 1000
         self.config.SWING_CAMPAIGN_ENABLED = True
+        # These legacy manual-fill cases exercise cash isolation. Production
+        # proposal-only admission is covered by test_approval_execution.
+        self.config.PAPER_PROPOSALS_ENABLED = False
         self.config_patch = patch.object(app, 'Config', return_value=self.config)
         self.config_patch.start()
         self.addCleanup(self.config_patch.stop)

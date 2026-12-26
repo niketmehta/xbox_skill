@@ -45,6 +45,17 @@
         .btn-start  { background: linear-gradient(135deg, #22c55e, #16a34a); }
         .btn-stop   { background: linear-gradient(135deg, #ef4444, #dc2626); }
         .btn-liquidate { background: linear-gradient(135deg, #f59e0b, #d97706); }
+        .btn:disabled { cursor: not-allowed; opacity: .45; transform: none; box-shadow: none; }
+        .proposal-list { display: grid; gap: 12px; }
+        .proposal-entry { padding: 16px; border: 1px solid rgba(99,102,241,.3); border-radius: 10px; background: rgba(40,40,80,.4); }
+        .proposal-entry p { margin: 7px 0; }
+        .proposal-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+        .actual-fill-form { display: grid; gap: 10px; padding-top: 10px; }
+        .actual-fill-form label { display: grid; gap: 5px; color: #a5b4fc; }
+        .actual-fill-form input { padding: 8px; border: 1px solid #6366f1; border-radius: 6px; background: #20203f; color: white; }
+        .actual-fill-form .fill-acknowledgement { display: flex; align-items: flex-start; gap: 8px; }
+        .proposal-entry details, .actual-holding-details { margin-top: 12px; }
+        .proposal-entry summary, .actual-holding-details summary { cursor: pointer; color: #a5b4fc; }
 
         /* ── Grid cards ─────────────────────────────────── */
         .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 18px; margin-bottom: 20px; }
@@ -231,7 +242,7 @@
         <div class="controls">
             <button class="btn btn-start" onclick="startAgent()">&#9654; Start Agent</button>
             <button class="btn btn-stop" onclick="stopAgent()">&#9632; Stop Agent</button>
-            <button class="btn btn-liquidate" onclick="liquidatePositions()">&#9888; Liquidate All</button>
+            <button class="btn btn-liquidate" disabled title="Legacy sandbox action disabled. Manage actual orders through your broker.">&#9888; Legacy liquidation disabled</button>
         </div>
     </div>
 
@@ -254,22 +265,42 @@
     </div>
 
     <div class="card" style="margin-bottom:20px;">
-        <div class="card-header">Swing Paper Portfolio &middot; $25,000 fresh capital</div>
+        <div class="card-header">GENERAL TRADING &middot; $25,000 paper capital</div>
         <p class="metric-label">Goal: $100,000 by December 31, 2027. Risk limits still apply.</p>
         <p id="campaign-status" class="metric-label">Loading portfolio...</p>
         <div id="campaign-metrics" class="returns-grid"></div>
-        <p class="metric-label">Hold until the target, stop or trend fails. New buys pause at 5% drawdown. No closing-bell liquidation.</p>
+        <p class="metric-label">Research watchlists contain ideas. A new paper position needs your approval of an unexpired proposal below. Recorded positions are held until the target, stop or trend fails. New buys pause at 5% drawdown.</p>
         <p class="metric-label">R/R score: 1 is lowest, 10 highest; 2R = 4/10, 2.5R = 5/10, 5R+ = 10/10. Higher reward/risk is not a probability of success. Target windows count from entry. Swing campaign positions are reviewed when the window passes; they do not automatically expire.</p>
         <div style="overflow-x:auto;">
             <table><thead><tr><th>Stock</th><th>Shares</th><th>Entry</th><th>Last mark</th><th>Stop</th><th>Target</th><th>R/R score</th><th>Target window</th><th>Open P/L</th></tr></thead>
             <tbody id="campaign-positions"></tbody></table>
         </div>
-        <p class="metric-label">Recent sell signals</p>
+        <p class="metric-label">Recorded paper exits</p>
         <div id="campaign-sells"></div>
     </div>
 
     <div class="card" style="margin-bottom:20px;">
-        <div class="card-header">Dividend Stock Paper Portfolio &middot; Additional $25,000</div>
+        <div class="card-header">Review paper BUY proposals</div>
+        <p class="metric-label">Each proposal names its portfolio, maximum buy price and expiry. Approving creates a simulated entry only after current price, cash and safety checks pass. WhatsApp delivery alone does not create a position.</p>
+        <p id="paper-proposal-status" class="metric-label" aria-live="polite">Loading paper proposals...</p>
+        <p id="proposal-action-status" class="metric-label" role="status" aria-live="polite"></p>
+        <div id="paper-proposal-list" class="proposal-list"></div>
+    </div>
+
+    <div class="card" style="margin-bottom:20px;">
+        <div class="card-header">Confirmed actual holdings &middot; alerts only</div>
+        <p class="metric-label">Use a proposal's “Record actual BUY already made” form after you buy through your broker. These holdings receive review and exit alerts; they are separate from both paper portfolios. Record an actual SELL only after you complete it through your broker.</p>
+        <p id="actual-holdings-status" class="metric-label" aria-live="polite">Loading confirmed holdings...</p>
+        <p id="actual-fill-status" class="metric-label" role="status" aria-live="polite"></p>
+        <div style="overflow-x:auto;">
+            <table><thead><tr><th>Portfolio</th><th>Stock</th><th>Actual shares</th><th>Paid price</th><th>Last observed price</th><th>Stop</th><th>Target</th><th>Completed sale</th></tr></thead>
+                <tbody id="actual-holdings-rows"></tbody></table>
+        </div>
+        <div id="actual-holdings-alerts" class="metric-label"></div>
+    </div>
+
+    <div class="card" style="margin-bottom:20px;">
+        <div class="card-header">DIVIDEND INCOME &middot; Separate $25,000 paper capital</div>
         <p id="dividend-status" class="metric-label">Loading dividend plan...</p>
         <div id="dividend-metrics" class="returns-grid"></div>
         <p class="metric-label">A $1,000 monthly goal requires 48% annual cash yield before tax. Yield scenarios are arithmetic examples. Monthly averages differ from actual payments; share sales and return of capital do not establish sustainable dividend income.</p>
@@ -279,7 +310,12 @@
             <table><thead><tr><th>Candidate</th><th>Sector</th><th>Target weight</th><th>Budget including costs</th><th>Status</th></tr></thead>
                 <tbody id="dividend-plan"></tbody></table>
         </div>
-        <p class="metric-label">Initial weights: 10% per stock. Whole shares and costs leave residual cash. Approved paper allocations use fresh regular-session prices; regular dividends, supplemental payments and cash receipts remain separate.</p>
+        <p class="metric-label">Target weights: 10% per stock, subject to current quality and risk checks. Missing payout-coverage, debt or dividend-review evidence keeps new entries in cash. Eligible names become time-limited proposals for your paper approval; target allocations are not purchases.</p>
+        <p id="dividend-safety-status" class="metric-label" aria-live="polite">Loading dividend quality checks...</p>
+        <div style="overflow-x:auto;">
+            <table><thead><tr><th>Dividend candidate</th><th>Quality check</th><th>New paper entry</th><th>Why / what is missing</th></tr></thead>
+                <tbody id="dividend-safety-rows"></tbody></table>
+        </div>
         <div style="overflow-x:auto;">
             <table><thead><tr><th>Declared dividend</th><th>Ex-date</th><th>Pay date</th><th>Per share</th><th>Eligible shares</th><th>Cash if eligible</th><th>Status</th></tr></thead>
                 <tbody id="dividend-calendar"></tbody></table>
@@ -326,9 +362,10 @@
     <!-- Watchlist & Recommendations -->
     <div class="table-container" style="margin-top:20px;">
         <div class="card-header">
-            <span class="card-header-icon">&#128270;</span> Watchlist &amp; Recommendations
+            <span class="card-header-icon">&#128270;</span> Research Watchlist
             <button class="refresh-btn" onclick="refreshWatchlist()">&#8635; Refresh</button>
         </div>
+        <p class="metric-label">Research ideas are not executed buys. Review funded paper entries in the proposal panel above; record actual brokerage purchases separately.</p>
             
         <!-- Horizon selector + auto watchlist -->
         <div style="background:rgba(40,40,80,.5);padding:14px;border-radius:8px;margin:10px 0;display:flex;gap:14px;flex-wrap:wrap;align-items:center;">
@@ -523,6 +560,9 @@ async function refreshLight() {
         await Promise.all([
             refreshCampaign(),
             refreshDividendPortfolio(),
+            refreshPaperProposals(),
+            refreshConfirmedHoldings(),
+            refreshDividendSafety(),
             refreshStatus(),
             refreshPortfolio(),
             refreshPerformance(),
@@ -552,6 +592,9 @@ async function refreshHeavy() {
                 await Promise.all([
                     refreshCampaign(),
                     refreshDividendPortfolio(),
+                    refreshPaperProposals(),
+                    refreshConfirmedHoldings(),
+                    refreshDividendSafety(),
             refreshReturns(),
                     refreshStatus(),
                     refreshPortfolio(),
@@ -568,6 +611,276 @@ async function refreshHeavy() {
 }
 
 // ── Returns by window ──────────────────────────────────────
+const paperProposalActions = new Set();
+
+function paperBookLabel(book) {
+    return book === 'trading' ? 'GENERAL TRADING' : book === 'dividend' ? 'DIVIDEND INCOME' : 'Unknown portfolio';
+}
+
+function paperMoney(value) {
+    return value !== null && value !== undefined && value !== '' && typeof value !== 'boolean' && Number.isFinite(Number(value))
+        ? Number(value).toLocaleString('en-US', {style: 'currency', currency: 'USD'}) : 'Unknown';
+}
+
+function paperDate(value) {
+    const stamp = value ? new Date(value) : null;
+    return stamp && Number.isFinite(stamp.getTime()) ? stamp.toLocaleString('en-US', {
+        timeZone: 'America/Los_Angeles', timeZoneName: 'short'
+    }) : 'Unknown';
+}
+
+function paperText(parent, tag, text, className = 'metric-label') {
+    const element = document.createElement(tag);
+    element.textContent = text;
+    if (className) element.className = className;
+    parent.append(element);
+    return element;
+}
+
+function paperTableRow(parent, values) {
+    const row = document.createElement('tr');
+    for (const value of values) paperText(row, 'td', value, '');
+    parent.append(row);
+    return row;
+}
+
+async function paperResponse(response) {
+    let data;
+    try { data = await response.json(); }
+    catch (error) { throw new Error('The request could not be read. Refresh before trying again.'); }
+    if (!response.ok || data.error) {
+        const reason = typeof data.error === 'string' ? data.error : data.message || data.detail || 'Request failed';
+        throw new Error(typeof reason === 'string' ? reason : JSON.stringify(reason));
+    }
+    return data;
+}
+
+function paperFormOpen(id) {
+    return Boolean(document.getElementById(id)?.querySelector('details[open]'));
+}
+
+function paperProposalReady(proposal) {
+    return ['OPEN', 'PENDING_DELIVERY'].includes(proposal.status) && ['trading', 'dividend'].includes(proposal.book)
+        && /^[a-f0-9]{32}$/i.test(String(proposal.id))
+        && Number.isFinite(Number(proposal.quantity)) && Number(proposal.quantity) > 0
+        && Number.isFinite(Number(proposal.max_price)) && Number(proposal.max_price) > 0
+        && Number.isFinite(new Date(proposal.valid_until).getTime())
+        && new Date(proposal.valid_until).getTime() > Date.now()
+        && !paperProposalActions.has(proposal.id);
+}
+
+async function submitPaperProposalAction(proposal, action) {
+    const status = document.getElementById('proposal-action-status');
+    if (!['trading', 'dividend'].includes(proposal.book) || !/^[a-f0-9]{32}$/i.test(String(proposal.id))) return;
+    if (paperProposalActions.has(proposal.id)) return;
+    if (action === 'approve' && !paperProposalReady(proposal)) {
+        status.textContent = 'This proposal is not ready for approval or has expired. Refresh to see its current state.';
+        await refreshPaperProposals(true);
+        return;
+    }
+    paperProposalActions.add(proposal.id);
+    for (const button of document.querySelectorAll('[data-proposal-action]')) button.disabled = true;
+    status.textContent = action === 'approve' ? 'Checking this PAPER entry against current conditions...' : 'Declining this proposal...';
+    try {
+        await paperResponse(await fetch('/api/paper-proposals/' + encodeURIComponent(proposal.book)
+            + '/' + encodeURIComponent(proposal.id) + '/' + action, {
+            method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(action === 'approve' ? {acknowledge_proposal: true} : {})
+        }));
+        status.textContent = action === 'approve'
+            ? 'Paper approval processed. The proposal status and paper holdings below show the result.'
+            : 'Proposal declined. No new paper position was created by this action.';
+    } catch (error) {
+        status.textContent = error.message;
+    } finally {
+        paperProposalActions.delete(proposal.id);
+        await Promise.allSettled([refreshPaperProposals(true), refreshCampaign(), refreshDividendPortfolio()]);
+    }
+}
+
+function actualSaleEventId() {
+    if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+    if (!globalThis.crypto?.getRandomValues) throw new Error('This browser cannot create a sale reference. Use a current browser.');
+    const values = new Uint8Array(16);
+    globalThis.crypto.getRandomValues(values);
+    values[6] = (values[6] & 15) | 64;
+    values[8] = (values[8] & 63) | 128;
+    const hex = [...values].map(value => value.toString(16).padStart(2, '0')).join('');
+    return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
+}
+
+function actualTradeRecordForm(kind, record) {
+    const details = document.createElement('details');
+    details.className = 'actual-holding-details';
+    paperText(details, 'summary', 'Record actual ' + kind + ' already made', '');
+    paperText(details, 'p', 'Use the shares, price and time on your broker confirmation. This form records a completed trade for alerts; it does not place an order.');
+    const form = document.createElement('form');
+    form.className = 'actual-fill-form';
+    function input(labelText, type, options = {}) {
+        const label = paperText(form, 'label', labelText, '');
+        const control = document.createElement('input');
+        control.type = type;
+        control.required = true;
+        Object.assign(control, options);
+        label.append(control);
+        return control;
+    }
+    const quantity = input('Actual shares ' + (kind === 'BUY' ? 'bought' : 'sold'), 'number', {min: '0.000001', step: 'any'});
+    if (kind === 'SELL' && Number(record.quantity) > 0) quantity.max = String(record.quantity);
+    const price = input(kind === 'BUY' ? 'Price actually paid per share' : 'Price actually received per share', 'number', {min: '0.000001', step: 'any'});
+    const now = new Date();
+    const localNow = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+    const timestamp = input('Trade time (your local time)', 'datetime-local', {value: localNow});
+    const acknowledgement = document.createElement('label');
+    acknowledgement.className = 'fill-acknowledgement';
+    const alreadyExecuted = document.createElement('input');
+    alreadyExecuted.type = 'checkbox';
+    alreadyExecuted.required = true;
+    const acknowledgementText = document.createElement('span');
+    acknowledgementText.textContent = 'I already completed this ' + kind + ' through my broker.';
+    acknowledgement.append(alreadyExecuted, acknowledgementText);
+    form.append(acknowledgement);
+    const submit = paperText(form, 'button', 'Record completed actual ' + kind, 'btn btn-stop');
+    submit.type = 'submit';
+    let saleEventId = null;
+    form.addEventListener('submit', async event => {
+        event.preventDefault();
+        const feedback = document.getElementById('actual-fill-status');
+        if (!form.reportValidity() || !alreadyExecuted.checked) return;
+        const shares = Number(quantity.value), paid = Number(price.value), stamp = new Date(timestamp.value);
+        if (!(shares > 0) || !(paid > 0) || !Number.isFinite(shares) || !Number.isFinite(paid) || !Number.isFinite(stamp.getTime())) {
+            feedback.textContent = 'Enter the actual shares, price and a valid trade time.';
+            return;
+        }
+        submit.disabled = true;
+        feedback.textContent = 'Recording your completed actual ' + kind + '...';
+        try {
+            const payload = {book: record.book, quantity: shares, confirmed_actual_fill: true};
+            if (kind === 'BUY') {
+                Object.assign(payload, {proposal_id: record.id, entry_price: paid, entry_at: stamp.toISOString()});
+            } else {
+                saleEventId ||= actualSaleEventId();
+                Object.assign(payload, {symbol: record.symbol, exit_price: paid, exit_at: stamp.toISOString(), event_id: saleEventId});
+            }
+            await paperResponse(await fetch('/api/confirmed-holdings/' + kind.toLowerCase(), {
+                method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)
+            }));
+            feedback.textContent = 'Completed actual ' + kind + ' recorded for ' + record.symbol + ' in ' + paperBookLabel(record.book) + '.';
+            details.open = false;
+            await refreshConfirmedHoldings(true);
+        } catch (error) {
+            feedback.textContent = error.message + ' If delivery was uncertain, refresh your holdings before resubmitting.';
+        } finally {
+            submit.disabled = false;
+        }
+    });
+    details.append(form);
+    return details;
+}
+
+async function refreshPaperProposals(force = false) {
+    if (!force && paperFormOpen('paper-proposal-list')) return;
+    const status = document.getElementById('paper-proposal-status');
+    const container = document.getElementById('paper-proposal-list');
+    try {
+        const data = await paperResponse(await fetch('/api/paper-proposals'));
+        if (!Array.isArray(data.proposals)) throw new Error('Proposal list unavailable.');
+        const priority = {OPEN: 0, PENDING_DELIVERY: 1, EXECUTING: 2};
+        const proposals = [...data.proposals].sort((a, b) => (priority[a.status] ?? 3) - (priority[b.status] ?? 3)
+            || (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0));
+        status.textContent = proposals.length ? 'Review the portfolio, price limit and expiry before approving. All times below are Pacific.'
+            : 'No paper BUY proposals yet. Cash waits until current data, entry conditions and safety checks qualify.';
+        container.replaceChildren();
+        const labels = {PENDING_DELIVERY: 'Not yet delivered on WhatsApp; you can review and acknowledge it here', OPEN: 'Ready for your paper approval', EXECUTING: 'Checking or reconciling paper entry',
+            FILLED: 'Paper position recorded', EXPIRED: 'Expired', REJECTED: 'Declined', FAILED: 'Paper entry not completed'};
+        for (const proposal of proposals.slice(0, 20)) {
+            const item = document.createElement('div');
+            item.className = 'proposal-entry';
+            paperText(item, 'h3', paperBookLabel(proposal.book) + ' — ' + String(proposal.symbol || 'Unknown stock'), '');
+            const expiry = new Date(proposal.valid_until).getTime();
+            const expired = !Number.isFinite(expiry) || expiry <= Date.now();
+            const state = expired && ['OPEN', 'PENDING_DELIVERY'].includes(proposal.status) ? 'Expired' : labels[proposal.status] || 'Status unavailable';
+            paperText(item, 'p', state + ' | ' + String(proposal.quantity ?? 'Unknown') + ' shares | Maximum price ' + paperMoney(proposal.max_price));
+            paperText(item, 'p', 'Valid until ' + paperDate(proposal.valid_until));
+            if (proposal.stop_loss !== null && proposal.stop_loss !== undefined) paperText(item, 'p', 'Planned stop ' + paperMoney(proposal.stop_loss) + ' | Target ' + paperMoney(proposal.target_price));
+            paperText(item, 'p', proposal.reason || 'No research reason supplied.');
+            if (proposal.failure_reason) paperText(item, 'p', proposal.failure_reason);
+            const actions = document.createElement('div');
+            actions.className = 'proposal-actions';
+            const approve = paperText(actions, 'button', 'Approve PAPER entry', 'btn btn-start');
+            approve.type = 'button';
+            approve.dataset.proposalAction = 'approve';
+            approve.disabled = !paperProposalReady(proposal);
+            approve.addEventListener('click', () => submitPaperProposalAction(proposal, 'approve'));
+            const decline = paperText(actions, 'button', 'Decline', 'btn btn-stop');
+            decline.type = 'button';
+            decline.dataset.proposalAction = 'reject';
+            decline.disabled = expired || !['OPEN', 'PENDING_DELIVERY'].includes(proposal.status) || paperProposalActions.has(proposal.id);
+            decline.addEventListener('click', () => submitPaperProposalAction(proposal, 'reject'));
+            item.append(actions);
+            if (['trading', 'dividend'].includes(proposal.book) && /^[a-f0-9]{32}$/i.test(String(proposal.id))) item.append(actualTradeRecordForm('BUY', proposal));
+            container.append(item);
+        }
+    } catch (error) {
+        container.replaceChildren();
+        status.textContent = 'Paper proposals unavailable: ' + error.message;
+    }
+}
+
+async function refreshDividendSafety() {
+    const status = document.getElementById('dividend-safety-status');
+    const rows = document.getElementById('dividend-safety-rows');
+    try {
+        const data = await paperResponse(await fetch('/api/dividends/safety'));
+        if (!data.checks || typeof data.checks !== 'object' || Array.isArray(data.checks)) throw new Error('Dividend checks unavailable.');
+        rows.replaceChildren();
+        const checks = Object.entries(data.checks);
+        status.textContent = 'Current reviewed evidence is required before a new paper BUY proposal. Missing evidence keeps that allocation in cash.';
+        for (const [symbol, check] of checks) {
+            const reasons = Array.isArray(check?.reasons) ? check.reasons.map(reason => typeof reason === 'string' ? reason : JSON.stringify(reason)) : [];
+            paperTableRow(rows, [symbol, check?.status || 'UNKNOWN', check?.eligible === true ? 'Eligible for proposal checks' : 'Wait / review required', reasons.join('; ') || 'Reviewed evidence unavailable.']);
+        }
+        if (!checks.length) paperTableRow(rows, ['All candidates', 'UNKNOWN', 'Wait in cash', 'No current reviewed evidence available.']);
+    } catch (error) {
+        rows.replaceChildren();
+        paperTableRow(rows, ['All candidates', 'UNKNOWN', 'Wait / verify data', 'Quality checks could not be read.']);
+        status.textContent = 'Dividend quality data unavailable: ' + error.message;
+    }
+}
+
+async function refreshConfirmedHoldings(force = false) {
+    if (!force && paperFormOpen('actual-holdings-rows')) return;
+    const status = document.getElementById('actual-holdings-status');
+    const rows = document.getElementById('actual-holdings-rows');
+    const alerts = document.getElementById('actual-holdings-alerts');
+    try {
+        const data = await paperResponse(await fetch('/api/confirmed-holdings'));
+        if (!Array.isArray(data.positions)) throw new Error('Confirmed holdings unavailable.');
+        rows.replaceChildren();
+        status.textContent = data.positions.length + ' confirmed actual holding(s). These are user-recorded broker fills, separate from paper balances.';
+        for (const position of data.positions) {
+            const stamp = Date.parse(position.observed_at);
+            const stale = !Number.isFinite(stamp) || Date.now() - stamp > 300000 || stamp > Date.now();
+            const row = paperTableRow(rows, [paperBookLabel(position.book), position.symbol || 'Unknown', position.quantity ?? 'Unknown',
+                paperMoney(position.entry_price ?? position.average_entry_price), paperMoney(position.last_price) + ' · ' + paperDate(position.observed_at) + (stale ? ' (stale / unavailable)' : ''),
+                paperMoney(position.stop_price ?? position.stop_loss), paperMoney(position.target_price ?? position.take_profit)]);
+            const action = document.createElement('td');
+            action.append(actualTradeRecordForm('SELL', position));
+            row.append(action);
+        }
+        if (!data.positions.length) paperTableRow(rows, ['No actual brokerage purchases have been confirmed. Paper fills are not actual holdings.']);
+        alerts.replaceChildren();
+        for (const alert of (Array.isArray(data.alerts) ? data.alerts : []).slice(-10).reverse()) {
+            paperText(alerts, 'p', paperBookLabel(alert.book) + ' | ' + (alert.action || 'SELL REVIEW') + ' ' + (alert.symbol || '') + ' | '
+                + (alert.reason || alert.message || 'Review your actual holding.') + ' | ' + paperDate(alert.triggered_at || alert.created_at));
+        }
+    } catch (error) {
+        rows.replaceChildren();
+        alerts.replaceChildren();
+        status.textContent = 'Confirmed actual holdings unavailable: ' + error.message;
+    }
+}
+
 async function refreshCampaign() {
     const status = document.getElementById('campaign-status');
     const money = value => Number(value || 0).toLocaleString('en-US', {style:'currency', currency:'USD'});
@@ -588,6 +901,7 @@ async function refreshCampaign() {
             + ' · Last observed marks; simulation only'
             + (data.pause_reason ? ' · ' + data.pause_reason : '');
         const metrics = document.getElementById('campaign-metrics');
+        if (data.action_summary) status.textContent += ' | ' + data.action_summary.action + ': ' + data.action_summary.reason;
         metrics.replaceChildren();
         for (const [name, value] of [
             ['Equity', money(data.equity)], ['Cash', money(data.cash)],
@@ -643,6 +957,7 @@ async function refreshDividendPortfolio() {
             + Number(data.required_annual_yield_pct).toFixed(1) + '% annual yield needed for the income goal'
             + (data.automation?.enabled ? ' · Weekly updates and monthly income reports enabled' : ' · Monitor disabled');
         const metrics = document.getElementById('dividend-metrics');
+        if (data.action_summary) status.textContent += ' | ' + data.action_summary.action + ': ' + data.action_summary.reason;
         metrics.replaceChildren();
         for (const [label, value] of [
             ['Cash', data.cash], ['Equity including receivables', data.equity],
@@ -881,7 +1196,7 @@ async function refreshPortfolio() {
                 <td>${p.take_profit ? '$'+p.take_profit.toFixed(2) : '-'}<br><small>${escapeHtml(p.target_timeframe?.label || 'Not provided')}</small></td>
                 <td>${escapeHtml(p.risk_reward_label || 'R/R N/A')}</td>
                 <td>${p.holding_days ?? '-'}</td>
-                <td><button class="btn btn-stop" style="padding:3px 10px;font-size:.78em;" onclick="quickSell('${p.symbol}')">Sell</button></td>
+                <td><span class="metric-label">Historical sandbox position</span></td>
             </tr>`;
         });
         html += '</tbody></table>';
@@ -968,8 +1283,7 @@ function renderWatchlistTable() {
             <td>${rec.take_profit ? '$'+rec.take_profit.toFixed(2) : '-'}<br><small>${escapeHtml(rec.target_timeframe?.label || 'Not provided')}</small></td>
             <td>${escapeHtml(rec.risk_reward_label || 'R/R N/A')}</td>
             <td style="white-space:nowrap;">
-                <button class="btn btn-start" style="padding:4px 10px;font-size:.78em;" onclick="quickBuy('${rec.symbol}','${h}')">Buy</button>
-                <button class="btn btn-stop" style="padding:4px 10px;font-size:.78em;" onclick="quickSell('${rec.symbol}')">Sell</button>
+                <span class="metric-label">Research only</span>
             </td>
             <td style="white-space:nowrap;">
                 <button class="btn" style="background:#6366f1;padding:3px 8px;font-size:.78em;" onclick="analyzeSymbol('${rec.symbol}')">Details</button>
@@ -1292,7 +1606,7 @@ function renderTopRecommendations(data) {
             <td>${p.council_score ? p.council_score.toFixed(1) : '0.0'}</td>
             <td>${escapeHtml(p.risk_reward_label || 'R/R N/A')}</td>
             <td>${escapeHtml(challenge)}</td>
-            <td><button class="btn btn-start" style="padding:4px 10px;font-size:.78em;" onclick="quickBuy('${escapeHtml(p.symbol)}','${escapeHtml(p.horizon)}')">Buy</button></td>
+            <td><span class="metric-label">Research only</span></td>
         </tr>`;
     });
     html += `</tbody></table>

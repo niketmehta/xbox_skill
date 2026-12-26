@@ -13,6 +13,8 @@ import pytz
 from config import Config
 from dividend_notifications import format_dividend_plan_message
 from dividend_portfolio import CANDIDATES, DividendPortfolio
+from dividend_safety import DividendSafetyStore
+from trade_proposals import PaperProposalStore, format_buy_proposal
 
 
 EASTERN = pytz.timezone('America/New_York')
@@ -34,6 +36,7 @@ class DividendPortfolioMonitor:
             config=self.config, clock=self.clock)
         self.provider, self.calendar, self.notifications = provider, calendar, notifications
         self.logger = logging.getLogger(__name__)
+        self.safety = DividendSafetyStore(self.portfolio.db_path, config=self.config)
         with self._connection() as conn:
             conn.executescript('''
                 CREATE TABLE IF NOT EXISTS dividend_monitor_lock
@@ -42,6 +45,10 @@ class DividendPortfolioMonitor:
                     (event_key TEXT PRIMARY KEY, body TEXT NOT NULL, created_at TEXT NOT NULL, delivered_at TEXT);
                 CREATE TABLE IF NOT EXISTS dividend_monitor_rates
                     (symbol TEXT PRIMARY KEY, amount REAL NOT NULL, declared_at TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS dividend_price_risk
+                    (symbol TEXT PRIMARY KEY, peak_price REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS dividend_equity_risk
+                    (id INTEGER PRIMARY KEY CHECK(id=1), peak_equity REAL NOT NULL);
             ''')
 
     def _connection(self):
@@ -59,15 +66,22 @@ class DividendPortfolioMonitor:
         enabled = bool(getattr(self.config, 'DIVIDEND_PORTFOLIO_ENABLED', False))
         start = getattr(self.config, 'DIVIDEND_PORTFOLIO_START_DATE', '2026-12-21')
         result = self.portfolio.status(now)
+        proposal_mode = bool(getattr(self.config, 'PAPER_PROPOSALS_ENABLED', False))
         result.update(status='disabled' if not enabled else
                       'scheduled' if now.astimezone(EASTERN).date().isoformat() < start else 'active',
-                      enabled=enabled, automatic_purchases=enabled and bool(getattr(
+                      enabled=enabled, automatic_purchases=enabled and not proposal_mode and bool(getattr(
                           self.config, 'DIVIDEND_PORTFOLIO_AUTO_ALLOCATE', True)), start_date=start,
+                      proposals_enabled=enabled and proposal_mode,
+                      entry_research_enabled=enabled and bool(getattr(self.config, 'DIVIDEND_PORTFOLIO_AUTO_ALLOCATE', True)),
                       update_frequency={'weekly': 'First trading session each week, after 10:00 Eastern',
                                         'monthly': 'Final trading session of the month, after close',
                                         'quarterly': 'Quarter-end review reminder',
                                         'events': 'Paper fills, due sourced cash, and verified reference payout cuts'},
                       reference_basis='Dated verified reference snapshot; not a live news or coverage feed')
+        if getattr(self.config, 'DIVIDEND_SAFETY_REQUIRED', False):
+            result['safety_checks'] = {symbol: self.safety.evaluate(symbol, now=now) for symbol in CANDIDATES}
+            result['cash_waiting_reasons'] = {symbol: check['reasons'] for symbol, check in result['safety_checks'].items()
+                                              if not check['eligible']}
         return result
 
     def _calendar(self):
@@ -123,10 +137,19 @@ class DividendPortfolioMonitor:
                                                    item['declared_at'], item['source_url'], now=now,
                                                    tax_character=item.get('tax_character', 'unclassified'))
                 if previous and amount < previous[0]:
+                    today = now.date()
+                    self.safety.record_review(symbol, {
+                        'published_at': item['declared_at'], 'reviewed_at': now.isoformat(),
+                        'source_url': item['source_url'],
+                        'dividend_history': {'cut_or_suspension': True,
+                                             'lookback_start': (today-timedelta(days=365)).isoformat(),
+                                             'lookback_end': today.isoformat(), 'reviewed_at': now.isoformat(),
+                                             'source_url': item['source_url']},
+                    }, now=now)
                     self._queue('cut:' + symbol + ':' + item['declared_at'],
-                                f'DIVIDEND PAPER REVIEW: {symbol}\nVerified regular payment changed '
+                                f'SELL REVIEW: {symbol} | DIVIDEND PAPER HOLDING IF OWNED\nVerified regular payment changed '
                                 f'from ${previous[0]:.4f} to ${amount:.4f} per share. '
-                                'Review the income thesis; no automatic sale.\n' + item['source_url'], now)
+                                'Review the income thesis promptly; new buys blocked, no automatic sale.\n' + item['source_url'], now)
                 with self._connection() as conn:
                     conn.execute('INSERT OR REPLACE INTO dividend_monitor_rates VALUES(?,?,?)',
                                  (symbol, amount, item['declared_at']))
@@ -139,7 +162,14 @@ class DividendPortfolioMonitor:
                            for event in item.get('events', [])):
                     self.missing_verified_events.append(symbol)
                 declared_age = (now - declared.to_pydatetime()).total_seconds() / 86400
-                if age <= 90 and 0 <= declared_age <= 120 and amount > 0:
+                recent_rate = age <= int(getattr(self.config, 'DIVIDEND_REFERENCE_MAX_AGE_DAYS', 90)) and 0 <= declared_age <= 120 and amount > 0
+                future_event = item.get('ex_date_verified') is True and any(event.get('ex_date', '') > now.astimezone(EASTERN).date().isoformat()
+                                   and event.get('pay_date', '') >= event.get('ex_date', '')
+                                   for event in item.get('events', []))
+                checked = (not getattr(self.config, 'DIVIDEND_SAFETY_REQUIRED', False)
+                           or self.safety.evaluate(symbol, now=now)['eligible'])
+                dates_checked = not getattr(self.config, 'DIVIDEND_REQUIRE_VERIFIED_EVENT', False) or future_event
+                if recent_rate and checked and dates_checked:
                     qualified.add(symbol)
             except (ValueError, KeyError, TypeError) as error:
                 errors.append({'symbol': symbol, 'error': str(error)})
@@ -180,9 +210,11 @@ class DividendPortfolioMonitor:
         for trade in trades:
             key, symbol, side, quantity, price, fee = trade
             budget = self.portfolio.policy['capital'] / 10
-            self._queue('trade:' + str(key), f'DIVIDEND PAPER {side}: {symbol}\n{quantity} shares @ ${price:.2f}'
-                        f' | modeled cost ${fee:.2f}\nApproved initial weight 10% (${budget:,.2f} budget). '
-                        'Hold for income; quarterly review. No brokerage order.', now)
+            action_label = 'PAPER BUY RECORDED - HOLD' if side == 'BUY' else 'PAPER SELL RECORDED'
+            next_action = (f'Approved initial weight 10% (${budget:,.2f} budget). Hold for income; risk checks continue.'
+                           if side == 'BUY' else 'This quantity was sold in the paper ledger. Review any remaining holding separately.')
+            self._queue('trade:' + str(key), f'{action_label}\nDIVIDEND PAPER {side}: {symbol}\n{quantity} shares @ ${price:.2f}'
+                        f' | modeled cost ${fee:.2f}\n' + next_action + ' No brokerage order.', now)
         for payment in payments:
             key, symbol, quantity, amount, pay_day, kind = payment
             self._queue('payment:' + str(key), f'DIVIDEND PAPER CASH: {symbol}\n${amount:.2f} '
@@ -206,6 +238,10 @@ class DividendPortfolioMonitor:
         body += '\nUpcoming ex/pay dates still unverified: ' + (', '.join(missing) if missing else 'none')
         body += '\nScan/data errors: ' + str(len(getattr(self, 'scan_errors', [])))
         body += '. Payout-cut checks use updated verified references, not a live news feed.'
+        checks = status.get('safety_checks') or {}
+        missing_safety = [symbol for symbol, check in checks.items() if not check['eligible']]
+        if missing_safety:
+            body += '\nWAIT: New dividend buys need passing financial reviews: ' + ', '.join(missing_safety)
         if now >= first_slot:
             self._queue('week:' + week_start.isoformat(), 'WEEKLY DIVIDEND PAPER UPDATE\n' + body, now)
         if now >= bounds[1] and self._calendar().is_last_trading_day_of_month(day):
@@ -227,6 +263,47 @@ class DividendPortfolioMonitor:
                             'credit quality, dividend changes and weights. Missing coverage data requires '
                             'research; this is a review reminder, not an automatic rebalance.\n' + body, now)
 
+    def _risk_events(self, now):
+        state = self.portfolio.status(now)
+        positions = state['positions']
+        stop_pct = float(getattr(self.config, 'DIVIDEND_STOP_LOSS_PCT', .08))
+        trail_pct = float(getattr(self.config, 'DIVIDEND_TRAILING_STOP_PCT', .08))
+        book_limit = float(getattr(self.config, 'DIVIDEND_PORTFOLIO_DRAWDOWN_PCT', .05))
+        for position in positions:
+            symbol = position['symbol']
+            check = self.safety.evaluate(symbol, now=now)
+            if check['status'] == 'BLOCKED':
+                self._queue('financial-exit-review:' + symbol + ':' + str(check.get('review_id')),
+                            f"SELL REVIEW: {symbol} | DIVIDEND PAPER HOLDING\n"
+                            + '; '.join(check['reasons'][:2])
+                            + '\nIncome thesis needs an exit review. No sale or brokerage order was placed.', now)
+            if position['mark_stale']:
+                continue
+            price, entry = position['last_price'], position['average_cost']
+            with self._connection() as conn:
+                old = conn.execute('SELECT peak_price FROM dividend_price_risk WHERE symbol=?', (symbol,)).fetchone()
+                peak = max(price, entry, old[0] if old else entry)
+                conn.execute('INSERT OR REPLACE INTO dividend_price_risk VALUES(?,?)', (symbol, peak))
+                last_buy = conn.execute("SELECT max(id) FROM dividend_trades WHERE symbol=? AND side='BUY'", (symbol,)).fetchone()[0]
+            threshold = max(entry*(1-stop_pct), peak*(1-trail_pct))
+            if price <= threshold:
+                self._queue(f'price-sell:{symbol}:{last_buy}',
+                            f"SELL SIGNAL: {symbol} | DIVIDEND PAPER HOLDING\n"
+                            f"{position['quantity']} shares | observed ${price:.2f} | risk level ${threshold:.2f}\n"
+                            'The entry-loss or trailing-price limit was breached. Review an exit promptly. '
+                            'No paper sale or brokerage order was placed. Actual holdings are tracked separately.', now)
+        if positions and not state['stale_symbols']:
+            with self._connection() as conn:
+                row = conn.execute('SELECT peak_equity FROM dividend_equity_risk WHERE id=1').fetchone()
+                peak = max(state['initial_capital'], state['equity'], row[0] if row else state['initial_capital'])
+                conn.execute('INSERT OR REPLACE INTO dividend_equity_risk VALUES(1,?)', (peak,))
+            if state['equity'] <= max(peak*(1-book_limit), state['initial_capital']*(1-book_limit)):
+                for position in positions:
+                    self._queue('portfolio-sell:' + position['symbol'] + ':' + now.astimezone(EASTERN).date().isoformat(),
+                                'SELL REVIEW: ' + position['symbol'] + ' | DIVIDEND PAPER HOLDING\n'
+                                f'The dividend paper portfolio reached its {book_limit*100:g}% loss/drawdown alert. '
+                                'Review reducing exposure promptly. No automatic sale or brokerage order.', now)
+
     def _deliver(self, now):
         if not getattr(self.config, 'OPENCLAW_ENABLED', False):
             return
@@ -235,18 +312,34 @@ class DividendPortfolioMonitor:
             self.notifications = NotificationService()
         with self._connection() as conn:
             pending = conn.execute('SELECT event_key,body FROM dividend_monitor_outbox '
-                                   'WHERE delivered_at IS NULL ORDER BY created_at,event_key LIMIT 5').fetchall()
+                                   "WHERE delivered_at IS NULL ORDER BY CASE WHEN event_key LIKE 'price-sell:%' "
+                                   "OR event_key LIKE 'financial-exit-review:%' OR event_key LIKE 'portfolio-sell:%' "
+                                   'THEN 0 ELSE 1 END,created_at,event_key LIMIT 5').fetchall()
         selected, messages = [], []
         for key, body in pending:
             if messages and sum(map(len, messages)) + len(body) + 2 * len(messages) > 2400:
                 break
             selected.append(key)
             messages.append(body)
-        if messages and self.notifications.send_openclaw_whatsapp('\n\n'.join(messages)):
+        if messages and not self.notifications.send_openclaw_whatsapp('\n\n'.join(messages)):
+            return
+        if messages:
             with self._connection() as conn:
                 for key in selected:
                     conn.execute('UPDATE dividend_monitor_outbox SET delivered_at=? WHERE event_key=?',
-                                 (now.isoformat(), key))
+                                 (self._now().isoformat(), key))
+        if getattr(self.config, 'PAPER_PROPOSALS_ENABLED', False):
+            with self._connection() as conn:
+                remaining_risk = conn.execute("SELECT 1 FROM dividend_monitor_outbox WHERE delivered_at IS NULL AND "
+                                             "(event_key LIKE 'price-sell:%' OR event_key LIKE 'financial-exit-review:%' "
+                                             "OR event_key LIKE 'portfolio-sell:%') LIMIT 1").fetchone()
+            if remaining_risk:
+                return
+            store = PaperProposalStore(self.portfolio.db_path, config=self.config, clock=self.clock)
+            for proposal in store.pending_delivery(book='dividend', now=self._now())[:3]:
+                if not self.notifications.send_openclaw_whatsapp(format_buy_proposal(proposal)):
+                    break
+                store.mark_delivered(proposal['id'], now=self._now())
 
     def scan(self, deliver=True):
         now = self._now()
@@ -277,7 +370,7 @@ class DividendPortfolioMonitor:
                     already = {row[0] for row in conn.execute("SELECT DISTINCT symbol FROM dividend_trades WHERE side='BUY'")}
                 held = {row['symbol'] for row in self.portfolio.status(self._now())['positions']}
                 for symbol in CANDIDATES:
-                    if symbol not in held and (not status['automatic_purchases']
+                    if symbol not in held and (not status['entry_research_enabled']
                                                 or symbol in already or symbol not in qualified):
                         continue
                     try:
@@ -287,13 +380,30 @@ class DividendPortfolioMonitor:
                         elif committed >= bounds[0] + timedelta(minutes=30):
                             cash = self.portfolio.status(committed)['cash']
                             budget = min(self.portfolio.policy['capital'] / 10, cash)
-                            quantity = math.floor(budget / (quote['price'] * 1.0005))
+                            proposal_mode = bool(getattr(self.config, 'PAPER_PROPOSALS_ENABLED', False))
+                            maximum = quote['price'] * (1 + float(getattr(self.config, 'PAPER_PROPOSAL_PRICE_BUFFER_PCT', .0025))) if proposal_mode else quote['price']
+                            quantity = math.floor(budget / (maximum * 1.0005))
                             if quantity > 0:
-                                self.portfolio.record_paper_buy(symbol, quantity, now=committed, **quote)
+                                exposure = self.safety.allocation_check(symbol, self.portfolio.status(committed)['positions'],
+                                                                        quantity*maximum*1.0005, self.portfolio.policy['capital'])
+                                if not exposure['eligible']:
+                                    raise ValueError('; '.join(exposure['reasons']))
+                                if proposal_mode:
+                                    expiry = min(bounds[1], committed+timedelta(seconds=max(60, min(3600, int(getattr(self.config, 'PAPER_PROPOSAL_VALID_SECONDS', 900))))))
+                                    check = self.safety.evaluate(symbol, now=committed)
+                                    PaperProposalStore(self.portfolio.db_path, config=self.config, clock=self.clock).create(
+                                        book='dividend', symbol=symbol, quantity=quantity, max_price=maximum,
+                                        valid_until=expiry, budget=budget, horizon='INCOME', now=committed,
+                                        reason='Reviewed regular payout, financial coverage, debt and dividend history; hold for income with ongoing risk review.',
+                                        evidence={'initial_capital': self.portfolio.policy['capital'], 'safety_review_id': check.get('review_id'),
+                                                  'quote': {**quote, 'observed_at': str(quote['observed_at'])}, 'reference_as_of': reference_date})
+                                else:
+                                    self.portfolio.record_paper_buy(symbol, quantity, now=committed, **quote)
                     except Exception as error:
                         errors.append({'symbol': symbol, 'error': str(error)})
             completed = self._now()
             self.scan_errors = errors
+            self._risk_events(completed)
             self._synchronize_events(completed)
             self._summary_events(completed, bounds)
             if deliver:

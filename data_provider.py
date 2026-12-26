@@ -408,12 +408,63 @@ class MarketDataProvider:
         return pd.DataFrame()
 
     # ── Real-time quote (cached) ─────────────────────────────────────
+    @staticmethod
+    def _quote_metadata(observed, date_only=False):
+        """Separate source observation time from retrieval time.
+
+        A daily session label cannot establish a live price timestamp. Missing,
+        naive or future source timestamps never inherit the wall clock.
+        """
+        now = datetime.now(timezone.utc)
+        result = {'timestamp': None, 'observed_at': None, 'fetched_at': now.isoformat(),
+                  'data_status': 'unavailable', 'is_stale': True,
+                  'timestamp_precision': 'session_date' if date_only else 'instant',
+                  'reason': 'Source observation timestamp unavailable'}
+        if observed is None or isinstance(observed, (int, float, bool, np.integer, np.floating)):
+            return result
+        try:
+            stamp = pd.Timestamp(observed)
+            if pd.isna(stamp):
+                return result
+            if date_only:
+                day = stamp.date()
+                if day > now.astimezone(pytz.timezone('America/New_York')).date():
+                    result['reason'] = 'Source session date is in the future'
+                    return result
+                result.update(observed_at=day.isoformat(), data_status='historical',
+                              reason='Dated daily price reference; not a live observation')
+                return result
+            if stamp.tzinfo is None:
+                result['reason'] = 'Source observation timestamp lacks a timezone'
+                return result
+            stamp = stamp.tz_convert('UTC')
+            age = (now - stamp.to_pydatetime()).total_seconds()
+            if age < 0:
+                result['reason'] = 'Source observation timestamp is in the future'
+                return result
+            result.update(timestamp=stamp.to_pydatetime(), observed_at=stamp.isoformat(),
+                          data_status='available' if age <= 300 else 'stale',
+                          is_stale=age > 300, reason=None if age <= 300 else 'Source observation is older than five minutes')
+        except (ValueError, TypeError, OverflowError):
+            pass
+        return result
+
+    @classmethod
+    def _cached_quote_quality(cls, quote):
+        result = dict(quote)
+        metadata = cls._quote_metadata(quote.get('observed_at') if quote.get('timestamp_precision') == 'session_date'
+                                       else quote.get('timestamp'),
+                                       date_only=quote.get('timestamp_precision') == 'session_date')
+        metadata['fetched_at'] = quote.get('fetched_at')
+        result.update(metadata)
+        return result
+
     def get_real_time_quote(self, symbol: str) -> Dict:
         """Get real-time quote for a symbol (with 2-minute cache)."""
         # Check cache first
         cached = self._quote_cache.get(symbol)
         if cached and self._cache_valid(cached.get('_cache_ts'), self.QUOTE_CACHE_TTL):
-            return cached
+            return self._cached_quote_quality(cached)
 
         if self._prefer_alpaca():
             quote = self._get_alpaca_quote(symbol)
@@ -426,8 +477,12 @@ class MarketDataProvider:
                 ticker = _get_yfinance().Ticker(symbol)
                 info = ticker.info
 
-                current_price = info.get('currentPrice', info.get('regularMarketPrice', 0))
-                previous_close = info.get('previousClose', 0)
+                current_price = float(info.get('regularMarketPrice', info.get('currentPrice', 0)) or 0)
+                previous_close = float(info.get('previousClose', 0) or 0)
+                if not np.isfinite(current_price) or current_price <= 0 or not np.isfinite(previous_close):
+                    return {}
+                epoch = info.get('regularMarketTime')
+                observed = datetime.fromtimestamp(epoch, timezone.utc) if isinstance(epoch, (int, float)) and not isinstance(epoch, bool) else None
 
                 quote = {
                     'symbol': symbol,
@@ -440,7 +495,7 @@ class MarketDataProvider:
                     'market_cap': info.get('marketCap', 0),
                     'bid': info.get('bid', 0),
                     'ask': info.get('ask', 0),
-                    'timestamp': datetime.now(),
+                    **self._quote_metadata(observed),
                     '_cache_ts': datetime.now(),
                     'source': 'yahoo',
                 }
@@ -454,7 +509,7 @@ class MarketDataProvider:
                     self._mark_yahoo_rate_limited(str(e))
                     if cached:
                         self.logger.info(f"Returning stale cache for {symbol}")
-                        return cached
+                        return self._cached_quote_quality(cached)
                 else:
                     self.logger.error(f"Error getting quote for {symbol}: {e}")
 
@@ -490,20 +545,17 @@ class MarketDataProvider:
                 current_price = float(getattr(latest_trade, 'price', 0) or 0)
                 bid = float(getattr(latest_quote, 'bid_price', 0) or 0)
                 ask = float(getattr(latest_quote, 'ask_price', 0) or 0)
+                timestamp = getattr(latest_trade, 'timestamp', None) if current_price > 0 else None
                 if current_price <= 0:
                     if bid > 0 and ask > 0:
                         current_price = (bid + ask) / 2
                     else:
                         current_price = max(bid, ask)
+                    timestamp = getattr(latest_quote, 'timestamp', None)
 
                 previous_close = float(getattr(previous_bar, 'close', 0) or 0)
                 volume = int(getattr(daily_bar, 'volume', 0) or 0)
-                timestamp = (
-                    getattr(latest_trade, 'timestamp', None)
-                    or getattr(latest_quote, 'timestamp', None)
-                    or datetime.now()
-                )
-                if current_price > 0:
+                if current_price > 0 and np.isfinite(current_price):
                     change = current_price - previous_close if previous_close else 0
                     return {
                         'symbol': symbol,
@@ -516,9 +568,12 @@ class MarketDataProvider:
                         'market_cap': 0,
                         'bid': bid,
                         'ask': ask,
-                        'timestamp': timestamp,
+                        **self._quote_metadata(timestamp),
                         '_cache_ts': datetime.now(),
                         'source': 'alpaca_snapshot',
+                        'feed': self.config.ALPACA_DATA_FEED or 'unknown',
+                        'volume_coverage': 'single_exchange' if self.config.ALPACA_DATA_FEED == 'iex' else
+                                           'consolidated' if self.config.ALPACA_DATA_FEED == 'sip' else 'unknown',
                     }
                 self.logger.warning("Alpaca snapshot contained no usable price for %s", symbol)
             except Exception as e:
@@ -535,26 +590,10 @@ class MarketDataProvider:
             data = self._fetch_stooq_history(symbol, period='10d', interval='1d')
             if data.empty:
                 return {}
-            last = data.iloc[-1]
-            prev = data.iloc[-2] if len(data) >= 2 else last
-            current_price = float(last['Close'])
-            previous_close = float(prev['Close'])
-            volume = int(last.get('Volume', 0) or 0)
-            return {
-                'symbol': symbol,
-                'current_price': current_price,
-                'previous_close': previous_close,
-                'change': current_price - previous_close if previous_close else 0,
-                'change_percent': ((current_price - previous_close) / previous_close * 100) if previous_close else 0,
-                'volume': volume,
-                'avg_volume': int(data['Volume'].tail(20).mean()) if 'Volume' in data.columns and not data.empty else 0,
-                'market_cap': 0,
-                'bid': 0,
-                'ask': 0,
-                'timestamp': datetime.now(),
-                '_cache_ts': datetime.now(),
-                'source': 'stooq',
-            }
+            quote = self._quote_from_history(symbol, data, source='stooq')
+            if quote:
+                quote['avg_volume'] = int(data['Volume'].tail(20).mean()) if 'Volume' in data.columns else 0
+            return quote
         except Exception as e:
             self.logger.error(f"Error getting Stooq quote for {symbol}: {e}")
             return {}
@@ -580,6 +619,8 @@ class MarketDataProvider:
                 return {}
             current_price = float(quote.get('05. price') or 0)
             previous_close = float(quote.get('08. previous close') or 0)
+            if not np.isfinite(current_price) or current_price <= 0 or not np.isfinite(previous_close):
+                return {}
             volume = int(float(quote.get('06. volume') or 0))
             return {
                 'symbol': symbol,
@@ -592,7 +633,7 @@ class MarketDataProvider:
                 'market_cap': 0,
                 'bid': 0,
                 'ask': 0,
-                'timestamp': datetime.now(),
+                **self._quote_metadata(quote.get('07. latest trading day'), date_only=True),
                 '_cache_ts': datetime.now(),
                 'source': 'alpha_vantage',
             }
@@ -942,7 +983,7 @@ class MarketDataProvider:
         current_price = float(df['Close'].iloc[-1])
         previous_close = float(df['Close'].iloc[-2])
         volume = int(df['Volume'].iloc[-1]) if 'Volume' in df.columns and not pd.isna(df['Volume'].iloc[-1]) else 0
-        if previous_close == 0:
+        if not np.isfinite(current_price) or not np.isfinite(previous_close) or min(current_price, previous_close) <= 0:
             return {}
         change = current_price - previous_close
         change_pct = (change / previous_close) * 100
@@ -957,7 +998,7 @@ class MarketDataProvider:
             'market_cap': 0,
             'bid': 0,
             'ask': 0,
-            'timestamp': datetime.now(),
+            **self._quote_metadata(df.index[-1], date_only=True),
             '_cache_ts': datetime.now(),
             'source': source,
         }
@@ -1096,74 +1137,51 @@ class MarketDataProvider:
 
     # ── Fundamentals (cached 10 min) ────────────────────────────────
     def get_stock_fundamentals(self, symbol: str) -> Dict:
-        """Get fundamental data for a stock (cached 10 min)."""
+        """Return sourced fields with missing values explicitly unavailable.
+
+        A price-feed subscription is not a financial-statement source. Zero is
+        reserved for an actual supplied numeric zero, never a missing field.
+        """
         cached = self._fundamentals_cache.get(symbol)
         if cached and self._cache_valid(cached.get('_cache_ts'), self.FUNDAMENTALS_CACHE_TTL):
             return cached
-
-        if not self._prefer_yahoo():
-            return {
-                'pe_ratio': 0,
-                'forward_pe': 0,
-                'peg_ratio': 0,
-                'price_to_book': 0,
-                'debt_to_equity': 0,
-                'return_on_equity': 0,
-                'profit_margin': 0,
-                'revenue_growth': 0,
-                'earnings_growth': 0,
-                'beta': 0,
-                'dividend_yield': 0,
-                'market_cap': 0,
-                'enterprise_value': 0,
-                'shares_outstanding': 0,
-                'float_shares': 0,
-                'short_ratio': 0,
-                'short_percent_of_float': 0,
-                'current_ratio': 0,
-                'operating_margins': 0,
-                'sector': 'Unknown',
-                'industry': 'Unknown',
-                '_cache_ts': datetime.now(),
-            }
-
-        try:
-            ticker = _get_yfinance().Ticker(symbol)
-            info = ticker.info
-
-            fundamentals = {
-                'pe_ratio': info.get('trailingPE', 0) or 0,
-                'forward_pe': info.get('forwardPE', 0) or 0,
-                'peg_ratio': info.get('pegRatio', 0) or 0,
-                'price_to_book': info.get('priceToBook', 0) or 0,
-                'debt_to_equity': info.get('debtToEquity', 0) or 0,
-                'return_on_equity': info.get('returnOnEquity', 0) or 0,
-                'profit_margin': info.get('profitMargins', 0) or 0,
-                'revenue_growth': info.get('revenueGrowth', 0) or 0,
-                'earnings_growth': info.get('earningsGrowth', 0) or 0,
-                'beta': info.get('beta', 0) or 0,
-                'dividend_yield': info.get('dividendYield', 0) or 0,
-                'market_cap': info.get('marketCap', 0) or 0,
-                'enterprise_value': info.get('enterpriseValue', 0) or 0,
-                'shares_outstanding': info.get('sharesOutstanding', 0) or 0,
-                'float_shares': info.get('floatShares', 0) or 0,
-                'short_ratio': info.get('shortRatio', 0) or 0,
-                'short_percent_of_float': info.get('shortPercentOfFloat', 0) or 0,
-                'current_ratio': info.get('currentRatio', 0) or 0,
-                'operating_margins': info.get('operatingMargins', 0) or 0,
-                'sector': info.get('sector', 'Unknown'),
-                'industry': info.get('industry', 'Unknown'),
-                '_cache_ts': datetime.now(),
-            }
-            self._fundamentals_cache[symbol] = fundamentals
-            return fundamentals
-
-        except Exception as e:
-            if self._is_rate_limit_error(e):
-                self.logger.error(f"RATE LIMIT: fundamentals for {symbol}: {e}")
-            else:
-                self.logger.error(f"Error getting fundamentals for {symbol}: {e}")
-            return {}
+        fields = {
+            'pe_ratio': 'trailingPE', 'forward_pe': 'forwardPE', 'peg_ratio': 'pegRatio',
+            'price_to_book': 'priceToBook', 'debt_to_equity': 'debtToEquity',
+            'return_on_equity': 'returnOnEquity', 'profit_margin': 'profitMargins',
+            'revenue_growth': 'revenueGrowth', 'earnings_growth': 'earningsGrowth',
+            'beta': 'beta', 'dividend_yield': 'dividendYield', 'market_cap': 'marketCap',
+            'enterprise_value': 'enterpriseValue', 'shares_outstanding': 'sharesOutstanding',
+            'float_shares': 'floatShares', 'short_ratio': 'shortRatio',
+            'short_percent_of_float': 'shortPercentOfFloat', 'current_ratio': 'currentRatio',
+            'operating_margins': 'operatingMargins',
+        }
+        fetched = datetime.now(timezone.utc)
+        result = {key: None for key in fields}
+        result.update(sector=None, industry=None, data_status='unavailable', source=None,
+                      observed_at=None, fetched_at=fetched.isoformat(),
+                      reason='Selected market-data provider does not supply verified fundamentals',
+                      missing_fields=list(fields), _cache_ts=datetime.now())
+        if self._prefer_yahoo():
+            try:
+                info = _get_yfinance().Ticker(symbol).info
+                for key, remote in fields.items():
+                    value = info.get(remote)
+                    if isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool) and np.isfinite(value):
+                        result[key] = float(value)
+                result.update(sector=info.get('sector') or None, industry=info.get('industry') or None,
+                              source='yahoo_financial_snapshot')
+                result['missing_fields'] = [key for key in fields if result[key] is None]
+                covered = len(fields) - len(result['missing_fields'])
+                result['data_status'] = 'available' if covered == len(fields) else 'partial' if covered else 'unavailable'
+                result['reason'] = None if covered == len(fields) else 'Some fundamental fields are unavailable; retrieval time is not a financial publication date'
+            except Exception as error:
+                if self._is_rate_limit_error(error):
+                    self._mark_yahoo_rate_limited(str(error))
+                self.logger.warning('Fundamental data unavailable for %s (%s)', symbol, type(error).__name__)
+                result['reason'] = 'Fundamental provider unavailable'
+        self._fundamentals_cache[symbol] = result
+        return result
 
     # ── Time helpers ────────────────────────────────────────────────
     def _get_eastern_time(self) -> datetime:

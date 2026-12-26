@@ -10,6 +10,8 @@ import pytz
 import threading
 import time as _time
 import logging
+from pathlib import Path
+from urllib.parse import urlsplit
 
 from config import Config
 from intraday_paper import paper_status
@@ -802,7 +804,11 @@ def analyze_symbol_all(symbol):
 @app.route('/api/campaign')
 def get_swing_campaign():
     try:
-        return jsonify(convert_numpy_types(campaign_status()))
+        from portfolio_actions import enrich_trading_status
+        config = Config()
+        if getattr(config, 'PAPER_PROPOSALS_ENABLED', False) and not Path(config.SWING_CAMPAIGN_DB_PATH).is_file():
+            raise ValueError('The active trading ledger is missing; no empty replacement was created')
+        return jsonify(convert_numpy_types(enrich_trading_status(campaign_status(config=config), config=config)))
     except (ValueError, OSError) as exc:
         return jsonify({'error': str(exc)}), 400
 
@@ -823,17 +829,21 @@ def get_intraday_paper_research():
 
 def _dividend_portfolio():
     config = Config()
+    if getattr(config, 'PAPER_PROPOSALS_ENABLED', False) and not Path(config.DIVIDEND_PORTFOLIO_DB_PATH).is_file():
+        raise ValueError('The active dividend ledger is missing; no empty replacement was created')
     return DividendPortfolio(db_path=config.DIVIDEND_PORTFOLIO_DB_PATH, config=config)
 
 
 def _dividend_public_status(state):
     config = Config()
     enabled = config.DIVIDEND_PORTFOLIO_ENABLED
-    automatic = enabled and config.DIVIDEND_PORTFOLIO_AUTO_ALLOCATE
+    proposal_mode = bool(getattr(config, 'PAPER_PROPOSALS_ENABLED', False))
+    automatic = enabled and config.DIVIDEND_PORTFOLIO_AUTO_ALLOCATE and not proposal_mode
     today = datetime.now(timezone.utc).astimezone(pytz.timezone('America/New_York')).date().isoformat()
     state = dict(state)
     state['start_date'] = config.DIVIDEND_PORTFOLIO_START_DATE
     state['automatic_purchases'] = automatic
+    state['proposals_enabled'] = enabled and proposal_mode
     state['status'] = ('scheduled' if today < state['start_date'] else 'active') if enabled else 'ready_for_review'
     state['automation'] = {
         'enabled': enabled, 'paper_only': True, 'one_time_allocation': automatic,
@@ -841,7 +851,7 @@ def _dividend_public_status(state):
         'weekly_update': 'First trading session each week, after 10:00 a.m. Eastern',
         'monthly_update': 'Final trading session of the month, after the close',
         'quarterly_review': 'Final trading session of each calendar quarter',
-        'event_alerts': 'Paper purchases, eligible payments and verified regular-rate changes',
+        'event_alerts': 'Time-limited buy proposals, recorded paper fills, SELL risk signals and verified payout reviews',
         'research_coverage': 'Verified declaration reference; not a comprehensive live corporate-news feed',
     }
     if automatic:
@@ -853,10 +863,139 @@ def _dividend_public_status(state):
     return state
 
 
+def _action_json():
+    origin = request.headers.get('Origin')
+    if origin and urlsplit(origin).netloc != request.host:
+        raise ValueError('Portfolio actions must originate from this dashboard')
+    value = request.get_json(silent=True)
+    if not isinstance(value, dict):
+        raise ValueError('A JSON action object is required')
+    return value
+
+
+@app.route('/api/paper-proposals')
+def get_paper_proposals():
+    from proposal_execution import book_path
+    from trade_proposals import PaperProposalStore
+    config, rows = Config(), []
+    for book in ('trading', 'dividend'):
+        path = book_path(config, book)
+        if path.is_file():
+            rows.extend(PaperProposalStore(path, config=config).list(book=book))
+    return jsonify({'paper_only': True, 'proposals': sorted(rows, key=lambda row: row['created_at'], reverse=True)[:50]})
+
+
+@app.route('/api/paper-proposals/<book>/<proposal_id>/approve', methods=['POST'])
+def approve_paper_proposal(book, proposal_id):
+    from proposal_execution import PaperApprovalService
+    try:
+        data = _action_json()
+        if data.get('acknowledge_proposal') is not True:
+            raise ValueError('Explicitly acknowledge this proposal before approving a paper entry')
+        return jsonify(convert_numpy_types(PaperApprovalService(config=Config()).approve(
+            book, proposal_id, acknowledge_proposal=True)))
+    except (ValueError, OSError) as error:
+        return jsonify({'error': str(error), 'paper_only': True}), 400
+
+
+@app.route('/api/paper-proposals/<book>/<proposal_id>/reject', methods=['POST'])
+def reject_paper_proposal(book, proposal_id):
+    from proposal_execution import book_path
+    from trade_proposals import PaperProposalStore
+    try:
+        _action_json()
+        config = Config()
+        path = book_path(config, book)
+        if not path.is_file():
+            raise ValueError('Active portfolio unavailable')
+        store = PaperProposalStore(path, config=config)
+        store.reject(proposal_id, book=book)
+        return jsonify({'paper_only': True, 'proposal': store.get(proposal_id, book=book)})
+    except (ValueError, OSError) as error:
+        return jsonify({'error': str(error)}), 400
+
+
+@app.route('/api/dividends/safety')
+def get_dividend_safety():
+    from dividend_safety import DividendSafetyStore
+    from dividend_portfolio import CANDIDATES
+    config = Config()
+    path = Path(config.DIVIDEND_PORTFOLIO_DB_PATH)
+    if not path.is_file():
+        return jsonify({'error': 'Dividend ledger unavailable'}), 400
+    store = DividendSafetyStore(path, config=config)
+    return jsonify({'checks': {symbol: store.evaluate(symbol) for symbol in CANDIDATES}, 'policy': store.policy,
+                    'basis': 'Sourced financial reviews; unknown or non-passing reviews block new dividend proposals'})
+
+
+@app.route('/api/dividends/safety-review', methods=['POST'])
+def record_dividend_safety_review():
+    from dividend_safety import DividendSafetyStore
+    try:
+        data = _action_json()
+        config = Config()
+        if not Path(config.DIVIDEND_PORTFOLIO_DB_PATH).is_file():
+            raise ValueError('Dividend ledger unavailable')
+        result = DividendSafetyStore(config.DIVIDEND_PORTFOLIO_DB_PATH, config=config).record_review(
+            data.get('symbol'), data.get('review'))
+        return jsonify(result)
+    except (ValueError, OSError) as error:
+        return jsonify({'error': str(error)}), 400
+
+
+@app.route('/api/confirmed-holdings')
+def get_confirmed_holdings():
+    from confirmed_holdings import ConfirmedHoldingsMonitor
+    return jsonify(ConfirmedHoldingsMonitor(config=Config()).status())
+
+
+@app.route('/api/confirmed-holdings/buy', methods=['POST'])
+def record_confirmed_actual_buy():
+    from confirmed_holdings import ConfirmedHoldingsMonitor
+    from proposal_execution import book_path
+    from trade_proposals import PaperProposalStore
+    try:
+        data = _action_json()
+        if data.get('confirmed_actual_fill') is not True:
+            raise ValueError('Confirm that this BUY was already executed in your brokerage account')
+        config, book = Config(), data.get('book')
+        path = book_path(config, book)
+        if not path.is_file():
+            raise ValueError('Active proposal ledger unavailable')
+        proposal = PaperProposalStore(path, config=config).get(data.get('proposal_id'), book=book)
+        if not proposal:
+            raise ValueError('Proposal was not found in this portfolio')
+        result = ConfirmedHoldingsMonitor(config=config).record_buy(
+            book=book, proposal_id=proposal['id'], symbol=proposal['symbol'],
+            quantity=data.get('quantity'), entry_price=data.get('entry_price'), entry_at=data.get('entry_at'),
+            stop_price=proposal.get('stop_loss'), target_price=proposal.get('target_price'), fee=data.get('fee', 0))
+        return jsonify(result)
+    except (ValueError, OSError) as error:
+        return jsonify({'error': str(error), 'brokerage_order_placed': False}), 400
+
+
+@app.route('/api/confirmed-holdings/sell', methods=['POST'])
+def record_confirmed_actual_sell():
+    from confirmed_holdings import ConfirmedHoldingsMonitor
+    try:
+        data = _action_json()
+        if data.get('confirmed_actual_fill') is not True:
+            raise ValueError('Confirm that this SELL was already executed in your brokerage account')
+        result = ConfirmedHoldingsMonitor(config=Config()).record_sell(
+            book=data.get('book'), symbol=data.get('symbol'), quantity=data.get('quantity'),
+            exit_price=data.get('exit_price'), exit_at=data.get('exit_at'), event_id=data.get('event_id'), fee=data.get('fee', 0))
+        return jsonify(result)
+    except (ValueError, OSError) as error:
+        return jsonify({'error': str(error), 'brokerage_order_placed': False}), 400
+
+
 @app.route('/api/dividends')
 def get_dividend_portfolio():
     try:
-        return jsonify(convert_numpy_types(_dividend_public_status(_dividend_portfolio().status())))
+        from portfolio_actions import enrich_dividend_status
+        config = Config()
+        state = enrich_dividend_status(_dividend_portfolio().status(), config=config)
+        return jsonify(convert_numpy_types(_dividend_public_status(state)))
     except (ValueError, OSError) as exc:
         return jsonify({'error': str(exc)}), 400
 
@@ -870,6 +1009,8 @@ def record_dividend_paper_trade():
     if side not in {'BUY', 'SELL'}:
         return jsonify({'error': 'side must be BUY or SELL'}), 400
     try:
+        if side == 'BUY' and getattr(Config(), 'PAPER_PROPOSALS_ENABLED', False):
+            raise ValueError('Use an unexpired buy proposal and explicit paper approval; this endpoint cannot bypass entry checks')
         portfolio = _dividend_portfolio()
         method = portfolio.record_paper_buy if side == 'BUY' else portfolio.record_paper_sell
         result = method(symbol=data.get('symbol'), quantity=data.get('quantity'), price=data.get('price'),

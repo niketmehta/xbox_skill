@@ -119,6 +119,8 @@ def send_trading_research_once(dry_run=False):
     if not dry_run and not should_run_market_job('general trading research'):
         return True
     status = campaign_status(config=config)
+    from portfolio_actions import enrich_trading_status
+    status = enrich_trading_status(status, config=config)
     research, research_error = None, False
     try:
         # Research creates no broker client and never calls a paper fill path.
@@ -414,18 +416,72 @@ def build_portfolio_summary_message(label='EOD'):
     config = Config()
     now = datetime.now(timezone.utc)
     trading = campaign_status(config=config, now=now)
+    from portfolio_actions import enrich_trading_status, enrich_dividend_status
+    trading = enrich_trading_status(trading, config=config, now=now)
     dividend, dividend_error = None, False
     if getattr(config, 'DIVIDEND_PORTFOLIO_ENABLED', False):
         try:
             path = Path(config.DIVIDEND_PORTFOLIO_DB_PATH)
             if not path.is_file():
                 raise FileNotFoundError('Dividend ledger unavailable')
-            dividend = DividendPortfolio(path, config=config).status(now=now)
+            dividend = enrich_dividend_status(DividendPortfolio(path, config=config).status(now=now),
+                                              config=config, now=now)
         except Exception:
             dividend_error = True
             logging.getLogger('daily_digest_runner').exception('Dividend snapshot unavailable; keeping trading summary')
+    from confirmed_holdings import ConfirmedHoldingsMonitor
+    confirmed = ConfirmedHoldingsMonitor(config=config).status()
     return format_portfolio_snapshot(trading, dividend_status=dividend, label=label,
-                                     as_of=now, dividend_error=dividend_error)
+                                     as_of=now, dividend_error=dividend_error, confirmed_status=confirmed)
+
+
+def run_confirmed_holdings_worker(monitor, stop):
+    """Watch recorded actual holdings independently of paper fills and research."""
+    while not stop.is_set():
+        started = time.monotonic()
+        try:
+            # Delivery runs on a separate thread; a slow gateway cannot hold
+            # up the next protective price check.
+            monitor.scan(deliver=False)
+        except Exception:
+            logging.getLogger('daily_digest_runner').exception('Confirmed-holding price watch will retry')
+        try:
+            from dividend_safety import DividendSafetyStore
+            state = monitor.status()
+            path = Path(monitor.config.DIVIDEND_PORTFOLIO_DB_PATH)
+            if path.is_file():
+                safety = DividendSafetyStore(path, config=monitor.config)
+                for position in state['positions']:
+                    if position['book'] == 'dividend':
+                        check = safety.evaluate(position['symbol'])
+                        if check['status'] == 'BLOCKED':
+                            monitor.queue_critical('dividend', position['symbol'],
+                                                   '; '.join(check['reasons'][:2]), str(check.get('review_id')))
+            trading_path = Path(monitor.config.SWING_CAMPAIGN_DB_PATH)
+            if trading_path.is_file():
+                import sqlite3
+                from contextlib import closing
+                with closing(sqlite3.connect(trading_path, timeout=2)) as conn:
+                    for position in state['positions']:
+                        if position['book'] != 'trading':
+                            continue
+                        row = conn.execute('SELECT id,reason,triggered_at FROM campaign_sell_signals '
+                                           'WHERE symbol=? ORDER BY id DESC LIMIT 1', (position['symbol'],)).fetchone()
+                        if (row and 'declining 50' in row[1].lower()
+                                and datetime.fromisoformat(row[2]) >= datetime.fromisoformat(position['entry_at'])):
+                            monitor.queue_critical('trading', position['symbol'], row[1], 'verified-trend-exit:'+str(row[0]))
+        except Exception:
+            logging.getLogger('daily_digest_runner').exception('Confirmed-holding financial/trend review will retry')
+        stop.wait(max(1, 60 - (time.monotonic()-started)))
+
+
+def run_confirmed_delivery_worker(monitor, stop):
+    while not stop.is_set():
+        try:
+            monitor._deliver()
+        except Exception:
+            logging.getLogger('daily_digest_runner').exception('Confirmed-holding alert delivery will retry')
+        stop.wait(10)
 
 
 def send_campaign_summary_once(dry_run=False, label='EOD'):
@@ -539,6 +595,11 @@ def run_daemon():
             )
 
     stop = threading.Event()
+    if getattr(config, 'CONFIRMED_HOLDINGS_ENABLED', False):
+        from confirmed_holdings import ConfirmedHoldingsMonitor
+        confirmed_monitor = ConfirmedHoldingsMonitor(config=config)
+        threading.Thread(target=run_confirmed_holdings_worker, args=(confirmed_monitor, stop), daemon=True).start()
+        threading.Thread(target=run_confirmed_delivery_worker, args=(confirmed_monitor, stop), daemon=True).start()
     if config.SWING_CAMPAIGN_ENABLED and getattr(config, 'SWING_LEARNING_ENABLED', True):
         from swing_learning import SwingLearningJob
         learning_job = SwingLearningJob(config=config)

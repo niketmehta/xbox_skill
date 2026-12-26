@@ -35,6 +35,29 @@ class Config:
     # Live execution is opt-in. The default flow produces alerts and simulations only.
     AUTO_TRADE_ENABLED = os.getenv('AUTO_TRADE_ENABLED', 'false').lower() == 'true'
 
+    # New funded entries are reviewed proposals; approval records paper fills only.
+    PAPER_PROPOSALS_ENABLED = os.getenv('PAPER_PROPOSALS_ENABLED', 'true').lower() == 'true'
+    PAPER_PROPOSAL_VALID_SECONDS = int(os.getenv('PAPER_PROPOSAL_VALID_SECONDS', '900'))
+    PAPER_PROPOSAL_PRICE_BUFFER_PCT = float(os.getenv('PAPER_PROPOSAL_PRICE_BUFFER_PCT', '0.0025'))
+    DIVIDEND_SAFETY_REQUIRED = os.getenv('DIVIDEND_SAFETY_REQUIRED', 'true').lower() == 'true'
+    DIVIDEND_REQUIRE_VERIFIED_EVENT = os.getenv('DIVIDEND_REQUIRE_VERIFIED_EVENT', 'true').lower() == 'true'
+    DIVIDEND_REFERENCE_MAX_AGE_DAYS = int(os.getenv('DIVIDEND_REFERENCE_MAX_AGE_DAYS', '30'))
+    DIVIDEND_MIN_COVERAGE = float(os.getenv('DIVIDEND_MIN_COVERAGE', '1.2'))
+    DIVIDEND_MAX_CORPORATE_LEVERAGE = float(os.getenv('DIVIDEND_MAX_CORPORATE_LEVERAGE', '4'))
+    DIVIDEND_MAX_REIT_LEVERAGE = float(os.getenv('DIVIDEND_MAX_REIT_LEVERAGE', '6'))
+    DIVIDEND_MAX_BDC_LEVERAGE = float(os.getenv('DIVIDEND_MAX_BDC_LEVERAGE', '1.25'))
+    DIVIDEND_FINANCIAL_MAX_AGE_DAYS = int(os.getenv('DIVIDEND_FINANCIAL_MAX_AGE_DAYS', '180'))
+    DIVIDEND_SAFETY_REVIEW_MAX_AGE_DAYS = int(os.getenv('DIVIDEND_SAFETY_REVIEW_MAX_AGE_DAYS', '30'))
+    DIVIDEND_COMBINED_REIT_BDC_CAP_PCT = float(os.getenv('DIVIDEND_COMBINED_REIT_BDC_CAP_PCT', '0.40'))
+    DIVIDEND_STOP_LOSS_PCT = float(os.getenv('DIVIDEND_STOP_LOSS_PCT', '0.08'))
+    DIVIDEND_TRAILING_STOP_PCT = float(os.getenv('DIVIDEND_TRAILING_STOP_PCT', '0.08'))
+    DIVIDEND_PORTFOLIO_DRAWDOWN_PCT = float(os.getenv('DIVIDEND_PORTFOLIO_DRAWDOWN_PCT', '0.05'))
+    CONFIRMED_HOLDINGS_DB_PATH = os.getenv('CONFIRMED_HOLDINGS_DB_PATH', 'confirmed_holdings.db')
+    CONFIRMED_HOLDINGS_ENABLED = os.getenv('CONFIRMED_HOLDINGS_ENABLED', 'true').lower() == 'true'
+    CONFIRMED_HOLDINGS_TRAILING_STOP_PCT = float(os.getenv('CONFIRMED_HOLDINGS_TRAILING_STOP_PCT', '0.08'))
+    CONFIRMED_HOLDINGS_MAX_DRAWDOWN_PCT = float(os.getenv('CONFIRMED_HOLDINGS_MAX_DRAWDOWN_PCT', '0.05'))
+    CONFIRMED_HOLDINGS_WARNING_PCT = float(os.getenv('CONFIRMED_HOLDINGS_WARNING_PCT', '0.03'))
+
     # Independent, cash-funded swing paper portfolio. Never routes broker orders.
     SWING_CAMPAIGN_ENABLED = os.getenv('SWING_CAMPAIGN_ENABLED', 'true').lower() == 'true'
     SWING_CAMPAIGN_DB_PATH = os.getenv('SWING_CAMPAIGN_DB_PATH', 'swing_campaign.db')

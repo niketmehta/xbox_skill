@@ -88,6 +88,13 @@ class TradingStrategy:
                 'horizon': horizon,
                 'timestamp': datetime.now(),
                 'current_price': quote.get('current_price', 0),
+                'data_quality': {
+                    'quote': {key: quote.get(key) for key in
+                              ('source', 'feed', 'data_status', 'observed_at', 'fetched_at',
+                               'timestamp_precision', 'is_stale', 'reason', 'volume_coverage')},
+                    'fundamentals': {key: fundamental_signal.get(key) for key in
+                                     ('data_status', 'source', 'missing_fields', 'reason')},
+                },
                 'market_regime': regime,
                 'macro_context': self._get_macro_context(),
                 'signals': {
@@ -492,14 +499,20 @@ class TradingStrategy:
         """Score a stock based on fundamental quality."""
         try:
             fund = self.data_provider.get_stock_fundamentals(symbol)
-            if not fund:
-                return {'signal': 'HOLD', 'strength': 0, 'score': 0, 'reasons': ['No fundamental data']}
+            if not fund or fund.get('data_status') == 'unavailable':
+                return {'signal': 'HOLD', 'strength': 0, 'score': 0,
+                        'data_status': 'unavailable', 'source': fund.get('source') if fund else None,
+                        'missing_fields': fund.get('missing_fields', []) if fund else [],
+                        'reason': 'Fundamental data unavailable; financial quality has not been verified',
+                        'reasons': ['Fundamental data unavailable; financial quality has not been verified']}
 
             score = 0
             reasons = []
+            if fund.get('data_status') == 'partial':
+                reasons.append('Partial fundamental coverage; missing financial fields are unknown')
 
             # P/E ratio
-            pe = fund.get('pe_ratio', 0)
+            pe = fund.get('pe_ratio') or 0
             if 0 < pe < 15:
                 score += 2
                 reasons.append(f"Attractive P/E ({pe:.1f})")
@@ -579,10 +592,13 @@ class TradingStrategy:
                 'strength': min(abs(score) / 7 * 100, 100),
                 'score': score,
                 'reasons': reasons,
-                'pe_ratio': pe,
-                'earnings_growth': eg,
-                'profit_margin': pm,
-                'sector': fund.get('sector', 'Unknown')
+                'pe_ratio': fund.get('pe_ratio'),
+                'earnings_growth': fund.get('earnings_growth'),
+                'profit_margin': fund.get('profit_margin'),
+                'sector': fund.get('sector') or 'Unknown',
+                'data_status': fund.get('data_status', 'unverified'),
+                'source': fund.get('source'), 'missing_fields': fund.get('missing_fields', []),
+                'reason': fund.get('reason')
             }
 
         except Exception as e:

@@ -109,6 +109,11 @@ class DividendPortfolio:
             columns = {row['name'] for row in conn.execute('PRAGMA table_info(dividend_declarations)')}
             if 'tax_character' not in columns:
                 conn.execute("ALTER TABLE dividend_declarations ADD COLUMN tax_character TEXT NOT NULL DEFAULT 'unclassified'")
+            trade_columns = {row['name'] for row in conn.execute('PRAGMA table_info(dividend_trades)')}
+            if 'proposal_id' not in trade_columns:
+                conn.execute('ALTER TABLE dividend_trades ADD COLUMN proposal_id TEXT')
+            conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS dividend_unique_proposal '
+                         'ON dividend_trades(proposal_id) WHERE proposal_id IS NOT NULL')
             conn.execute('BEGIN IMMEDIATE')
             row = conn.execute('SELECT policy_json FROM dividend_meta WHERE id=1').fetchone()
             if row and json.loads(row[0]) != self.policy:
@@ -156,7 +161,15 @@ class DividendPortfolio:
             raise ValueError('Financial activity cannot be backdated')
         conn.execute('UPDATE dividend_meta SET last_activity=? WHERE id=1', (now.isoformat(),))
 
-    def _trade(self, side, symbol, quantity, price, observed_at, source, now):
+    def proposal_fill(self, proposal_id):
+        with self._connection() as conn:
+            row = conn.execute('SELECT * FROM dividend_trades WHERE proposal_id=?', (str(proposal_id),)).fetchone()
+            return dict(row) if row else None
+
+    def record_proposal_buy(self, proposal_id, symbol, quantity, price, observed_at, source, now=None):
+        return self._trade('BUY', symbol, quantity, price, observed_at, source, now, proposal_id=str(proposal_id))
+
+    def _trade(self, side, symbol, quantity, price, observed_at, source, now, proposal_id=None):
         now, symbol = self._now(now), self._symbol(symbol)
         number = _number(quantity)
         if number <= 0 or number != int(number):
@@ -167,6 +180,8 @@ class DividendPortfolio:
         fee = value * self.policy['cost_bps'] / 10000
         with self._connection() as conn:
             conn.execute('BEGIN IMMEDIATE')
+            if proposal_id and conn.execute('SELECT 1 FROM dividend_trades WHERE proposal_id=?', (proposal_id,)).fetchone():
+                return self._status(conn, now)
             self._advance(conn, now)
             meta = dict(conn.execute('SELECT * FROM dividend_meta WHERE id=1').fetchone())
             held = [dict(row) for row in conn.execute('SELECT * FROM dividend_positions')]
@@ -182,6 +197,12 @@ class DividendPortfolio:
                              for row in held if CANDIDATES[row['symbol']] == CANDIDATES[symbol])
                 if sector + value + fee > self.policy['capital'] * self.policy['max_sector_pct'] + 1e-8:
                     raise ValueError('Sector allocation exceeds 25% of initial capital')
+                if CANDIDATES[symbol] in {'REIT', 'BDC'}:
+                    combined = sum(max(row['cost_basis'], row['quantity'] * row['last_price'])
+                                   for row in held if CANDIDATES[row['symbol']] in {'REIT', 'BDC'})
+                    cap = float(getattr(self.config, 'DIVIDEND_COMBINED_REIT_BDC_CAP_PCT', .40))
+                    if combined + value + fee > self.policy['capital'] * cap + 1e-8:
+                        raise ValueError('Combined REIT/BDC allocation exceeds its portfolio cap')
                 conn.execute('INSERT OR REPLACE INTO dividend_positions VALUES(?,?,?,?,?)',
                              (symbol, quantity + (position['quantity'] if position else 0),
                               old_basis + value + fee, price, observed.isoformat()))
@@ -198,8 +219,8 @@ class DividendPortfolio:
                     conn.execute('DELETE FROM dividend_positions WHERE symbol=?', (symbol,))
                 conn.execute('UPDATE dividend_meta SET cash=cash+?,realized_pnl=realized_pnl+? WHERE id=1',
                              (value - fee, value - fee - basis))
-            conn.execute('INSERT INTO dividend_trades(symbol,side,quantity,price,fee,traded_at,observed_at,source) VALUES(?,?,?,?,?,?,?,?)',
-                         (symbol, side, quantity, price, fee, now.isoformat(), observed.isoformat(), str(source).strip()))
+            conn.execute('INSERT INTO dividend_trades(symbol,side,quantity,price,fee,traded_at,observed_at,source,proposal_id) VALUES(?,?,?,?,?,?,?,?,?)',
+                         (symbol, side, quantity, price, fee, now.isoformat(), observed.isoformat(), str(source).strip(), proposal_id))
             return self._status(conn, now)
 
     def record_paper_buy(self, symbol, quantity, price, observed_at, source, now=None):

@@ -2,6 +2,43 @@
 
 An equities research and paper trading system with explicit entry, target, stop and sell signals. The swing paper portfolio holds positions overnight until an exit rule triggers.
 
+## Current buy, hold and sell workflow
+
+The funded books use time-limited **BUY PROPOSALS** by default. A proposal shows
+its portfolio, maximum price, share count, budget, reason and expiry. Sending it
+does not buy shares. Reviewing and approving it in the private dashboard runs
+fresh price, session, risk and dividend-quality checks before recording a paper
+fill. Expired, undelivered/unacknowledged, over-limit or failing proposals cannot
+spend paper cash. Fill receipts say **PAPER BUY RECORDED — HOLD**. Trading stop,
+target and trend exits are labeled **SELL SIGNAL — PAPER EXIT RECORDED**.
+
+Actual brokerage fills are separate. Use **Record actual BUY already made** with
+the actual quantity, price and time; paper approval never confirms real ownership.
+The independent actual-holding monitor sends stop, trailing-stop, target, verified
+financial/trend review and portfolio-drawdown alerts. Record actual sales only
+after executing them with your broker. Alerts never place orders or assume that
+you sold. The default actual watch uses the proposal stop when valid, otherwise
+an 8% initial stop, an 8% trailing stop, a 3% book warning and 5% book drawdown
+alert. Dividend paper holdings also receive 8% price/trailing and 5% book review
+alerts. Gaps, stale data, notification delay and execution can exceed these
+levels. Price monitoring uses completed regular-session minute bars; this is
+not continuous after-hours protection or a comprehensive breaking-news service.
+
+Dividend proposals require current sourced coverage, business-specific debt,
+valuation and dividend-history reviews, plus verified future ex/pay dates.
+Unknown evidence blocks new entries. Policy thresholds are review heuristics,
+not guarantees of dividend safety. Two deliberately partial issuer reviews are
+included; neither is an invented buy approval. Financial and valuation coverage
+must still be completed before those names can qualify. The combined REIT/BDC
+entry cap is 40% of initial capital.
+
+The dashboard and midday/EOD messages explain **WAIT**, **HOLD**, **REVIEW BUY
+PROPOSALS** and **SELL REVIEW** separately. Scan audits retain missing-price,
+unmet-trigger and cash/risk rejection reasons. Missing fundamentals and historical
+quote dates remain explicit rather than appearing as current verified facts.
+
+See [quality and action upgrade notes](reports/quality-and-actions-upgrade.md).
+
 ## Recommendation displays and dividend paper portfolio
 
 The two paper portfolios each have $25,000 of initial capital: **general stock
@@ -49,9 +86,10 @@ and classified dividend income remain separate. No endpoint places broker orders
 
 The full digest daemon owns the dividend paper worker when
 `DIVIDEND_PORTFOLIO_ENABLED=true`. Its planned start is December 21, 2026.
-It allocates each approved name once using fresh completed regular-session
-minute prices, after the first 30 minutes of the session. Missing/stale prices
-or research prevent that entry; later scans can retry unfilled names. Manual
+With proposal mode enabled, it proposes eligible names using fresh completed
+regular-session minute prices after the first 30 minutes. A new proposal in a
+later session can replace an expired idea; one proposal per name/session avoids
+repeated prompts. Missing/stale prices or research prevent an entry. Manual
 sales are never automatically bought back. Cash receipts are not automatically
 reinvested. No operation routes an order to a broker.
 

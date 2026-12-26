@@ -118,6 +118,11 @@ class SwingCampaign:
                     reason TEXT NOT NULL
                 );
             """)
+            columns = {row['name'] for row in conn.execute('PRAGMA table_info(campaign_trades)')}
+            if 'proposal_id' not in columns:
+                conn.execute('ALTER TABLE campaign_trades ADD COLUMN proposal_id TEXT')
+            conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS campaign_unique_proposal '
+                         'ON campaign_trades(proposal_id) WHERE proposal_id IS NOT NULL')
             conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute("SELECT policy_json FROM campaign_meta WHERE id=1").fetchone()
             if existing and json.loads(existing[0]) != policy:
@@ -368,7 +373,31 @@ class SwingCampaign:
             result.update(new_entries=new_entries, new_exits=new_exits, rejections=rejections)
             return result
 
-    def _enter(self, conn, candidate, symbol, observation, now):
+    def proposal_fill(self, proposal_id):
+        with self._connection() as conn:
+            row = conn.execute('SELECT * FROM campaign_trades WHERE proposal_id=?', (str(proposal_id),)).fetchone()
+            return dict(row) if row else None
+
+    def preview_entry(self, candidate, observation, now=None):
+        now = self._now(now)
+        with self._connection() as conn:
+            return self._enter(conn, candidate, str(candidate.get('symbol') or '').upper(), observation, now, preview=True)
+
+    def execute_proposed_entry(self, proposal_id, candidate, observation, quantity, now=None):
+        now = self._now(now)
+        with self._connection() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            existing = conn.execute('SELECT * FROM campaign_trades WHERE proposal_id=?', (str(proposal_id),)).fetchone()
+            if existing:
+                return dict(existing)
+            self._update_pause(conn, now)
+            candidate = {**candidate, 'proposal_id': str(proposal_id), 'max_quantity': quantity}
+            result = self._enter(conn, candidate, str(candidate.get('symbol') or '').upper(), observation, now)
+            if not isinstance(result, dict):
+                raise ValueError(result)
+            return result
+
+    def _enter(self, conn, candidate, symbol, observation, now, preview=False):
         meta, positions, _ = self._account(conn)
         if not self.enabled:
             return "campaign disabled"
@@ -421,15 +450,24 @@ class SwingCampaign:
             capital * self.policy["risk_per_trade_pct"] / stop_unit_risk,
             risk_available / stop_unit_risk,
         ) + 1e-10)
+        if candidate.get('max_quantity') is not None:
+            maximum = _number(candidate['max_quantity'])
+            if maximum != int(maximum) or maximum <= 0:
+                return 'proposal quantity must be a positive whole number'
+            quantity = min(quantity, int(maximum))
         if quantity < 1:
             return "insufficient cash, sector capacity or stop-risk budget for one share"
         fee = quantity * price * self._cost
+        if preview:
+            return {'symbol': symbol, 'quantity': quantity, 'entry_price': price,
+                    'stop_loss': stop, 'target_price': target, 'entry_fee': fee,
+                    'sector': sector, 'strategy': strategy, 'stop_risk': quantity * stop_unit_risk}
         cursor = conn.execute("""INSERT INTO campaign_trades
             (symbol,sector,strategy,quantity,entry_price,entry_fee,entry_time,entry_day,
-             initial_stop,stop_loss,target_price,peak_price,last_price,observed_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+             initial_stop,stop_loss,target_price,peak_price,last_price,observed_at,proposal_id)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                               (symbol, sector, strategy, quantity, price, fee, now.isoformat(), self._day(now),
-                               stop, stop, target, price, price, observed.isoformat()))
+                               stop, stop, target, price, price, observed.isoformat(), candidate.get('proposal_id')))
         conn.execute("UPDATE campaign_meta SET cash=cash-? WHERE id=1", (quantity * price + fee,))
         result = {"id": cursor.lastrowid, "trade_id": cursor.lastrowid, "symbol": symbol, "action": "BUY", "quantity": quantity,
                 "entry_price": price, "stop_loss": stop, "target_price": target, "sector": sector,
