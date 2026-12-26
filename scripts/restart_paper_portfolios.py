@@ -9,6 +9,7 @@ import argparse
 from contextlib import closing
 from datetime import date, datetime, time, timedelta, timezone
 import json
+import math
 from pathlib import Path
 import sqlite3
 import sys
@@ -30,6 +31,42 @@ from swing_campaign import SwingCampaign
 ET = pytz.timezone('America/New_York')
 UTC = timezone.utc
 CAPITAL_PER_PORTFOLIO = 25000.0
+_INTEGER_ENVIRONMENT_FIELDS = {
+    'SWING_CAMPAIGN_MAX_POSITIONS', 'SWING_CAMPAIGN_MAX_DATA_AGE_MINUTES',
+}
+_BOOLEAN_ENVIRONMENT_FIELDS = {'SWING_CAMPAIGN_ENABLED', 'DIVIDEND_PORTFOLIO_ENABLED'}
+
+
+def activation_environment(settings):
+    """Serialize restart settings using the types consumed by ``Config``.
+
+    Frozen ledger numbers include integral floats. Config uses ``int(text)``
+    for position counts and data age, so those values must be emitted as e.g.
+    ``5``, never ``5.0``. This helper also safely normalizes a prepared manifest
+    before activation; it does not modify that manifest or its ledger files.
+    """
+    if not isinstance(settings, dict):
+        raise ValueError('Activation settings must be a dictionary')
+    result = {}
+    for key, value in settings.items():
+        if not isinstance(key, str) or value is None:
+            raise ValueError('Activation settings require named, nonempty values')
+        if key in _INTEGER_ENVIRONMENT_FIELDS:
+            try:
+                number = float(value)
+            except (TypeError, ValueError, OverflowError) as error:
+                raise ValueError(key + ' must be an integer') from error
+            if isinstance(value, bool) or not math.isfinite(number) or not number.is_integer():
+                raise ValueError(key + ' must be an integer')
+            result[key] = str(int(number))
+        elif key in _BOOLEAN_ENVIRONMENT_FIELDS:
+            text = str(value).lower()
+            if text not in {'true', 'false'}:
+                raise ValueError(key + ' must be true or false')
+            result[key] = text
+        else:
+            result[key] = str(value)
+    return result
 
 
 def _now(value):
@@ -176,8 +213,7 @@ def prepare_restart(config, start_date, output_dir=None, now=None, calendar=None
         environment_keys += tuple('SWING_CAMPAIGN_' + key.upper() for key in trading.policy)
         policy_options = {**options, **{'SWING_CAMPAIGN_' + key.upper(): value
                                        for key, value in trading.policy.items()}}
-        env_changes = {key: str(policy_options[key]).lower() if isinstance(policy_options[key], bool)
-                       else str(policy_options[key]) for key in environment_keys}
+        env_changes = activation_environment({key: policy_options[key] for key in environment_keys})
         manifest = {
             'version': 1, 'status': 'prepared_not_activated', 'prepared_at': now.isoformat(),
             'start_date': start_date, 'session': session,

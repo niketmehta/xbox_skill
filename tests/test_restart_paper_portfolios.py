@@ -1,15 +1,18 @@
 from contextlib import closing
 from datetime import date, datetime, timezone
 import json
+import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from dividend_portfolio import DividendPortfolio
-from scripts.restart_paper_portfolios import prepare_restart
+from scripts.restart_paper_portfolios import activation_environment, prepare_restart
 from swing_campaign import SwingCampaign
 
 
@@ -73,6 +76,68 @@ class RestartPaperPortfolioTests(unittest.TestCase):
         self.assertEqual(policy['max_drawdown_pct'], .05)
         self.assertEqual(result['env_changes']['SWING_CAMPAIGN_RISK_PER_TRADE_PCT'], '0.003')
         self.assertEqual(result['env_changes']['SWING_CAMPAIGN_MAX_DRAWDOWN_PCT'], '0.05')
+        self.assert_old_preserved()
+
+    def test_activation_environment_roundtrips_through_fresh_config_and_both_ledgers(self):
+        result = self.prepare()
+        self.assertEqual(result['env_changes']['SWING_CAMPAIGN_MAX_DATA_AGE_MINUTES'], '5')
+        self.assertEqual(result['env_changes']['SWING_CAMPAIGN_MAX_POSITIONS'], '20')
+        environment = dict(os.environ)
+        environment.update(result['env_changes'])
+        environment.update(AUTO_TRADE_ENABLED='false', BROKER_EXECUTION_ENABLED='false',
+                           OPENCLAW_ENABLED='false', MACRO_CONTEXT_ENABLED='false')
+        root = str(Path(__file__).resolve().parents[1])
+        environment['PYTHONPATH'] = root + os.pathsep + environment.get('PYTHONPATH', '')
+        code = '''
+import json
+from config import Config
+from swing_campaign import SwingCampaign
+from dividend_portfolio import DividendPortfolio
+config = Config()
+trading = SwingCampaign(config.SWING_CAMPAIGN_DB_PATH, config=config)
+dividend = DividendPortfolio(config.DIVIDEND_PORTFOLIO_DB_PATH, config=config)
+print(json.dumps({
+    'integer_types': [type(config.SWING_CAMPAIGN_MAX_POSITIONS).__name__,
+                      type(config.SWING_CAMPAIGN_MAX_DATA_AGE_MINUTES).__name__],
+    'trading_policy': trading.policy,
+    'trading': trading.status(), 'dividend': dividend.status(),
+}))
+'''
+        process = subprocess.run([sys.executable, '-c', code], env=environment,
+                                 cwd=self.directory, capture_output=True, text=True, timeout=30)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        reopened = json.loads(process.stdout)
+        self.assertEqual(reopened['integer_types'], ['int', 'int'])
+        self.assertEqual(reopened['trading_policy']['risk_per_trade_pct'], .003)
+        for book in ('trading', 'dividend'):
+            status = reopened[book]
+            self.assertEqual((status['cash'], status['equity'], status['total_pnl'], status['positions']),
+                             (25000, 25000, 0, []))
+        self.assert_old_preserved()
+
+    def test_existing_manifest_integer_strings_can_be_normalized_without_touching_files(self):
+        result = self.prepare()
+        result['env_changes']['SWING_CAMPAIGN_MAX_DATA_AGE_MINUTES'] = '5.0'
+        result['env_changes']['SWING_CAMPAIGN_MAX_POSITIONS'] = '20.0'
+        before = {path: Path(path).read_bytes() for path in result['new_ledgers'].values()}
+        normalized = activation_environment(result['env_changes'])
+        self.assertEqual(normalized['SWING_CAMPAIGN_MAX_DATA_AGE_MINUTES'], '5')
+        self.assertEqual(normalized['SWING_CAMPAIGN_MAX_POSITIONS'], '20')
+        self.assertEqual(result['env_changes']['SWING_CAMPAIGN_MAX_DATA_AGE_MINUTES'], '5.0')
+        for path, content in before.items():
+            self.assertEqual(Path(path).read_bytes(), content)
+        self.assert_old_preserved()
+
+    def test_nonintegral_frozen_data_age_cannot_produce_an_unloadable_manifest(self):
+        path = Path(self.config.SWING_CAMPAIGN_DB_PATH)
+        with closing(sqlite3.connect(path)) as conn, conn:
+            policy = json.loads(conn.execute('SELECT policy_json FROM campaign_meta').fetchone()[0])
+            policy['max_data_age_minutes'] = 5.5
+            conn.execute('UPDATE campaign_meta SET policy_json=?', (json.dumps(policy, sort_keys=True),))
+        self.original_files[path] = path.read_bytes()
+        with self.assertRaisesRegex(ValueError, 'SWING_CAMPAIGN_MAX_DATA_AGE_MINUTES must be an integer'):
+            self.prepare()
+        self.assertEqual(set(self.directory.iterdir()), set(self.original_files))
         self.assert_old_preserved()
 
     def test_no_existing_generation_can_be_overwritten(self):
