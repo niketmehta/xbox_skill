@@ -19,6 +19,9 @@ class DividendDeploymentIntegrationTests(unittest.TestCase):
         self.config.DIVIDEND_PORTFOLIO_ENABLED = True
         self.config.CONFIRMED_HOLDINGS_DB_PATH = str(Path(self.folder.name) / 'confirmed.db')
         self.config.CONFIRMED_HOLDINGS_ENABLED = False
+        self.config.MARKET_EVENTS_ENABLED = False
+        self.config.LIVE_DASHBOARD_ENABLED = False
+        self.config.EVENT_EVALUATION_ENABLED = False
         self.config.PAPER_PROPOSALS_ENABLED = False
         self.config.DIVIDEND_PORTFOLIO_AUTO_ALLOCATE = True
         self.config.DIVIDEND_PORTFOLIO_START_DATE = '2099-01-05'

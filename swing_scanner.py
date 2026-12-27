@@ -22,6 +22,7 @@ class SwingCampaignScanner:
         self._session = None
         self.last_candidates = []
         self.last_observations = {}
+        self.event_risk = None
 
     @staticmethod
     def _utc(value):
@@ -312,6 +313,32 @@ class SwingCampaignScanner:
             candidates, observations = [], {}
             self.last_scan["deferred_outside_session"] = True
             self.last_scan.update(status='outside_session', reason='Session ended before the scan could commit')
+        if candidates and getattr(self.agent.config, 'EVENT_RISK_ENABLED', False):
+            permitted = []
+            self.last_scan['event_risk_checks'] = {}
+            for candidate in candidates:
+                symbol = candidate['symbol']
+                try:
+                    if self.event_risk is None:
+                        from event_risk import EventRiskService
+                        self.event_risk = EventRiskService(config=self.agent.config)
+                    check = self.event_risk.entry_check(symbol, 'trading', committed_at.to_pydatetime())
+                except Exception as error:
+                    required = bool(getattr(self.agent.config, 'EVENT_RISK_REQUIRE_EARNINGS', False))
+                    check = {'eligible': not required,
+                             'reasons': ['Required event calendar unavailable'] if required else [],
+                             'coverage': {'status': 'unavailable', 'warnings': [type(error).__name__]}}
+                self.last_scan['event_risk_checks'][symbol] = check
+                if check['eligible']:
+                    permitted.append(candidate)
+                else:
+                    self.last_scan['entry_rejections'][symbol] = '; '.join(check['reasons'])
+            candidates = permitted
+            if not fixed_time:
+                committed_at = self._utc(self.clock())
+                if self._session is not None and not self._session[0] <= committed_at < self._session[1]:
+                    candidates, observations = [], {}
+                    self.last_scan.update(status='outside_session', reason='Session ended during the event check')
         self.last_candidates, self.last_observations = list(candidates), dict(observations)
         self.last_scan['entry_candidates'] = len(candidates)
         self.last_scan['committed_at'] = committed_at.isoformat()
@@ -323,6 +350,12 @@ class SwingCampaignScanner:
             self.last_scan.update(status='partial_data' if self.last_scan['observation_errors'] else 'no_entry',
                                   reason='No entry candidates; some price/history checks unavailable' if self.last_scan['observation_errors'] else
                                          'No candidates met all trend, liquidity, price-trigger and stop-distance checks')
+        if not candidates and self.last_scan['status'] != 'outside_session':
+            event_reasons = [reason for check in self.last_scan.get('event_risk_checks', {}).values()
+                             if not check['eligible'] for reason in check.get('reasons', [])]
+            if event_reasons:
+                self.last_scan.update(status='event_paused', reason='New entries paused by event review: '
+                                      + '; '.join(dict.fromkeys(event_reasons))[:500])
         result = self.agent.swing_campaign.process_scan([] if proposals_only else candidates, observations,
                                                        now=committed_at.to_pydatetime())
         self.last_scan['ledger_rejections'] = result.get('rejections', [])

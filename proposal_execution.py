@@ -152,6 +152,15 @@ class PaperApprovalService:
         observed = datetime.fromisoformat(quote['observed_at'].replace('Z', '+00:00'))
         if not 0 <= (committed-observed).total_seconds() <= 300:
             raise ValueError('Price became stale while checks ran; retry with fresh data')
+        if getattr(self.config, 'EVENT_RISK_ENABLED', False):
+            from event_risk import EventRiskService
+            event_check = EventRiskService(config=self.config).entry_check(proposal['symbol'], book, now=committed)
+            if not event_check['eligible']:
+                raise ValueError('Paper entry paused for an event: ' + '; '.join(event_check['reasons'][:2]))
+            committed = self.clock()
+            session_bounds(self.calendar, committed)
+            if not 0 <= (committed-observed).total_seconds() <= 300:
+                raise ValueError('Price became stale while event checks ran; retry with fresh data')
         claimed = store.claim_for_execution(proposal_id, book=book, now=committed)
         if not claimed:
             raise ValueError('Proposal expired or was already claimed')

@@ -83,6 +83,35 @@ class Config:
     MACRO_CONTEXT_CACHE_SECONDS = int(os.getenv('MACRO_CONTEXT_CACHE_SECONDS', '3600'))
     VIX_CBOE_FALLBACK_ENABLED = os.getenv('VIX_CBOE_FALLBACK_ENABLED', 'true').lower() == 'true'
 
+    # Read-only news/calendar sources; no subscriptions or brokerage orders.
+    MARKET_EVENTS_ENABLED = os.getenv('MARKET_EVENTS_ENABLED', 'true').lower() == 'true'
+    MARKET_EVENTS_DB_PATH = os.getenv('MARKET_EVENTS_DB_PATH', 'market_events.db')
+    MARKET_EVENTS_NEWS_ENABLED = os.getenv('MARKET_EVENTS_NEWS_ENABLED', 'true').lower() == 'true'
+    MARKET_EVENTS_IR_ENABLED = os.getenv('MARKET_EVENTS_IR_ENABLED', 'true').lower() == 'true'
+    MARKET_EVENTS_SEC_ENABLED = os.getenv('MARKET_EVENTS_SEC_ENABLED', 'false').lower() == 'true'
+    MARKET_EVENTS_MACRO_ENABLED = os.getenv('MARKET_EVENTS_MACRO_ENABLED', 'true').lower() == 'true'
+    MARKET_EVENTS_EARNINGS_ENABLED = os.getenv('MARKET_EVENTS_EARNINGS_ENABLED', 'true').lower() == 'true'
+    MARKET_EVENTS_SCAN_SECONDS = int(os.getenv('MARKET_EVENTS_SCAN_SECONDS', '60'))
+    SEC_USER_AGENT = os.getenv('SEC_USER_AGENT', '')
+    EVENT_RISK_ENABLED = os.getenv('EVENT_RISK_ENABLED', 'true').lower() == 'true'
+    EVENT_RISK_REQUIRE_EARNINGS = os.getenv('EVENT_RISK_REQUIRE_EARNINGS', 'false').lower() == 'true'
+    EVENT_RISK_NEWS_MAX_AGE_HOURS = int(os.getenv('EVENT_RISK_NEWS_MAX_AGE_HOURS', '96'))
+    EVENT_RISK_NEWS_BLOCK_MINUTES = int(os.getenv('EVENT_RISK_NEWS_BLOCK_MINUTES', '120'))
+    EVENT_RISK_MACRO_BEFORE_MINUTES = int(os.getenv('EVENT_RISK_MACRO_BEFORE_MINUTES', '60'))
+    EVENT_RISK_MACRO_AFTER_MINUTES = int(os.getenv('EVENT_RISK_MACRO_AFTER_MINUTES', '90'))
+    EVENT_RISK_EARNINGS_BEFORE_SESSIONS = int(os.getenv('EVENT_RISK_EARNINGS_BEFORE_SESSIONS', '2'))
+    EVENT_RISK_EARNINGS_AFTER_SESSIONS = int(os.getenv('EVENT_RISK_EARNINGS_AFTER_SESSIONS', '1'))
+    EVENT_RISK_CALENDAR_MAX_AGE_HOURS = int(os.getenv('EVENT_RISK_CALENDAR_MAX_AGE_HOURS', '72'))
+    EVENT_RISK_EVIDENCE_INTERVAL_SECONDS = int(os.getenv('EVENT_RISK_EVIDENCE_INTERVAL_SECONDS', '3600'))
+    EVENT_EVALUATION_ENABLED = os.getenv('EVENT_EVALUATION_ENABLED', 'true').lower() == 'true'
+    EVENT_EVALUATION_DB_PATH = os.getenv('EVENT_EVALUATION_DB_PATH', 'event_baseline.db')
+
+    LIVE_DASHBOARD_ENABLED = os.getenv('LIVE_DASHBOARD_ENABLED', 'true').lower() == 'true'
+    LIVE_DASHBOARD_DB_PATH = os.getenv('LIVE_DASHBOARD_DB_PATH', 'dashboard_live.db')
+    LIVE_DASHBOARD_SCAN_SECONDS = int(os.getenv('LIVE_DASHBOARD_SCAN_SECONDS', '15'))
+    LIVE_DASHBOARD_SYMBOLS = [symbol.strip().upper() for symbol in
+                              os.getenv('LIVE_DASHBOARD_SYMBOLS', 'SPY,QQQ,NVDA,AAPL').split(',') if symbol.strip()]
+
     # Separate dividend-only paper ledger; enable its worker explicitly after review.
     DIVIDEND_PORTFOLIO_ENABLED = os.getenv('DIVIDEND_PORTFOLIO_ENABLED', 'false').lower() == 'true'
     DIVIDEND_PORTFOLIO_START_DATE = os.getenv('DIVIDEND_PORTFOLIO_START_DATE', '2026-12-21')

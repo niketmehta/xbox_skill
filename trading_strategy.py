@@ -784,7 +784,11 @@ class TradingStrategy:
         try:
             earnings_date = self.data_provider.get_next_earnings_date(symbol)
             if earnings_date:
-                days_to_earnings = (earnings_date - datetime.now()).days
+                # Sources may return aware datetimes; normalize before comparing.
+                stamp = pd.Timestamp(earnings_date)
+                stamp = stamp.tz_localize('America/New_York') if stamp.tzinfo is None else stamp
+                days_to_earnings = (stamp.tz_convert('America/New_York').date()
+                                    - pd.Timestamp.now(tz='America/New_York').date()).days
                 if 0 <= days_to_earnings <= 3:
                     risk_score += 3
                     risk_factors.append(f"Earnings in {days_to_earnings} days — HIGH RISK")
@@ -794,8 +798,10 @@ class TradingStrategy:
                 elif 0 <= days_to_earnings <= 14:
                     risk_score += 1
                     risk_factors.append(f"Earnings in {days_to_earnings} days")
+            else:
+                risk_factors.append('Earnings calendar unavailable; event risk is not cleared')
         except Exception:
-            pass  # Earnings data not critical
+            risk_factors.append('Earnings calendar unavailable; event risk is not cleared')
 
         # Market regime penalty
         regime = self._get_market_regime()

@@ -9,6 +9,7 @@ import logging
 from config import Config
 import pytz
 import re
+import sqlite3
 
 try:
     import alpaca_trade_api as tradeapi
@@ -16,6 +17,10 @@ except ImportError:
     tradeapi = None
 
 _yf = None
+
+
+def _positive_price(value):
+    return bool(np.isfinite(value) and value > 0)
 
 
 def _get_yfinance():
@@ -409,13 +414,13 @@ class MarketDataProvider:
 
     # ── Real-time quote (cached) ─────────────────────────────────────
     @staticmethod
-    def _quote_metadata(observed, date_only=False):
+    def _quote_metadata(observed, date_only=False, now=None):
         """Separate source observation time from retrieval time.
 
         A daily session label cannot establish a live price timestamp. Missing,
         naive or future source timestamps never inherit the wall clock.
         """
-        now = datetime.now(timezone.utc)
+        now = now or datetime.now(timezone.utc)
         result = {'timestamp': None, 'observed_at': None, 'fetched_at': now.isoformat(),
                   'data_status': 'unavailable', 'is_stale': True,
                   'timestamp_precision': 'session_date' if date_only else 'instant',
@@ -438,11 +443,15 @@ class MarketDataProvider:
                 result['reason'] = 'Source observation timestamp lacks a timezone'
                 return result
             stamp = stamp.tz_convert('UTC')
-            age = (now - stamp.to_pydatetime()).total_seconds()
+            if stamp > pd.Timestamp(now):
+                result['reason'] = 'Source observation timestamp is in the future'
+                return result
+            # Compare at source precision; datetime supports microseconds only.
+            age = (pd.Timestamp(now) - stamp).total_seconds()
             if age < 0:
                 result['reason'] = 'Source observation timestamp is in the future'
                 return result
-            result.update(timestamp=stamp.to_pydatetime(), observed_at=stamp.isoformat(),
+            result.update(timestamp=stamp.floor('us').to_pydatetime(), observed_at=stamp.isoformat(),
                           data_status='available' if age <= 300 else 'stale',
                           is_stale=age > 300, reason=None if age <= 300 else 'Source observation is older than five minutes')
         except (ValueError, TypeError, OverflowError):
@@ -450,11 +459,10 @@ class MarketDataProvider:
         return result
 
     @classmethod
-    def _cached_quote_quality(cls, quote):
+    def _cached_quote_quality(cls, quote, now=None):
         result = dict(quote)
-        metadata = cls._quote_metadata(quote.get('observed_at') if quote.get('timestamp_precision') == 'session_date'
-                                       else quote.get('timestamp'),
-                                       date_only=quote.get('timestamp_precision') == 'session_date')
+        metadata = cls._quote_metadata(quote.get('observed_at') or quote.get('timestamp'),
+                                       date_only=quote.get('timestamp_precision') == 'session_date', now=now)
         metadata['fetched_at'] = quote.get('fetched_at')
         result.update(metadata)
         return result
@@ -583,6 +591,52 @@ class MarketDataProvider:
         if data.empty:
             return {}
         return self._quote_from_history(symbol, data, source='alpaca_daily_fallback')
+
+    def get_live_quotes(self, symbols) -> Dict:
+        """One bounded, read-only snapshot request for the dashboard's ticker.
+
+        This bypasses the research cache without multiplying per-symbol calls.
+        It never upgrades the configured market-data subscription or places orders.
+        """
+        symbols = list(dict.fromkeys(str(symbol).upper() for symbol in symbols
+                                    if re.fullmatch(r'[A-Za-z][A-Za-z0-9.\-]{0,11}', str(symbol))))[:50]
+        if (not symbols or not self.config.USE_ALPACA_MARKET_DATA
+                or not self.config.ALPACA_API_KEY or not self.config.ALPACA_SECRET_KEY):
+            return {}
+        try:
+            response = self._http.get('https://data.alpaca.markets/v2/stocks/snapshots',
+                params={'symbols': ','.join(symbols), 'feed': self.config.ALPACA_DATA_FEED or 'iex'},
+                headers={'APCA-API-KEY-ID': self.config.ALPACA_API_KEY,
+                         'APCA-API-SECRET-KEY': self.config.ALPACA_SECRET_KEY},
+                timeout=(3, 5), allow_redirects=False)
+            response.raise_for_status()
+            data = response.json()
+            if not isinstance(data, dict):
+                return {}
+            quotes = {}
+            for symbol in symbols:
+                item = data.get(symbol)
+                if not isinstance(item, dict):
+                    continue
+                trade, quote = item.get('latestTrade') or {}, item.get('latestQuote') or {}
+                price = float(trade.get('p') or 0)
+                observed = trade.get('t')
+                if not _positive_price(price):
+                    bid, ask = float(quote.get('bp') or 0), float(quote.get('ap') or 0)
+                    price = (bid+ask)/2 if _positive_price(bid) and _positive_price(ask) else max(bid, ask)
+                    observed = quote.get('t')
+                if not _positive_price(price):
+                    continue
+                previous = float((item.get('prevDailyBar') or {}).get('c') or 0)
+                quotes[symbol] = {'symbol': symbol, 'current_price': price,
+                    'previous_close': previous if _positive_price(previous) else None,
+                    'change_percent': (price/previous-1)*100 if _positive_price(previous) else None,
+                    'source': 'alpaca_snapshot', 'feed': self.config.ALPACA_DATA_FEED or 'iex',
+                    **self._quote_metadata(observed)}
+            return quotes
+        except (requests.RequestException, ValueError, TypeError, OverflowError) as error:
+            self.logger.warning('Dashboard snapshot unavailable (%s)', type(error).__name__)
+            return {}
 
     def _get_stooq_quote(self, symbol: str) -> Dict:
         """Get a delayed quote from Stooq daily candles."""
@@ -869,29 +923,60 @@ class MarketDataProvider:
     # ── Earnings calendar ───────────────────────────────────────────
     def get_next_earnings_date(self, symbol: str) -> Optional[datetime]:
         """Return the next earnings date for a symbol, or None."""
+        context = self.get_earnings_context(symbol)
+        if context.get('event_at'):
+            return datetime.fromisoformat(context['event_at'].replace('Z', '+00:00'))
+        return None
+
+    def get_earnings_context(self, symbol: str) -> Dict:
+        """Use the sourced local calendar even when price research uses Alpaca."""
+        if getattr(self.config, 'MARKET_EVENTS_ENABLED', False):
+            from pathlib import Path
+            from market_events import MarketEventStore
+            path = Path(self.config.MARKET_EVENTS_DB_PATH)
+            if path.is_file():
+                try:
+                    now = datetime.now(timezone.utc)
+                    rows = MarketEventStore(path).calendar(symbol=symbol.upper(), kind='earnings', now=now)
+                    for row in sorted(rows, key=lambda item: item.get('event_at') or '9999'):
+                        stamp = pd.Timestamp(row.get('event_at'))
+                        fetched = pd.Timestamp(row.get('fetched_at'))
+                        if (row.get('status') == 'scheduled' and stamp.tzinfo is not None and fetched.tzinfo is not None
+                                and stamp >= pd.Timestamp(now)-pd.Timedelta(days=1)
+                                and 0 <= (pd.Timestamp(now)-fetched).total_seconds() <= 72*3600):
+                            return {**row, 'data_status': 'available'}
+                except (ValueError, TypeError, OSError, sqlite3.Error):
+                    pass
+            return {'data_status': 'unavailable', 'event_at': None,
+                    'reason': 'A fresh sourced earnings date is unavailable; earnings risk is not cleared'}
+        return self._legacy_earnings_context(symbol)
+
+    def _legacy_earnings_context(self, symbol):
+        """Best-effort compatibility when the local event calendar is disabled."""
         if not self._prefer_yahoo():
-            return None
+            return {'data_status': 'unavailable', 'event_at': None}
         try:
             ticker = _get_yfinance().Ticker(symbol)
             cal = ticker.calendar
-            if cal is not None and not cal.empty:
-                # yfinance returns a DataFrame with 'Earnings Date' rows
-                if isinstance(cal, pd.DataFrame) and 'Earnings Date' in cal.index:
-                    dates = cal.loc['Earnings Date']
-                    if hasattr(dates, '__len__') and len(dates) > 0:
-                        return pd.Timestamp(dates.iloc[0]).to_pydatetime()
-                    return pd.Timestamp(dates).to_pydatetime()
-            # Alternative: check .earnings_dates
+            dates = cal.get('Earnings Date', []) if isinstance(cal, dict) else (
+                cal.loc['Earnings Date'] if isinstance(cal, pd.DataFrame) and 'Earnings Date' in cal.index else [])
+            if dates is not None and len(dates):
+                value = dates.iloc[0] if isinstance(dates, pd.Series) else dates[0]
+                stamp = pd.Timestamp(value)
+                stamp = stamp.tz_localize('America/New_York') if stamp.tzinfo is None else stamp
+                return {'data_status': 'available', 'event_at': stamp.isoformat(), 'source': 'Yahoo calendar',
+                        'fetched_at': datetime.now(timezone.utc).isoformat(), 'time_precision': 'date'}
             if hasattr(ticker, 'earnings_dates') and ticker.earnings_dates is not None:
                 upcoming = ticker.earnings_dates
                 if not upcoming.empty:
-                    future_dates = upcoming.index[upcoming.index >= pd.Timestamp.now()]
+                    future_dates = pd.to_datetime(upcoming.index, utc=True)
+                    future_dates = future_dates[future_dates >= pd.Timestamp.now(tz='UTC')]
                     if len(future_dates) > 0:
-                        return future_dates[0].to_pydatetime()
-            return None
+                        return {'data_status': 'available', 'event_at': future_dates[0].isoformat(),
+                                'source': 'Yahoo earnings dates', 'fetched_at': datetime.now(timezone.utc).isoformat()}
         except Exception as e:
-            self.logger.debug(f"Could not get earnings date for {symbol}: {e}")
-            return None
+            self.logger.debug('Earnings calendar unavailable for %s (%s)', symbol, type(e).__name__)
+        return {'data_status': 'unavailable', 'event_at': None}
 
     # ── Market movers (cached, batch-downloaded) ───────────────────
     MOVERS_SYMBOLS = [

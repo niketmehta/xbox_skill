@@ -2,6 +2,12 @@
 
 An equities research and paper trading system with explicit entry, target, stop and sell signals. The swing paper portfolio holds positions overnight until an exit rule triggers.
 
+The black dashboard now shows indicative values for the two funded paper books,
+a 15-second quote ticker, and an interactive chart of recorded observations.
+Public/existing-access news and dated event calendars can pause new paper entries
+and produce source-linked review alerts. See [news and live dashboard notes](reports/news-and-live-dashboard.md)
+for source coverage, unavailable feeds, event rules, and the forward comparison.
+
 ## Current buy, hold and sell workflow
 
 The system automatically simulates two separate **$25,000 paper portfolios**:

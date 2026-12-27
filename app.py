@@ -816,6 +816,65 @@ def get_swing_campaign():
         return jsonify({'error': str(exc)}), 400
 
 
+@app.route('/api/market/live')
+def get_live_paper_values():
+    from live_dashboard import LiveDashboardService
+    # Reads only local observations: slow external sources never hold this route.
+    result = LiveDashboardService(config=Config()).status(request.args.get('window', 'ALL'))
+    return jsonify(convert_numpy_types(result))
+
+
+@app.route('/api/events')
+def get_market_events():
+    import sqlite3
+    from market_events import MarketEventStore
+    from event_risk import format_event_row
+    from ipaddress import ip_address
+    config, now = Config(), datetime.now(timezone.utc)
+    path = Path(config.MARKET_EVENTS_DB_PATH)
+    if not config.MARKET_EVENTS_ENABLED or not path.is_file():
+        return jsonify({'enabled': bool(config.MARKET_EVENTS_ENABLED), 'events': [], 'calendar': [],
+                        'health': {'status': 'unknown', 'sources': {}, 'reason': 'Waiting for source checks'}})
+    try:
+        store = MarketEventStore(path)
+        def public_row(raw):
+            row = format_event_row(raw, now=now, config=config)
+            url = str(row.get('source_url') or '')
+            parsed = urlsplit(url)
+            host = parsed.hostname or ''
+            trusted = (parsed.scheme == 'https' and not parsed.username and not parsed.password
+                       and parsed.port in {None, 443} and '.' in host
+                       and not host.endswith(('.local', '.internal', '.localhost'))
+                       and not any(ord(char) < 33 for char in url))
+            try:
+                ip_address(host)
+                trusted = False
+            except ValueError:
+                pass
+            row.update(url=url, url_verified=bool(trusted))
+            return row
+        health = store.health()
+        states = [value for value in health.get('sources', {}).values() if value.get('status') != 'disabled']
+        successes = sum(value.get('status') in {'available', 'partial', 'ok', 'healthy'} and not value.get('is_stale') for value in states)
+        complete = states and all(value.get('status') in {'available', 'ok', 'healthy'} and not value.get('is_stale') for value in states)
+        health['status'] = 'available' if complete else 'partial' if successes else 'unavailable'
+        news = [public_row(row) for row in store.events(now=now, limit=40, max_age_hours=72)]
+        calendar = [public_row(row) for row in store.calendar(now=now, limit=10000)]
+        calendar = sorted([row for row in calendar if row.get('event_at') and row['event_at'] >= now.isoformat()],
+                          key=lambda row: row['event_at'])[:30]
+        return jsonify({'enabled': True, 'events': news, 'calendar': calendar, 'health': health,
+                        'paper_only': True, 'automatic_news_sales': False})
+    except (ValueError, OSError, sqlite3.Error) as error:
+        return jsonify({'enabled': True, 'events': [], 'calendar': [],
+                        'health': {'status': 'unavailable', 'reason': type(error).__name__}})
+
+
+@app.route('/api/events/evaluation')
+def get_event_evaluation():
+    from event_evaluation import EventComparisonService
+    return jsonify(convert_numpy_types(EventComparisonService(config=Config()).status()))
+
+
 @app.route('/api/campaign/scan', methods=['POST'])
 def scan_swing_campaign():
     # Paper ledger only. The dashboard/API call does not send messages.

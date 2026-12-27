@@ -519,6 +519,75 @@ def run_dividend_portfolio_worker(monitor, stop):
         stop.wait(max(1, interval - (time.monotonic() - started)))
 
 
+def event_watch_context(config):
+    """Read current funded books and recent ideas without research or trading."""
+    from contextlib import closing
+    import sqlite3
+    from live_dashboard import read_paper_books
+    from dividend_portfolio import CANDIDATES
+    books = read_paper_books(config)
+    held = {book: [row['symbol'] for row in state['positions']] for book, state in books.items()}
+    watches = {'trading': list(getattr(config, 'LIVE_DASHBOARD_SYMBOLS', ['NVDA', 'AAPL'])),
+               'dividend': list(CANDIDATES)}
+    path = Path('trading_data.db')
+    if path.is_file():
+        try:
+            with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True, timeout=2)) as conn:
+                rows = conn.execute('SELECT symbol FROM recommendation_picks ORDER BY id DESC LIMIT 100').fetchall()
+                watches['trading'] += [row[0] for row in rows]
+        except sqlite3.Error:
+            pass
+    watches = {book: list(dict.fromkeys(held[book]+symbols))[:40] for book, symbols in watches.items()}
+    symbols = list(dict.fromkeys(held['trading']+held['dividend']+watches['dividend']+watches['trading']))[:40]
+    return held, watches, symbols
+
+
+def run_market_event_worker(provider, store, config, stop):
+    """Source polling cannot block protective prices or WhatsApp delivery."""
+    while not stop.is_set():
+        started = time.monotonic()
+        try:
+            _, _, symbols = event_watch_context(config)
+            provider.refresh(symbols, store)
+        except Exception as error:
+            logging.getLogger('daily_digest_runner').error('Event sources will retry (%s)', type(error).__name__)
+        interval = max(30, int(getattr(config, 'MARKET_EVENTS_SCAN_SECONDS', 60)))
+        stop.wait(max(1, interval-(time.monotonic()-started)))
+
+
+def run_market_event_alert_worker(service, config, stop):
+    while not stop.is_set():
+        try:
+            held, watches, _ = event_watch_context(config)
+            service.scan(held, watch_symbols=watches, deliver=True)
+        except Exception as error:
+            logging.getLogger('daily_digest_runner').error('Event alerts will retry (%s)', type(error).__name__)
+        stop.wait(15)
+
+
+def run_live_dashboard_worker(service, stop):
+    while not stop.is_set():
+        started = time.monotonic()
+        interval = max(10, int(getattr(service.config, 'LIVE_DASHBOARD_SCAN_SECONDS', 15)))
+        try:
+            result = service.collect()
+            if not result.get('market', {}).get('is_open'):
+                interval = max(60, interval)
+        except Exception as error:
+            logging.getLogger('daily_digest_runner').error('Live paper valuations will retry (%s)', type(error).__name__)
+        stop.wait(max(1, interval-(time.monotonic()-started)))
+
+
+def run_event_comparison_worker(service, stop):
+    while not stop.is_set():
+        started = time.monotonic()
+        try:
+            service.scan()
+        except Exception as error:
+            logging.getLogger('daily_digest_runner').error('Event comparison will retry (%s)', type(error).__name__)
+        stop.wait(max(1, 60-(time.monotonic()-started)))
+
+
 def run_swing_learning_worker(job, stop):
     interval = max(60, job.config.SWING_LEARNING_SCAN_SECONDS)
     while not stop.is_set():
@@ -597,6 +666,22 @@ def run_daemon():
             )
 
     stop = threading.Event()
+    if getattr(config, 'MARKET_EVENTS_ENABLED', False):
+        from market_events import MarketEventProvider, MarketEventStore
+        from event_risk import EventRiskService
+        event_store = MarketEventStore(config.MARKET_EVENTS_DB_PATH)
+        event_provider = MarketEventProvider(config)
+        event_service = EventRiskService(config=config, store=event_store)
+        threading.Thread(target=run_market_event_worker, args=(event_provider, event_store, config, stop), daemon=True).start()
+        threading.Thread(target=run_market_event_alert_worker, args=(event_service, config, stop), daemon=True).start()
+    if getattr(config, 'LIVE_DASHBOARD_ENABLED', False):
+        from live_dashboard import LiveDashboardService
+        live_service = LiveDashboardService(config=config)
+        threading.Thread(target=run_live_dashboard_worker, args=(live_service, stop), daemon=True).start()
+    if getattr(config, 'EVENT_EVALUATION_ENABLED', False):
+        from event_evaluation import EventComparisonService
+        comparison = EventComparisonService(config=config)
+        threading.Thread(target=run_event_comparison_worker, args=(comparison, stop), daemon=True).start()
     if getattr(config, 'CONFIRMED_HOLDINGS_ENABLED', False):
         from confirmed_holdings import ConfirmedHoldingsMonitor
         confirmed_monitor = ConfirmedHoldingsMonitor(config=config)

@@ -37,6 +37,7 @@ class DividendPortfolioMonitor:
         self.provider, self.calendar, self.notifications = provider, calendar, notifications
         self.logger = logging.getLogger(__name__)
         self.safety = DividendSafetyStore(self.portfolio.db_path, config=self.config)
+        self.event_risk = None
         with self._connection() as conn:
             conn.executescript('''
                 CREATE TABLE IF NOT EXISTS dividend_monitor_lock
@@ -354,7 +355,7 @@ class DividendPortfolioMonitor:
                 return {**status, 'scan_skipped': 'another dividend monitor is running'}
             conn.execute('INSERT OR REPLACE INTO dividend_monitor_lock VALUES(1,?,?)',
                          (owner, (now + timedelta(minutes=30)).isoformat()))
-        errors = []
+        errors, event_checks = [], {}
         try:
             try:
                 qualified, reference_date, reference_age = self._import_reference(now, errors)
@@ -396,6 +397,21 @@ class DividendPortfolioMonitor:
                         if symbol in held:
                             self.portfolio.mark_positions({symbol: quote}, now=committed)
                         elif committed >= bounds[0] + timedelta(minutes=30):
+                            if getattr(self.config, 'EVENT_RISK_ENABLED', False):
+                                try:
+                                    if self.event_risk is None:
+                                        from event_risk import EventRiskService
+                                        self.event_risk = EventRiskService(config=self.config)
+                                    check = self.event_risk.entry_check(symbol, 'dividend', committed)
+                                except Exception as error:
+                                    required = bool(getattr(self.config, 'EVENT_RISK_REQUIRE_EARNINGS', False))
+                                    check = {'eligible': not required,
+                                             'reasons': ['Required event calendar unavailable'] if required else [],
+                                             'coverage': {'status': 'unavailable', 'warnings': [type(error).__name__]}}
+                                event_checks[symbol] = check
+                                if not check['eligible']:
+                                    errors.append({'symbol': symbol, 'event_gate': '; '.join(check['reasons'])})
+                                    continue
                             cash = self.portfolio.status(committed)['cash']
                             available = min(cash, actual_cash) if actual_cash is not None else cash
                             budget = min(self.portfolio.policy['capital'] / 10, max(0, available-reserved_cash))
@@ -437,7 +453,7 @@ class DividendPortfolioMonitor:
             if deliver:
                 self._deliver(completed)
             return {**self.status(self._now()), 'reference_as_of': reference_date,
-                    'reference_age_days': reference_age, 'scan_errors': errors}
+                    'reference_age_days': reference_age, 'scan_errors': errors, 'event_risk_checks': event_checks}
         finally:
             with self._connection() as conn:
                 conn.execute('DELETE FROM dividend_monitor_lock WHERE owner=?', (owner,))
