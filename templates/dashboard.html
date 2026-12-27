@@ -887,8 +887,10 @@ function renderLiveEventItem(event, calendar = false) {
     if (material) metadata.append(liveElement('span', 'Material', 'live-material'));
     const symbols = Array.isArray(event.symbols) ? event.symbols.filter(symbol => typeof symbol === 'string').join(', ') : event.symbol || '';
     const when = calendar ? event.scheduled_at || event.event_at || event.date : event.published_at || event.observed_at || event.event_at;
-    const whenLabel = calendar && typeof when === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(when)
-        ? liveDate(when, true) + ' \u00b7 time unconfirmed' : liveDate(when);
+    const whenLabel = !calendar && !event.published_at && event.updated_at
+        ? 'Updated ' + liveDate(event.updated_at) + ' \u00b7 publication time unconfirmed'
+        : calendar && typeof when === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(when)
+            ? liveDate(when, true) + ' \u00b7 time unconfirmed' : liveDate(when);
     metadata.append(liveElement('span', [liveSourceLabels[event.source] || event.source || 'Source unavailable', symbols, whenLabel].filter(Boolean).join(' \u00b7 ')));
     article.append(metadata);
     const action = event.paper_action;

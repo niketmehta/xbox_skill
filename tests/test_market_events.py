@@ -265,6 +265,35 @@ class MarketEventTests(unittest.TestCase):
         self.assertEqual(sum(url == SEC_TICKERS for url, _ in session.calls), 1)
         self.assertTrue(self.store.events(symbol='FFF'))
 
+    def test_realistic_update_only_apple_atom_is_informational_without_publication_or_trade_action(self):
+        from event_risk import format_event_row
+        self.config.MARKET_EVENTS_IR_ENABLED = True
+        atom = '''<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>apple-unknown-original</id>
+            <updated>2026-12-28T14:59:13.771Z</updated><title>Apple cuts dividend</title>
+            <link href="https://www.apple.com/newsroom/2026/12/company-update/"/>
+            <link rel="enclosure" href="https://www.apple.com/image.jpg"/>
+            </entry></feed>'''
+        provider, _ = self.provider({ISSUER_FEEDS['AAPL']: Response(atom)})
+        health = provider.refresh(['AAPL'], self.store)
+        self.assertEqual(health['sources']['issuer_ir']['status'], 'partial')
+        self.assertEqual(health['sources']['issuer_ir']['uncovered_symbols'], ['AAPL'])
+        row = self.store.events(symbol='AAPL')[0]
+        self.assertEqual(row['status'], 'informational')
+        self.assertIsNone(row['published_at'])
+        self.assertEqual(row['updated_at'], '2026-12-28T14:59:13.771000+00:00')
+        self.assertEqual(row['time_precision'], 'unknown')
+        self.assertTrue(row['metadata']['original_time_unknown'])
+        self.assertFalse(row['metadata']['publication_time_confirmed'])
+        public = format_event_row(row, now=self.now)
+        self.assertFalse(public['entry_blocked'])
+        self.assertFalse(public['material'])
+        self.assertEqual(public['paper_action'], 'INFORMATIONAL')
+        with self.assertRaises(ValueError):
+            self.store.upsert_events([{**self.event(), 'published_at': None,
+                                       'updated_at': NOW, 'status': 'informational'}])
+        with self.assertRaises(ValueError):
+            self.store.upsert_events([{**row, 'updated_at': NOW+timedelta(seconds=1)}])
+
     def test_official_macro_feeds_keep_future_schedule_separate_from_released_news(self):
         self.config.MARKET_EVENTS_MACRO_ENABLED = True
         rss = '''<rss><channel><item><guid>fed1</guid><title>FOMC statement</title>
@@ -397,7 +426,10 @@ class MarketEventTests(unittest.TestCase):
 
     def test_retention_is_bounded_and_preserves_future_events_and_financial_history(self):
         self.store.upsert_events([self.event(id='old', source_url='https://www.benzinga.com/old',
-            published_at=NOW-timedelta(days=15), fetched_at=NOW-timedelta(days=15)), self.event()])
+            published_at=NOW-timedelta(days=15), fetched_at=NOW-timedelta(days=15)), self.event(),
+            self.event(id='info-old', source='issuer_ir', verification='official',
+                source_url='https://www.apple.com/newsroom/old-update/', status='informational',
+                published_at=None, updated_at=NOW-timedelta(days=15), fetched_at=NOW-timedelta(days=15))])
         self.store.upsert_calendar([
             self.calendar(id='future', event_at=NOW+timedelta(days=60), fetched_at=NOW-timedelta(days=60)),
             self.calendar(id='past', event_at=NOW-timedelta(days=31), fetched_at=NOW-timedelta(days=31)),

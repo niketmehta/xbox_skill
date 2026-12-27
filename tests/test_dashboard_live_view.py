@@ -132,6 +132,9 @@ const state = vm.runInContext('liveMarketView', context);
     assert.ok(nodes['live-calendar-list'].textContent.includes('Jan 1'));
     assert.ok(nodes['live-calendar-list'].textContent.includes('time unconfirmed'));
     assert.equal(nodes['live-events-health'].textContent, 'Some sources need attention');
+    context.renderLiveEvents({enabled: true, health: {status: 'partial'},
+        events: [{title: 'Issuer update', source: 'issuer_ir', status: 'informational', updated_at: stamp(0)}], calendar: []});
+    assert.ok(nodes['live-events-list'].textContent.includes('publication time unconfirmed'));
     state.range = '1D';
     mode = 'defer';
     const before = requests.length;

@@ -324,8 +324,17 @@ class EventRiskService:
         with self._connection() as conn, conn:
             conn.execute('BEGIN IMMEDIATE')
             rows = conn.execute('SELECT event_key,body FROM event_risk_outbox WHERE delivered_at IS NULL '
-                                'AND expires_at>? AND (lease_until IS NULL OR lease_until<=?) ORDER BY created_at LIMIT 4',
+                                'AND expires_at>? AND (lease_until IS NULL OR lease_until<=?) '
+                                "ORDER BY CASE WHEN event_key LIKE '%:SELL REVIEW' THEN 0 ELSE 1 END,created_at LIMIT 10",
                                 (now.isoformat(), now.isoformat())).fetchall()
+            selected, length = [], 0
+            for row in rows:
+                extra = len(row[1]) + (2 if selected else 0)
+                if len(selected) >= 4 or length+extra > 2400:
+                    break
+                selected.append(row)
+                length += extra
+            rows = selected
             for key, _ in rows:
                 conn.execute('UPDATE event_risk_outbox SET lease_owner=?,lease_until=?,attempts=attempts+1 WHERE event_key=?',
                              (owner, (now+timedelta(minutes=5)).isoformat(), key))
@@ -383,6 +392,8 @@ def format_event_row(event, now=None, config=None):
     row.update(title=row.get('headline') or row.get('event_type') or row.get('kind'),
                scheduled_at=row.get('event_at'), paper_action='INFORMATIONAL',
                entry_blocked=False, material=False)
+    if row.get('status') == 'informational' and not row.get('published_at'):
+        row['risk_reason'] = 'Original publication time is unconfirmed; an update timestamp alone does not trigger trading action'
     if row.get('date_precision') == 'date' and row.get('event_at'):
         try:
             row['scheduled_at'] = str(row.get('event_date') or (row.get('metadata') or {}).get('event_date')

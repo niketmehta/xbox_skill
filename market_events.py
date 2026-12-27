@@ -35,7 +35,7 @@ _OFFICIAL = {'sec': {'www.sec.gov', 'data.sec.gov'},
              'fed': {'www.federalreserve.gov', 'federalreserve.gov'},
              'bls': {'www.bls.gov', 'bls.gov'},
              'issuer_ir': {'nvidianews.nvidia.com', 'www.apple.com'}}
-ISSUER_FEEDS = {'NVDA': 'https://nvidianews.nvidia.com/releases.xml',
+ISSUER_FEEDS = {'NVDA': 'https://nvidianews.nvidia.com/cats/press_release.xml',
                 'AAPL': 'https://www.apple.com/newsroom/rss-feed.rss'}
 ALPACA_NEWS = 'https://data.alpaca.markets/v1beta1/news'
 SEC_TICKERS = 'https://www.sec.gov/files/company_tickers.json'
@@ -175,16 +175,20 @@ class MarketEventStore:
         if fetched > now:
             raise ValueError('Event retrieval timestamp is in the future')
         published = _stamp(raw['published_at']) if raw.get('published_at') else None
-        updated = _stamp(raw.get('updated_at') or published) if published else None
-        if published and (published > now or updated > now or updated < published):
+        updated_value = raw.get('updated_at') or published
+        updated = _stamp(updated_value) if updated_value else None
+        status = raw.get('status', 'scheduled' if category == 'calendar' else 'published')
+        if (published and published > now or updated and updated > now
+                or published and updated and updated < published):
             raise ValueError('Publication/update timestamp is invalid or future-dated')
-        if category == 'news' and published is None:
+        informational = (source == 'issuer_ir' and raw.get('verification') == 'official'
+                         and status == 'informational' and updated is not None)
+        if category == 'news' and published is None and not informational:
             raise ValueError('Published events need a publication timestamp')
         kind = _text(raw.get('event_type') or raw.get('kind') or 'company_news', 60)
         if not re.fullmatch(r'[a-z][a-z0-9_]{0,59}', kind):
             raise ValueError('Invalid event type')
-        status = raw.get('status', 'scheduled' if category == 'calendar' else 'published')
-        allowed = {'scheduled', 'unknown', 'cancelled'} if category == 'calendar' else {'published', 'retracted'}
+        allowed = {'scheduled', 'unknown', 'cancelled'} if category == 'calendar' else {'published', 'retracted', 'informational'}
         if status not in allowed:
             raise ValueError('Invalid event status')
         event_at = _stamp(raw['event_at']) if raw.get('event_at') else None
@@ -219,7 +223,8 @@ class MarketEventStore:
                     updated_at=updated.isoformat() if updated else None,
                     event_at=event_at.isoformat() if event_at else None,
                     fetched_at=fetched.isoformat(), verification=verification, status=status,
-                    date_precision=precision, time_precision='date' if precision == 'date' else 'instant',
+                    date_precision=precision, time_precision=('unknown' if category == 'news' and published is None else
+                                                             'date' if precision == 'date' else 'instant'),
                     event_date=event_date,
                     reason=_text(raw.get('reason'), 240), metadata=metadata)
 
@@ -251,6 +256,11 @@ class MarketEventStore:
                     # revised headline, making old news appear newly published.
                     if old.get('published_at') and row.get('published_at'):
                         row['published_at'] = min(old['published_at'], row['published_at'])
+                    elif old.get('published_at') and not row.get('published_at'):
+                        row['published_at'] = old['published_at']
+                        row['time_precision'] = old.get('time_precision', 'instant')
+                        if row['status'] == 'informational':
+                            row['status'] = old['status']
                     conn.execute('UPDATE market_events SET source_id=?,source_url=?,published_at=?,event_at=?,'
                                  'fetched_at=?,data_json=?,event_type=? WHERE id=?',
                                  (row['source_id'], row['source_url'], row['published_at'], row['event_at'],
@@ -378,7 +388,8 @@ class MarketEventStore:
             conn.execute('BEGIN IMMEDIATE')
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             tasks = [
-                ('news', 'market_events', "category='news' AND published_at<?", (cut14,)),
+                ('news', 'market_events', "category='news' AND (published_at<? OR "
+                 '(published_at IS NULL AND fetched_at<?))', (cut14, cut14)),
                 ('calendar', 'market_events', "category='calendar' AND "
                  '((event_at IS NOT NULL AND event_at<?) OR (event_at IS NULL AND fetched_at<?))', (cut30, cut7)),
                 ('cache', 'market_event_cache', 'updated_at<?', (cut30,)),
@@ -642,13 +653,24 @@ class MarketEventProvider:
                                      symbols=[symbol], event_type='company_announcement', headline=headline,
                                      summary=summary, published_at=published, updated_at=updated,
                                      fetched_at=self._now(), verification='official',
-                                     metadata={'publisher_symbol': symbol, 'direct_issuer_feed': True}))
-                covered.append(symbol)
+                                     status='published' if published else 'informational',
+                                     reason='' if published else 'Original publication time is unavailable; update time is not a new publication; informational only',
+                                     metadata={'publisher_symbol': symbol, 'direct_issuer_feed': True,
+                                               'publication_time_known': bool(published),
+                                               'publication_time_confirmed': bool(published),
+                                               'original_time_unknown': not bool(published)}))
             except (_SourceFailure, ET.ParseError):
                 failures += 1
         count, rejected = self._ingest(store, rows)
-        self._state(store, 'issuer_ir', 'unavailable' if not covered else 'partial' if failures or rejected or len(covered) < len(symbols) else 'available',
-                    'Direct free issuer feeds cover AAPL/NVDA only; other company announcements rely on filings and reported news',
+        for row in rows:
+            if row.get('published_at'):
+                try:
+                    normalized = store._normalize(row, 'news')
+                    covered.extend(symbol for symbol in normalized['symbols'] if symbol not in covered)
+                except (ValueError, TypeError, OverflowError):
+                    pass
+        self._state(store, 'issuer_ir', 'unavailable' if not count else 'partial' if failures or rejected or len(covered) < len(symbols) else 'available',
+                    'Direct feeds cover AAPL/NVDA only. Update-only items are informational: original publication time is UNKNOWN and cannot trigger news-based actions',
                     covered_symbols=covered, uncovered_symbols=[symbol for symbol in symbols if symbol not in covered],
                     items=count, rejected=rejected, interval_seconds=300)
 

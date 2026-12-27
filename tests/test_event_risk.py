@@ -237,6 +237,30 @@ class EventRiskTests(unittest.TestCase):
         self.now = NOW+timedelta(hours=3)
         self.assertEqual(self.service.scan({'trading': ['ABC']})['delivered'], 0)
 
+    def test_held_sell_reviews_precede_wait_backlog_and_message_size_is_bounded(self):
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            for key, body in [('old:WAIT', 'WAIT '+('x'*1495)),
+                              ('first:SELL REVIEW', 'SELL REVIEW FIRST '+('x'*1185)),
+                              ('second:SELL REVIEW', 'SELL REVIEW SECOND '+('x'*1185))]:
+                conn.execute('INSERT INTO event_risk_outbox(event_key,body,created_at,expires_at) VALUES(?,?,?,?)',
+                             (key, body, (NOW-timedelta(minutes=1)).isoformat(), (NOW+timedelta(hours=1)).isoformat()))
+        self.assertEqual(self.service._deliver(NOW), 1)
+        message = self.notifications.send_openclaw_whatsapp.call_args.args[0]
+        self.assertTrue(message.startswith('SELL REVIEW'))
+        self.assertLessEqual(len(message), 2400)
+        with closing(sqlite3.connect(self.path)) as conn:
+            self.assertIsNone(conn.execute("SELECT delivered_at FROM event_risk_outbox WHERE event_key='old:WAIT'").fetchone()[0])
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM event_risk_outbox WHERE lease_owner IS NOT NULL').fetchone()[0], 0)
+
+    def test_update_only_issuer_item_is_information_without_a_new_trading_pause(self):
+        item = news(source='issuer_ir', status='informational', published_at=None, updated_at=NOW.isoformat())
+        self.store.news = [item]
+        self.assertTrue(self.service.entry_check('ABC', 'trading')['eligible'])
+        shown = format_event_row(item, NOW)
+        self.assertEqual(shown['paper_action'], 'INFORMATIONAL')
+        self.assertFalse(shown['entry_blocked'])
+        self.assertIn('publication time is unconfirmed', shown['risk_reason'])
+
     def test_watchlist_articles_do_not_spam_but_upcoming_calendar_can_send_wait(self):
         self.store.news = [news()]
         self.assertEqual(self.service.scan({}, ['ABC'])['queued'], 0)
