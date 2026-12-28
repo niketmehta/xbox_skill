@@ -25,6 +25,8 @@ MANIFEST
 
 # Environment variables
 .env
+# Private deployment snapshots can contain credentials and portfolio records.
+deployment_backups/
 .venv
 env/
 venv/
