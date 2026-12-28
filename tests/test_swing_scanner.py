@@ -154,12 +154,122 @@ class SwingScannerTests(unittest.TestCase):
     def test_snapshots_are_deduplicated_and_ranked_with_entry_limit_only(self):
         self._run(picks=[self._pick("ABC", council_score=50)], snapshot=[
             self._pick("ABC", council_score=95), self._pick("XYZ", council_score=90),
-            self._pick("LOW", confidence=59), self._pick("NO", actionable=False)])
+            self._pick("LOW", confidence=29.99), self._pick("NO", actionable=False)])
         self.agent.config.SWING_CAMPAIGN_CANDIDATE_LIMIT = 1
         picks = self.scanner._latest_candidates(self.now)
         self.assertEqual(len(picks), 1)
         self.assertEqual(picks[0]["symbol"], "ABC")
         self.assertEqual(picks[0]["council_score"], 95)
+        self.assertEqual(self.scanner.last_scan['research_filter']['research_buy_count'], 4)
+        self.assertEqual(self.scanner.last_scan['research_filter']['eligible_buy_count'], 2)
+        self.assertEqual(self.scanner.last_scan['research_filter']['below_floor_count'], 1)
+
+    def test_shared_confidence_floor_boundaries_preserve_nonactionable_vetoes(self):
+        for floor in (30, 40, 65):
+            with self.subTest(floor=floor):
+                if floor != 30:
+                    self.agent.config.TOP_RECOMMENDATIONS_MIN_CONFIDENCE = floor
+                with closing(sqlite3.connect(self.db)) as conn, conn:
+                    conn.execute('DELETE FROM recommendation_runs')
+                self.scanner.last_scan = {}
+                boundary = self._pick('BOUNDARY', confidence=floor)
+                self._run(picks=[boundary, self._pick('LOW', confidence=floor - .01),
+                                 self._pick('VETO', confidence=100, actionable=False)], snapshot=[boundary])
+                picks = self.scanner._latest_candidates(self.now)
+                self.assertEqual([pick['symbol'] for pick in picks], ['BOUNDARY'])
+                evidence = self.scanner.last_scan['research_filter']
+                self.assertEqual(evidence['confidence_floor'], floor)
+                self.assertEqual(evidence['research_buy_count'], 3)
+                self.assertEqual(evidence['actionable_buy_count'], 2)
+                self.assertEqual(evidence['below_floor_count'], 1)
+                self.assertEqual(evidence['highest_buy_confidence'], 100)
+                self.assertIn('not actionable', evidence['rejections']['VETO'])
+
+    def test_custom_floor_below_sixty_reaches_existing_entry_checks(self):
+        self.agent.config.TOP_RECOMMENDATIONS_MIN_CONFIDENCE = 40
+        self._run(picks=[self._pick(confidence=40)])
+        self.scanner.scan(self.now)
+        self.assertEqual([entry['symbol'] for entry in self._scan_arguments()[0]], ['ABC'])
+
+    def test_nonfinite_or_invalid_research_confidence_never_qualifies(self):
+        self.agent.config.TOP_RECOMMENDATIONS_MIN_CONFIDENCE = 0
+        invalid = [float('nan'), float('inf'), float('-inf'), None, True, False, 'bad', -1, 101]
+        self._run(picks=[self._pick('BAD' + str(index), confidence=value)
+                         for index, value in enumerate(invalid)])
+        self.scanner.scan(self.now)
+        self.assertEqual(self._scan_arguments()[0], [])
+        evidence = self.scanner.last_scan['research_filter']
+        self.assertEqual(evidence['invalid_confidence_count'], len(invalid))
+        self.assertIsNone(evidence['highest_buy_confidence'])
+        self.assertEqual(self.scanner.last_scan['status'], 'research_filtered')
+        json.dumps(self.scanner.last_scan, allow_nan=False)
+
+    def test_engine_invalid_confidence_flag_is_not_classified_as_a_low_valid_score(self):
+        self._run(picks=[self._pick('INVALID', confidence=0, confidence_valid=False, actionable=False)])
+        self.scanner.scan(self.now)
+        self.assertEqual(self._scan_arguments()[0], [])
+        evidence = self.scanner.last_scan['research_filter']
+        self.assertEqual(evidence['research_buy_count'], 1)
+        self.assertEqual(evidence['actionable_buy_count'], 0)
+        self.assertEqual(evidence['invalid_confidence_count'], 1)
+        self.assertEqual(evidence['below_floor_count'], 0)
+        self.assertIsNone(evidence['highest_buy_confidence'])
+        self.assertIn('invalid', evidence['rejections']['INVALID'])
+        self.assertEqual(self.scanner.last_scan['status'], 'research_filtered')
+
+    def test_all_below_floor_is_distinct_from_missing_research_and_protects_held_positions(self):
+        self.agent.config.TOP_RECOMMENDATIONS_MIN_CONFIDENCE = 40
+        self.campaign.status.return_value = {'positions': [{'symbol': 'HELD'}]}
+        self._run(picks=[self._pick('LOW', confidence=29.99),
+                         self._pick('VETO', confidence=20, actionable=False)])
+        self.scanner.scan(self.now)
+        entries, observations, _ = self._scan_arguments()
+        self.assertEqual(entries, [])
+        self.assertIn('HELD', observations)
+        self.assertEqual(self.scanner.last_scan['status'], 'confidence_filtered')
+        self.assertIn('2 BUY idea(s)', self.scanner.last_scan['reason'])
+        self.assertIn('40/100', self.scanner.last_scan['reason'])
+        self.assertIn('29.99/100', self.scanner.last_scan['reason'])
+
+    def test_present_empty_or_vetoed_latest_run_does_not_fall_back_to_earlier_research(self):
+        for snapshot in ([], [self._pick('VETO', confidence=75, actionable=False)]):
+            with self.subTest(snapshot=snapshot):
+                with closing(sqlite3.connect(self.db)) as conn, conn:
+                    conn.execute('DELETE FROM recommendation_runs')
+                self._run('2027-01-04T15:30:00Z', [self._pick('EARLIER')])
+                self._run('2027-01-04T15:45:00Z', [], snapshot=snapshot)
+                self.scanner.scan(self.now)
+                self.assertEqual(self._scan_arguments()[0], [])
+                self.assertEqual(self.scanner.last_scan['status'], 'research_filtered')
+                evidence = self.scanner.last_scan['research_filter']
+                self.assertTrue(evidence['run_present'])
+                self.assertEqual(evidence['generated_at'], '2027-01-04T15:45:00+00:00')
+                self.assertEqual(evidence['actionable_buy_count'], 0)
+                if snapshot:
+                    self.assertIn('not actionable', evidence['rejections']['VETO'])
+
+    def test_absent_prior_and_future_runs_are_missing_current_research(self):
+        self._run('2027-01-01T15:30:00Z', [self._pick('PRIOR')])
+        self._run('2027-01-04T16:01:00Z', [self._pick('FUTURE')])
+        self.scanner.scan(self.now)
+        self.assertEqual(self.scanner.last_scan['status'], 'no_research')
+        evidence = self.scanner.last_scan['research_filter']
+        self.assertFalse(evidence['run_present'])
+        self.assertIsNone(evidence['generated_at'])
+        self.assertEqual(evidence['research_buy_count'], 0)
+
+    def test_invalid_configured_floor_blocks_entries_but_keeps_held_price_checks(self):
+        self._run()
+        self.campaign.status.return_value = {'positions': [{'symbol': 'HELD'}]}
+        for value in (float('nan'), float('inf'), True, -1, 101, 'invalid'):
+            with self.subTest(value=value):
+                self.agent.config.TOP_RECOMMENDATIONS_MIN_CONFIDENCE = value
+                self.scanner.scan(self.now)
+                entries, observations, _ = self._scan_arguments()
+                self.assertEqual(entries, [])
+                self.assertIn('HELD', observations)
+                self.assertEqual(self.scanner.last_scan['status'], 'data_unavailable')
+                json.dumps(self.scanner.last_scan, allow_nan=False)
 
     def test_under_200_daily_bars_and_underperforming_or_illiquid_stocks_rejected(self):
         self._run()

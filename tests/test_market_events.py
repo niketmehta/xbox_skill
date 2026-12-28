@@ -383,12 +383,15 @@ class MarketEventTests(unittest.TestCase):
                               symbols=['STK'+str(index)], event_type='earnings', verification='reported')
                 for index in range(5000)]
         self.store.upsert_calendar(rows+[self.calendar()])
-        original_loads = json.loads
-        with patch('market_events.json.loads', wraps=original_loads) as loads:
+        # Isolate instrumentation to this module; other worker threads may also
+        # decode JSON while the full suite runs.
+        with patch('market_events.json', wraps=json) as json_api:
+            loads = json_api.loads
             result = self.store.calendar(symbol='STK1234', limit=100)
             self.assertEqual(len(result), 2)  # its own earnings and the global macro release
             self.assertLessEqual(loads.call_count, 2)
-        with patch('market_events.json.loads', wraps=original_loads) as loads:
+        with patch('market_events.json', wraps=json) as json_api:
+            loads = json_api.loads
             reopened = MarketEventStore(self.path, self.clock)
             self.assertEqual(len(reopened.calendar(symbol='STK1234', kind='earnings')), 1)
             self.assertEqual(loads.call_count, 1)  # completed backfills are not repeated

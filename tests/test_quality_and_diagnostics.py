@@ -201,6 +201,41 @@ class DurableDecisionDiagnosticsTests(unittest.TestCase):
         self.assertIn('breakout or constructive pullback', trigger['entry_rejections']['ABC'])
         self.assertTrue(read_scan_health(self.book)['recent_rejections'])
 
+    def test_below_floor_research_is_saved_with_counts_scores_and_exact_rejections(self):
+        self.agent.config.TOP_RECOMMENDATIONS_MIN_CONFIDENCE = 40
+        payload = {'recommendations': [], 'candidate_snapshot': [
+            {'symbol': 'LOW', 'action': 'BUY', 'actionable': False, 'confidence': 29.99, 'council_score': 90},
+            {'symbol': 'OTHER', 'action': 'BUY', 'actionable': True, 'confidence': 25, 'council_score': 80}]}
+        with closing(sqlite3.connect(self.research)) as conn, conn:
+            conn.execute('UPDATE recommendation_runs SET payload_json=?', (json.dumps(payload),))
+        self.scanner.scan(self.now)
+        audit = read_scan_health(self.book)['latest_entry_scan']
+        self.assertEqual(audit['status'], 'confidence_filtered')
+        evidence = audit['research_filter']
+        self.assertTrue(evidence['run_present'])
+        self.assertEqual(evidence['generated_at'], '2027-01-04T15:30:00+00:00')
+        self.assertEqual((evidence['research_buy_count'], evidence['below_floor_count']), (2, 2))
+        self.assertEqual(evidence['confidence_floor'], 40)
+        self.assertEqual(evidence['highest_buy_confidence'], 29.99)
+        self.assertEqual(audit['paper_entries_recorded'], 0)
+        self.assertIn('40/100', audit['entry_rejections']['LOW'])
+        self.assertTrue(read_scan_health(self.book)['recent_rejections'])
+
+    def test_invalid_scores_remain_invalid_in_a_finite_durable_audit(self):
+        payload = {'recommendations': [
+            {'symbol': 'BAD', 'action': 'BUY', 'actionable': True,
+             'confidence': float('nan'), 'council_score': 90}]}
+        with closing(sqlite3.connect(self.research)) as conn, conn:
+            conn.execute('UPDATE recommendation_runs SET payload_json=?', (json.dumps(payload),))
+        self.scanner.scan(self.now)
+        audit = read_scan_health(self.book)['latest_entry_scan']
+        self.assertEqual(audit['status'], 'research_filtered')
+        evidence = audit['research_filter']
+        self.assertEqual(evidence['invalid_confidence_count'], 1)
+        self.assertIsNone(evidence['highest_buy_confidence'])
+        self.assertIn('invalid', audit['entry_rejections']['BAD'])
+        json.dumps(audit, allow_nan=False)
+
     def test_benchmark_data_failure_is_recorded_but_held_price_still_reaches_exit_checks(self):
         self.campaign.status.return_value = {'positions': [{'symbol': 'HELD'}]}
         self.provider.get_daily_data.side_effect = RuntimeError('daily data unavailable')

@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from config import Config
+from config import Config, recommendation_confidence_floor
 from council_memory import CouncilLearningMemory
 from trade_presentation import (
     RISK_REWARD_SCALE,
@@ -112,6 +112,11 @@ class TopRecommendationEngine:
             "universe": universe,
             "candidate_count": len(candidates),
             "actionable_count": len(actionable),
+            "confidence_policy": {
+                "minimum": recommendation_confidence_floor(self.config),
+                "scale": "0-100 signal strength",
+                "calibrated_probability": False,
+            },
             "council_agents": self.COUNCIL_AGENTS,
             "macro_context": next((analysis.get('macro_context') for analysis in analyses.values()
                                    if analysis.get('macro_context')), {}),
@@ -177,7 +182,9 @@ class TopRecommendationEngine:
         current_price = self._safe_float(analysis.get("current_price", 0))
         exit_price = self._safe_float(rec.get("take_profit", 0))
         stop_loss = self._safe_float(rec.get("stop_loss", 0))
-        confidence = self._safe_float(rec.get("confidence", 0))
+        raw_confidence = rec.get("confidence")
+        confidence_valid = self._valid_confidence(raw_confidence)
+        confidence = self._safe_float(raw_confidence) if confidence_valid else 0.0
         position_size = self._safe_float(rec.get("position_size", 0))
         action = str(rec.get("action", "HOLD")).upper()
         risk_reward = self._risk_reward(current_price, stop_loss, exit_price)
@@ -208,7 +215,8 @@ class TopRecommendationEngine:
             and exit_price > current_price
             and stop_loss < current_price
             and risk_reward >= 1.15
-            and confidence >= self.config.TOP_RECOMMENDATIONS_MIN_CONFIDENCE
+            and confidence >= recommendation_confidence_floor(self.config)
+            and confidence_valid
             and not already_held
             and not council.get("hard_reject", False)
             and not history.get("cooldown", False)
@@ -246,6 +254,12 @@ class TopRecommendationEngine:
             "exit_price": exit_price,
             "stop_loss": stop_loss,
             "confidence": confidence,
+            "confidence_valid": confidence_valid,
+            "confidence_policy": {
+                "minimum": recommendation_confidence_floor(self.config),
+                "scale": "0-100 signal strength",
+                "calibrated_probability": False,
+            },
             "council_score": council_score,
             "risk_reward": risk_reward,
             "risk_reward_score": reward_risk_score(risk_reward),
@@ -397,7 +411,9 @@ class TopRecommendationEngine:
         current_price = self._safe_float(analysis.get("current_price", 0))
         exit_price = self._safe_float(rec.get("take_profit", 0))
         stop_loss = self._safe_float(rec.get("stop_loss", 0))
-        confidence = self._safe_float(rec.get("confidence", 0))
+        raw_confidence = rec.get("confidence")
+        confidence_valid = self._valid_confidence(raw_confidence)
+        confidence = self._safe_float(raw_confidence) if confidence_valid else 0.0
         objections = []
         hard_reject = False
 
@@ -421,10 +437,14 @@ class TopRecommendationEngine:
                 hard_reject = True
         if risk_reward < 1.15:
             objections.append(f"Risk/reward is thin ({risk_reward:.2f}x)")
-        if confidence < self.config.TOP_RECOMMENDATIONS_MIN_CONFIDENCE:
+        minimum = recommendation_confidence_floor(self.config)
+        if not confidence_valid:
+            objections.append("Signal strength is invalid")
+            hard_reject = True
+        elif confidence < minimum:
             objections.append(
-                f"Confidence below floor ({confidence:.1f}% < "
-                f"{self.config.TOP_RECOMMENDATIONS_MIN_CONFIDENCE:.1f}%)"
+                f"Signal strength below floor ({confidence:.1f}/100 < "
+                f"{minimum:g}/100)"
             )
         if risk.get("level") == "HIGH" and confidence < 35:
             objections.append("High risk with weak confidence")
@@ -562,6 +582,7 @@ class TopRecommendationEngine:
                     "actionable": candidate.get("actionable"),
                     "council_score": candidate.get("council_score"),
                     "confidence": candidate.get("confidence"),
+                    "confidence_valid": candidate.get("confidence_valid"),
                     "risk_reward": candidate.get("risk_reward"),
                     "risk_reward_score": candidate.get("risk_reward_score"),
                     "risk_reward_label": candidate.get("risk_reward_label"),
@@ -908,6 +929,16 @@ class TopRecommendationEngine:
         alerts.sort(key=lambda item: item.get("score", 0), reverse=True)
         return alerts[: self.config.INTRADAY_BREAKOUT_ALERT_LIMIT]
 
+    @staticmethod
+    def _valid_confidence(value) -> bool:
+        if value is None or isinstance(value, bool):
+            return False
+        try:
+            score = float(value)
+            return math.isfinite(score) and 0 <= score <= 100
+        except (TypeError, ValueError, OverflowError):
+            return False
+
     def _safe_float(self, value) -> float:
         try:
             if value is None:
@@ -944,7 +975,7 @@ def format_symbol_recommendation_message(result: Dict) -> str:
 
     lines = [
         f"COUNCIL {verdict}: {symbol} ({horizon})",
-        f"Price ${price:.2f} | confidence {confidence:.1f}%",
+        f"Price ${price:.2f} | Signal strength {confidence:.1f}/100",
     ]
     if model_action == "SELL":
         lines.append(
@@ -1020,7 +1051,8 @@ def format_top_recommendations_message(result: Dict) -> str:
     lines.extend(
         [
             f"Generated: {generated_at}",
-            "Mode: research signal; confirm before live orders.",
+            "Mode: research watchlist; no paper purchase recorded by this message.",
+            "Signal strength is a score out of 100, not a calibrated win probability.",
             "",
         ]
     )
@@ -1042,7 +1074,7 @@ def format_top_recommendations_message(result: Dict) -> str:
                     f"{item.get('symbol')}",
                     (
                         f"Price: ${item.get('current_price', 0):.2f} | "
-                        f"Conf: {item.get('confidence', 0):.1f}%"
+                        f"Signal strength: {item.get('confidence', 0):.1f}/100"
                     ),
                     (
                         f"Exit: ${item.get('exit_price', 0):.2f} | "
@@ -1065,12 +1097,12 @@ def format_top_recommendations_message(result: Dict) -> str:
                         f"{item.get('symbol')}: "
                         f"{item.get('change_percent', 0):+.2f}% "
                         f"@ ${item.get('current_price', 0):.2f} | "
-                        f"{model_action} {model_confidence:.1f}%"
+                        f"{model_action} | signal strength {model_confidence:.1f}/100"
                         f"{' - ' + reasons if reasons else ''}"
                     ),
                 ]
             )
         lines.append("")
 
-    lines.append("Reply in the app before placing live trades.")
+    lines.append("Paper fills are reported separately as PAPER BUY RECORDED. No broker orders.")
     return "\n".join(lines).strip()

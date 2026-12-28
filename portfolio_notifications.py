@@ -125,8 +125,9 @@ def format_trading_research_message(trading_status, research=None,
                                     research_error=False, as_of=None):
     """Render at most five council BUY research candidates, never paper fills.
 
-    Invalid directional price levels are omitted, including NaN/Inf. Reward/
-    risk is recalculated from displayed references using the shared 1-10 scale.
+    The recorded signal policy governs new results. Legacy runs retain their
+    references without inventing a minimum or a missing strength score.
+    Reward/risk is recalculated from displayed levels using the 1-10 scale.
     """
     lines = ['GENERAL TRADING | DAILY RESEARCH WATCHLIST']
     if isinstance(trading_status, dict) and not trading_status.get('error'):
@@ -141,8 +142,18 @@ def format_trading_research_message(trading_status, research=None,
     generated = as_of or (research.get('generated_at') if isinstance(research, dict) else None)
     if generated:
         lines.append('Research as of ' + _text(generated, 64))
-    lines.extend(['Research candidates, not executed paper buys.',
+    lines.extend(['RESEARCH WATCHLIST: ideas only; this message records no paper trade.',
                   'This watchlist belongs to the general trading book, separate from dividend income.'])
+    policy_present = isinstance(research, dict) and 'confidence_policy' in research
+    policy = research.get('confidence_policy') if policy_present else None
+    minimum = _number(policy.get('minimum')) if isinstance(policy, dict) else None
+    policy_valid = not policy_present or (minimum is not None and 0 <= minimum <= 100)
+    if policy_present and policy_valid:
+        lines.append(f'Shared minimum {minimum:g}/100 signal strength for this research run.')
+    elif policy_present:
+        lines.append('Shared signal-strength minimum is unavailable; research eligibility cannot be verified.')
+    else:
+        lines.append('Shared minimum not recorded in this saved research.')
 
     picks = research.get('recommendations') if isinstance(research, dict) else None
     unavailable = (research_error or not isinstance(picks, (list, tuple))
@@ -150,8 +161,10 @@ def format_trading_research_message(trading_status, research=None,
                        and _number(research.get('candidate_count')) == 0))
     if unavailable:
         lines.append('Research unavailable; no fresh candidates published. This does not mean no stocks qualified.')
+    elif not policy_valid:
+        lines.append('Research unavailable; the recorded signal-strength policy is missing or invalid.')
     else:
-        published, invalid, seen = 0, 0, set()
+        published, invalid, invalid_strength, seen = 0, 0, 0, set()
         for pick in picks:
             if not isinstance(pick, dict) or not pick.get('actionable') or str(pick.get('action', '')).upper() != 'BUY':
                 continue
@@ -159,6 +172,15 @@ def format_trading_research_message(trading_status, research=None,
             if not _SYMBOL.fullmatch(symbol) or symbol in seen:
                 continue
             seen.add(symbol)
+            raw_strength = pick.get('confidence')
+            strength = _number(raw_strength)
+            if strength is None or not 0 <= strength <= 100:
+                if policy_present or raw_strength is not None:
+                    invalid_strength += 1
+                    continue
+            elif minimum is not None and strength < minimum:
+                invalid_strength += 1
+                continue
             entry = _number(pick.get('buy_zone', pick.get('current_price')))
             stop = _number(pick.get('stop_loss'))
             target = _number(pick.get('exit_price', pick.get('target_price')))
@@ -173,6 +195,8 @@ def format_trading_research_message(trading_status, research=None,
             lines.extend([
                 '',
                 f"{symbol} | Reference {_money(entry)} | Stop {_money(stop)} | Target {_money(target)}",
+                'Signal strength ' + (f'{strength:g}/100' if strength is not None else 'unknown')
+                + (f' | shared minimum {minimum:g}/100' if minimum is not None else ' | shared minimum not recorded'),
                 f"R/R {presentation['risk_reward_score']}/10 | Target window: "
                 + presentation['target_timeframe']['label'] + ' from entry.',
             ])
@@ -181,13 +205,19 @@ def format_trading_research_message(trading_status, research=None,
                 break
         if not published:
             lines.append('No publishable research candidates; reference levels were incomplete.' if invalid else
+                         'No publishable research candidates meet the recorded signal-strength policy.' if invalid_strength else
                          'No qualifying council research candidates in this run.')
         elif invalid:
             lines.append(f'{invalid} candidate(s) omitted because reference levels were incomplete.')
+        if invalid_strength:
+            lines.append(f'{invalid_strength} candidate(s) omitted: signal strength missing, invalid or below the shared minimum.'
+                         if policy_present else
+                         f'{invalid_strength} candidate(s) omitted because the supplied signal strength was invalid.')
         if research.get('errors'):
             lines.append(f"Research coverage is partial; {len(research['errors'])} analysis error(s) recorded.")
     lines.extend(['', 'Fresh prices, entry triggers and risk limits must pass before an automatic simulated fill.',
-                  'Separate simulated BUY = recorded, then HOLD; simulated SELL = recorded exit.',
+                  'Recorded fills arrive separately: PAPER BUY RECORDED - HOLD / PAPER EXIT RECORDED.',
                   'No reply or broker confirmation required. No brokerage orders.',
+                  'Signal strength is a rule-based score, not a calibrated win probability.',
                   'R/R describes planned reward/risk, not probability of profit.'])
     return '\n'.join(lines)

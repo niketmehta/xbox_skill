@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 
 import pandas as pd
 
+from config import recommendation_confidence_floor
+
 
 class SwingCampaignScanner:
     """Read council research and market data; never submit orders or messages."""
@@ -36,7 +38,7 @@ class SwingCampaignScanner:
         try:
             number = float(value)
             return number if math.isfinite(number) else default
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return default
 
     def _daily(self, symbol, now):
@@ -118,6 +120,15 @@ class SwingCampaignScanner:
 
     def _latest_candidates(self, now):
         """Use one latest eligible same-day council run, never historical fills."""
+        floor = recommendation_confidence_floor(self.agent.config)
+        research_filter = {
+            'run_present': False, 'generated_at': None, 'confidence_floor': floor,
+            'research_buy_count': 0, 'actionable_buy_count': 0, 'eligible_buy_count': 0,
+            'below_floor_count': 0, 'invalid_confidence_count': 0,
+            'highest_buy_confidence': None, 'rejections': {},
+        }
+        if isinstance(self.last_scan, dict):
+            self.last_scan['research_filter'] = research_filter
         day = now.tz_convert("America/New_York").date()
         eligible_runs = []
         with closing(sqlite3.connect(self.agent.recommendation_engine.db_path)) as conn:
@@ -140,23 +151,62 @@ class SwingCampaignScanner:
         if not eligible_runs:
             return []
         generated, payload = max(eligible_runs, key=lambda item: item[0])
-        by_symbol = {}
-        picks = list(payload.get("recommendations") or []) + list(payload.get("candidate_snapshot") or [])
+        research_filter.update(run_present=True, generated_at=generated.isoformat())
+        by_symbol, research_buys = {}, {}
+        picks = [pick for key in ('recommendations', 'candidate_snapshot')
+                 for pick in (payload.get(key) if isinstance(payload.get(key), (list, tuple)) else [])]
         for pick in picks:
             if not isinstance(pick, dict):
                 continue
             symbol = str(pick.get("symbol") or "").strip().upper()
-            if (not symbol or not pick.get("actionable")
-                    or str(pick.get("action") or "").upper() != "BUY"
-                    or self._number(pick.get("confidence")) < 60):
+            if not symbol or str(pick.get("action") or "").upper() != "BUY":
                 continue
-            candidate = {**pick, "symbol": symbol, "generated_at": generated.isoformat()}
-            if (symbol not in by_symbol or self._number(candidate.get("council_score"))
-                    > self._number(by_symbol[symbol].get("council_score"))):
-                by_symbol[symbol] = candidate
+            research_buys.setdefault(symbol, []).append(pick)
+        research_filter['research_buy_count'] = len(research_buys)
+        for symbol, versions in research_buys.items():
+            scored, eligible = [], []
+            for pick in versions:
+                value = pick.get('confidence')
+                if pick.get('confidence_valid') is False:
+                    continue
+                score = self._number(value, default=None) if not isinstance(value, bool) else None
+                if score is None or not 0 <= score <= 100:
+                    continue
+                scored.append(score)
+                if pick.get('actionable') and score >= floor:
+                    eligible.append({**pick, 'symbol': symbol, 'confidence': score,
+                                     'generated_at': generated.isoformat()})
+            actionable = any(pick.get('actionable') for pick in versions)
+            research_filter['actionable_buy_count'] += int(actionable)
+            invalid = len(scored) != len(versions)
+            research_filter['invalid_confidence_count'] += int(invalid)
+            if scored:
+                highest = research_filter['highest_buy_confidence']
+                research_filter['highest_buy_confidence'] = max(scored + ([highest] if highest is not None else []))
+            below_floor = bool(scored) and not invalid and max(scored) < floor
+            research_filter['below_floor_count'] += int(below_floor)
+            if eligible:
+                by_symbol[symbol] = max(eligible, key=lambda pick: self._number(pick.get('council_score')))
+                continue
+            reasons = []
+            if below_floor:
+                reasons.append(f'Signal confidence score {max(scored):g}/100 is below the common floor {floor:g}/100')
+            if invalid:
+                reasons.append('Research confidence score is missing or invalid; a finite score from 0 to 100 is required')
+            if not actionable:
+                reasons.append('Research idea was not actionable; existing research vetoes remain in force')
+            if not reasons:
+                reasons.append('No actionable research version meets the common confidence floor')
+            reason = '; '.join(reasons)
+            research_filter['rejections'][symbol] = reason
+            if isinstance(self.last_scan, dict):
+                self.last_scan.setdefault('entry_rejections', {})[symbol] = reason
+        research_filter['eligible_buy_count'] = len(by_symbol)
         limit = max(0, int(getattr(self.agent.config, "SWING_CAMPAIGN_CANDIDATE_LIMIT", 30)))
-        return sorted(by_symbol.values(), key=lambda pick: self._number(pick.get("council_score")),
-                      reverse=True)[:limit]
+        selected = sorted(by_symbol.values(), key=lambda pick: self._number(pick.get("council_score")),
+                          reverse=True)[:limit]
+        research_filter.update(candidate_limit=limit, selected_buy_count=len(selected))
+        return selected
 
     def _entry(self, pick, daily, benchmark, observation, previous_price):
         last = daily.iloc[-1]
@@ -272,7 +322,21 @@ class SwingCampaignScanner:
                 if not regime_ok:
                     self.last_scan.update(status='no_entry', reason='SPY is below its 200-session average; new entries paused')
                 elif not picks:
-                    self.last_scan.update(status='no_research', reason='No eligible same-session council research candidates')
+                    research_filter = self.last_scan.get('research_filter') or {}
+                    if not research_filter.get('run_present'):
+                        self.last_scan.update(status='no_research', reason='No same-session council research run is available')
+                    elif (research_filter['research_buy_count'] > 0
+                          and research_filter['below_floor_count'] == research_filter['research_buy_count']):
+                        self.last_scan.update(status='confidence_filtered', reason=(
+                            f"Same-session research contains {research_filter['research_buy_count']} BUY idea(s), "
+                            f"all below the common confidence score floor {research_filter['confidence_floor']:g}/100; "
+                            f"highest score {research_filter['highest_buy_confidence']:g}/100. "
+                            'Other research vetoes may also apply.'))
+                    else:
+                        self.last_scan.update(status='research_filtered', reason=(
+                            'Same-session research is available, but no actionable BUY candidates passed '
+                            f"the common confidence score floor {research_filter['confidence_floor']:g}/100 "
+                            'and existing research checks or candidate limit.'))
             except Exception as exc:
                 self.last_scan["benchmark"] = str(exc)
                 self.last_scan['benchmark_status'] = 'unavailable'

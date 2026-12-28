@@ -19,7 +19,11 @@ def income(**changes):
 
 def candidate(symbol='AAPL', **changes):
     return {'symbol': symbol, 'action': 'BUY', 'actionable': True, 'buy_zone': 100,
-            'stop_loss': 95, 'exit_price': 112.5, 'horizon': 'WEEK', **changes}
+            'stop_loss': 95, 'exit_price': 112.5, 'horizon': 'WEEK', 'confidence': 70, **changes}
+
+
+def signal_policy(minimum=30):
+    return {'minimum': minimum, 'scale': '0-100 signal strength', 'calibrated_probability': False}
 
 
 class PortfolioSnapshotTests(unittest.TestCase):
@@ -98,17 +102,81 @@ class PortfolioSnapshotTests(unittest.TestCase):
 class TradingResearchMessageTests(unittest.TestCase):
     def test_research_references_and_planning_window_are_not_fills(self):
         # A stored score cannot override the score implied by displayed levels.
-        research = {'generated_at': '2026-12-28T13:40:00Z', 'recommendations': [candidate(risk_reward_score=10)]}
+        research = {'generated_at': '2026-12-28T13:40:00Z', 'recommendations': [candidate(risk_reward_score=10)],
+                    'confidence_policy': signal_policy()}
         message = format_trading_research_message(trading(), research)
         self.assertIn('GENERAL TRADING | DAILY RESEARCH WATCHLIST', message)
         self.assertIn('Initial $25,000.00 | Cash $25,000.00', message)
-        self.assertIn('Research candidates, not executed paper buys', message)
+        self.assertIn('RESEARCH WATCHLIST: ideas only; this message records no paper trade.', message)
         self.assertIn('AAPL | Reference $100.00 | Stop $95.00 | Target $112.50', message)
         self.assertIn('R/R 5/10', message)
         self.assertIn('3-10 trading sessions (planning estimate) from entry', message)
         self.assertIn('Fresh prices, entry triggers and risk limits must pass', message)
-        self.assertIn('Separate simulated BUY = recorded, then HOLD; simulated SELL = recorded exit.', message)
+        self.assertIn('Recorded fills arrive separately: PAPER BUY RECORDED - HOLD / PAPER EXIT RECORDED.', message)
         self.assertIn('No reply or broker confirmation required', message)
+        self.assertIn('Signal strength 70/100 | shared minimum 30/100', message)
+        self.assertIn('not a calibrated win probability', message)
+        self.assertNotIn('70%', message)
+        self.assertNotIn('confidence', message.lower())
+
+    def test_recorded_shared_minimum_filters_scores_and_includes_exact_threshold(self):
+        research = {'confidence_policy': signal_policy(30), 'recommendations': [
+            candidate('LOW', confidence=29.9), candidate('EDGE', confidence=30),
+            candidate('HIGH', confidence=85)]}
+        message = format_trading_research_message(trading(), research)
+        self.assertNotIn('LOW | Reference', message)
+        self.assertIn('EDGE | Reference', message)
+        self.assertIn('Signal strength 30/100 | shared minimum 30/100', message)
+        self.assertIn('HIGH | Reference', message)
+        self.assertIn('1 candidate(s) omitted: signal strength', message)
+
+    def test_policy_uses_saved_floor_instead_of_inventing_a_current_default(self):
+        message = format_trading_research_message(trading(), {
+            'confidence_policy': signal_policy(45.5),
+            'recommendations': [candidate('LOW', confidence=45.4), candidate('EDGE', confidence=45.5)]})
+        self.assertNotIn('LOW | Reference', message)
+        self.assertIn('Signal strength 45.5/100 | shared minimum 45.5/100', message)
+
+    def test_new_policy_requires_finite_in_range_strength_without_boolean_coercion(self):
+        for strength in (None, float('nan'), float('inf'), -1, 101, True, 'unknown'):
+            with self.subTest(strength=strength):
+                message = format_trading_research_message(trading(), {
+                    'confidence_policy': signal_policy(), 'recommendations': [candidate(confidence=strength)]})
+                self.assertNotIn('AAPL | Reference', message)
+                self.assertIn('signal strength missing, invalid or below', message)
+                self.assertNotIn('nan/100', message)
+                self.assertNotIn('inf/100', message)
+
+    def test_invalid_recorded_minimum_is_reported_without_publishing_unverified_rows(self):
+        for policy in (None, {}, signal_policy(None), signal_policy(True), signal_policy(float('nan')),
+                       signal_policy(float('inf')), signal_policy(-1), signal_policy(101)):
+            with self.subTest(policy=policy):
+                message = format_trading_research_message(trading(), {
+                    'confidence_policy': policy, 'recommendations': [candidate()]})
+                self.assertNotIn('AAPL | Reference', message)
+                self.assertIn('recorded signal-strength policy is missing or invalid', message)
+                self.assertNotIn('minimum 30/100', message)
+
+    def test_legacy_research_remains_readable_without_assuming_a_shared_minimum_or_score(self):
+        missing = candidate('OLD')
+        del missing['confidence']
+        message = format_trading_research_message(trading(), {
+            'recommendations': [missing, candidate('LOW', confidence=20)]})
+        self.assertIn('OLD | Reference', message)
+        self.assertIn('Signal strength unknown | shared minimum not recorded', message)
+        self.assertIn('LOW | Reference', message)
+        self.assertIn('Signal strength 20/100 | shared minimum not recorded', message)
+        self.assertNotIn('minimum 30/100', message)
+
+    def test_status_accounting_and_saved_diagnostic_reason_remain_visible(self):
+        status = trading(cash=23000, equity=25050, positions=[{'symbol': 'HELD'}],
+                         action_summary={'action': 'WAIT', 'reason': 'Observed price did not reach the entry trigger.'})
+        before = deepcopy(status)
+        message = format_portfolio_snapshot(status, income())
+        self.assertIn('Cash $23,000.00 | Equity $25,050.00', message)
+        self.assertIn('Open positions: 1', message)
+        self.assertIn('Action: WAIT - Observed price did not reach the entry trigger.', message)
+        self.assertEqual(status, before)
 
     def test_at_most_five_unique_eligible_buy_candidates(self):
         picks = [candidate(action='SELL'), candidate(actionable=False), candidate('AAPL'), candidate('AAPL')]

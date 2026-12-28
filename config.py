@@ -1,7 +1,29 @@
 import os
+import math
 from dotenv import load_dotenv
 
-load_dotenv()
+# A portable profile must never discover another installation's .env file.
+_explicit_env_file = os.environ.get('TRADING_ENV_FILE')
+if _explicit_env_file:
+    load_dotenv(dotenv_path=_explicit_env_file)
+else:
+    load_dotenv()
+
+DEFAULT_RECOMMENDATION_CONFIDENCE_FLOOR = 30.0
+
+
+def recommendation_confidence_floor(config):
+    """Shared research/entry signal-strength floor; not a win probability."""
+    raw = getattr(config, 'TOP_RECOMMENDATIONS_MIN_CONFIDENCE',
+                  DEFAULT_RECOMMENDATION_CONFIDENCE_FLOOR)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError('Signal-strength minimum must be a finite number from 0 to 100') from None
+    if isinstance(raw, bool) or not math.isfinite(value) or not 0 <= value <= 100:
+        raise ValueError('Signal-strength minimum must be a finite number from 0 to 100')
+    return value
+
 
 class Config:
     # API Keys (set these in .env file)
@@ -138,7 +160,10 @@ class Config:
     TOP_RECOMMENDATIONS_HORIZON = os.getenv('TOP_RECOMMENDATIONS_HORIZON', 'WEEK')
     TOP_RECOMMENDATIONS_UNIVERSE_SIZE = int(os.getenv('TOP_RECOMMENDATIONS_UNIVERSE_SIZE', 100))
     TOP_RECOMMENDATIONS_SMART_UNIVERSE = os.getenv('TOP_RECOMMENDATIONS_SMART_UNIVERSE', 'true').lower() == 'true'
-    TOP_RECOMMENDATIONS_MIN_CONFIDENCE = float(os.getenv('TOP_RECOMMENDATIONS_MIN_CONFIDENCE', 20.0))
+    # One provisional paper-trial floor for council research and funded entries.
+    # This deterministic signal strength is not a calibrated probability.
+    TOP_RECOMMENDATIONS_MIN_CONFIDENCE = float(os.getenv(
+        'TOP_RECOMMENDATIONS_MIN_CONFIDENCE', DEFAULT_RECOMMENDATION_CONFIDENCE_FLOOR))
     TOP_RECOMMENDATIONS_HISTORY_LOOKBACK_DAYS = int(os.getenv('TOP_RECOMMENDATIONS_HISTORY_LOOKBACK_DAYS', 30))
     TOP_RECOMMENDATIONS_HISTORY_MIN_TRADES = int(os.getenv('TOP_RECOMMENDATIONS_HISTORY_MIN_TRADES', 2))
     TOP_RECOMMENDATIONS_MAX_PER_SECTOR = int(os.getenv('TOP_RECOMMENDATIONS_MAX_PER_SECTOR', 2))
