@@ -155,7 +155,7 @@ class SkillRuntimeTests(unittest.TestCase):
         interpreter.parent.mkdir(parents=True)
         interpreter.write_text('placeholder', encoding='utf-8')
         self.assertEqual(runtime._python(self.home), str(interpreter))
-        self.assertEqual(runtime._python(self.home, sys.executable), str(Path(sys.executable).resolve()))
+        self.assertEqual(runtime._python(self.home, sys.executable), str(Path(sys.executable).absolute()))
 
     def test_missing_calendar_requires_explicit_date_without_creating_state(self):
         with patch.object(runtime, '_json_child', side_effect=runtime.RuntimeErrorSafe('missing')):

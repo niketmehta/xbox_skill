@@ -1,12 +1,13 @@
 """Offline boundaries between live evidence, council voting and read-only APIs."""
 
 import logging
+import builtins
 import sqlite3
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
+from types import SimpleNamespace, FunctionType
 from unittest.mock import Mock, patch
 
 import app
@@ -173,13 +174,24 @@ class IndependentLearningWorkerTests(unittest.TestCase):
             config=SimpleNamespace(SWING_LEARNING_SCAN_SECONDS=300),
             run=Mock(side_effect=[RuntimeError('temporary database lock'),
                                   {'status': 'complete', 'closed_trade_count': 1}]))
-        with patch.object(daily_digest_runner.time, 'monotonic',
-                          side_effect=[100, 102, 400, 401]), \
-                patch('notifications.NotificationService') as notifications, \
-                patch.object(daily_digest_runner, 'TradingAgent') as agent, \
-                patch('data_provider.MarketDataProvider') as provider, \
-                self.assertLogs('daily_digest_runner', level='ERROR') as logs:
-            daily_digest_runner.run_swing_learning_worker(job, stop)
+        # Scope the clock and forbidden clients to this worker. Research threads
+        # from other integration tests must not alter these negative assertions.
+        notifications, agent, provider = Mock(), Mock(), Mock()
+        def worker_import(name, *args, **kwargs):
+            if name == 'notifications':
+                return SimpleNamespace(NotificationService=notifications)
+            if name == 'data_provider':
+                return SimpleNamespace(MarketDataProvider=provider)
+            return builtins.__import__(name, *args, **kwargs)
+        original = daily_digest_runner.run_swing_learning_worker
+        namespace = {**original.__globals__, 'TradingAgent': agent,
+                     'NotificationService': notifications, 'MarketDataProvider': provider,
+                     'time': SimpleNamespace(monotonic=Mock(side_effect=[100, 102, 400, 401])),
+                     '__builtins__': {**vars(builtins), '__import__': worker_import}}
+        worker = FunctionType(original.__code__, namespace, original.__name__,
+                              original.__defaults__, original.__closure__)
+        with self.assertLogs('daily_digest_runner', level='ERROR') as logs:
+            worker(job, stop)
         self.assertEqual(job.run.call_count, 2)
         self.assertEqual(stop.waits, [298, 299])
         self.assertIn('retry independently of message delivery', '\n'.join(logs.output))
