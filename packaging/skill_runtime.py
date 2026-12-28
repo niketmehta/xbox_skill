@@ -163,7 +163,9 @@ def _app_path(args, profile=None):
 def _python(home, explicit=None):
     if explicit:
         path = Path(explicit).expanduser()
-        found = str(path.resolve()) if path.is_file() else shutil.which(explicit)
+        # POSIX virtual environments use a symlinked executable. Resolving it
+        # selects the base interpreter and loses the environment's packages.
+        found = str(path.absolute()) if path.is_file() else shutil.which(explicit)
         if not found:
             raise RuntimeErrorSafe('Requested Python interpreter was not found')
         return found

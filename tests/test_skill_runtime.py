@@ -22,6 +22,16 @@ SPEC.loader.exec_module(runtime)
 
 
 class SkillRuntimeTests(unittest.TestCase):
+    def test_explicit_virtual_environment_python_preserves_its_symlink(self):
+        with TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            interpreter = Path(folder)/'managed-python'
+            try:
+                interpreter.symlink_to(sys.executable)
+            except (OSError, NotImplementedError):
+                self.skipTest('Creating interpreter symlinks is unavailable on this host')
+            self.assertEqual(runtime._python(Path(folder)/'home', str(interpreter)),
+                             str(interpreter.absolute()))
+
     def setUp(self):
         self.folder = TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.folder.cleanup)
