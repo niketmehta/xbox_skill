@@ -38,7 +38,7 @@ import sqlite3
 from urllib.parse import urlsplit
 
 from config import Config
-from dividend_portfolio import CANDIDATES, ISSUER_DOMAINS
+from dividend_portfolio import REVIEWED_CANDIDATES as CANDIDATES, ISSUER_DOMAINS
 
 
 UTC = timezone.utc
@@ -309,12 +309,66 @@ class DividendSafetyStore:
                 blocked.append('A recent dividend cut or suspension requires review; new entry blocked')
 
         base['status'] = 'BLOCKED' if blocked else 'UNKNOWN' if unknown else 'REVIEW' if concerns else 'PASS'
+        base['evidence_complete'] = not unknown
         base['eligible'] = base['status'] == 'PASS'
         base['review_required'] = not base['eligible']
         base['reasons'] = blocked + unknown + concerns
         if base['eligible']:
             base['reasons'] = ['Current supplied coverage, debt, dividend-history and valuation reviews pass the entry policy']
         return base
+
+    def rotation_comparison(self, from_symbol, to_symbol, now=None):
+        """Compare current, same-method evidence; unknown is never a weak holding.
+
+        These margins are provisional turnover controls, not return forecasts.
+        Income and transaction-cost tests are applied separately by the ledger.
+        """
+        old, new = self.evaluate(from_symbol, now), self.evaluate(to_symbol, now)
+        result = {'eligible': False, 'from_review_id': old.get('review_id'),
+                  'to_review_id': new.get('review_id'), 'from_status': old['status'],
+                  'to_review_recorded_at': new.get('recorded_at'),
+                  'to_status': new['status'], 'from_metrics': old['metrics'],
+                  'to_metrics': new['metrics'], 'reason': 'Current comparable financial evidence is required'}
+        if (not new['eligible'] or old['status'] not in {'PASS', 'BLOCKED'}
+                or not old.get('evidence_complete', False)):
+            return result
+        evidence, metrics = old['evidence'], old['metrics']
+        # BLOCKED takes precedence over UNKNOWN in the entry check. Explicitly
+        # demand every field and freshness measure before an automatic sale.
+        if (any(not fields.issubset(evidence.get(section, {})) for section, fields in _SECTION_FIELDS.items())
+                or not {'period_start', 'period_end', 'published_at', 'reviewed_at', 'source_url'}.issubset(evidence)
+                or metrics.get('financial_age_days', float('inf')) > self.policy['max_financial_age_days']
+                or metrics.get('review_age_days', float('inf')) > self.policy['max_review_age_days']
+                or metrics.get('valuation_age_days', float('inf')) > self.policy['max_review_age_days']
+                or not 365 <= metrics.get('dividend_history_days', 0) <= 400):
+            return result
+        history = evidence['dividend_history']
+        current = _stamp(now or datetime.now(UTC))
+        if ((current - _stamp(history['reviewed_at'])).total_seconds() / 86400 > self.policy['max_review_age_days']
+                or (current.date() - _day(history['lookback_end'])).days > self.policy['max_review_age_days']):
+            return result
+        newer = new['metrics']
+        if (metrics.get('coverage_method') != newer.get('coverage_method')
+                or metrics.get('debt_metric') != newer.get('debt_metric')
+                or not {'coverage_ratio', 'debt_value'}.issubset(metrics)):
+            return result
+        if old['status'] == 'BLOCKED':
+            if metrics['coverage_ratio'] >= 1 and not history['cut_or_suspension']:
+                return result
+            result.update(eligible=True, reason='Verified current payout deterioration replaced by passing income evidence',
+                          safety_exit=True)
+            return result
+        if any(evidence.get(key) != new['evidence'].get(key) for key in ('period_start', 'period_end')):
+            result['reason'] = 'Voluntary rotation needs coverage and debt from matching financial periods'
+            return result
+        gap = _number(getattr(self.config, 'DIVIDEND_ROTATION_MIN_COVERAGE_IMPROVEMENT', .25))
+        if gap < .25:
+            raise ValueError('Dividend rotation coverage improvement must be at least 0.25')
+        if (newer['coverage_ratio'] >= metrics['coverage_ratio'] + gap
+                and newer['debt_value'] <= metrics['debt_value']):
+            result.update(eligible=True, safety_exit=False,
+                          reason='Stronger verified payout coverage, no higher same-method leverage and approved valuation')
+        return result
 
     def allocation_check(self, symbol, positions, proposed_notional, equity):
         """Check combined REIT/BDC exposure; no order, rebalance or ledger write."""

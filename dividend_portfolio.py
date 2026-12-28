@@ -6,7 +6,7 @@ not guaranteed future receipts. Corporate actions require separate reconciliatio
 """
 
 from contextlib import contextmanager
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 import json
 import math
 from pathlib import Path
@@ -25,6 +25,10 @@ CANDIDATES = {
     'VZ': 'Telecom', 'XOM': 'Energy', 'DUK': 'Utilities',
     'JNJ': 'Health Care', 'PG': 'Consumer Staples', 'KO': 'Consumer Staples',
 }
+# Research alternatives do not receive an additional initial allocation. They
+# can replace a holding only after the same sourced entry checks pass.
+ROTATION_CANDIDATES = {'PEP': 'Consumer Staples', 'ABBV': 'Health Care'}
+REVIEWED_CANDIDATES = {**CANDIDATES, **ROTATION_CANDIDATES}
 TARGET_WEIGHTS = {
     'O': .10, 'ADC': .10, 'MAIN': .10, 'ARCC': .10, 'VZ': .10,
     'XOM': .10, 'DUK': .10, 'JNJ': .10, 'PG': .10, 'KO': .10,
@@ -37,6 +41,7 @@ ISSUER_DOMAINS = {
     'ARCC': 'arescapitalcorp.com', 'VZ': 'verizon.com', 'XOM': 'exxonmobil.com',
     'DUK': 'duke-energy.com', 'JNJ': 'jnj.com', 'PG': 'pginvestor.com',
     'KO': 'coca-colacompany.com',
+    'PEP': 'pepsico.com', 'ABBV': 'abbvie.com',
 }
 
 
@@ -63,7 +68,7 @@ def _stamp(value):
 
 
 class DividendPortfolio:
-    """Cash-funded, source-documented paper decisions; no automatic purchases."""
+    """Cash-funded, source-documented paper decisions; no brokerage execution."""
 
     def __init__(self, db_path='dividend_paper.db', config=None, clock=None):
         self.db_path = Path(db_path)
@@ -105,6 +110,11 @@ class DividendPortfolio:
                     payments_per_year INTEGER NOT NULL, declared_at TEXT NOT NULL,
                     source_url TEXT NOT NULL, tax_character TEXT NOT NULL,
                     PRIMARY KEY(symbol,declared_at));
+                CREATE TABLE IF NOT EXISTS dividend_rotations (
+                    rotation_id TEXT PRIMARY KEY, from_symbol TEXT NOT NULL,
+                    to_symbol TEXT NOT NULL, sell_trade_id INTEGER NOT NULL UNIQUE,
+                    buy_trade_id INTEGER NOT NULL UNIQUE, rotated_at TEXT NOT NULL,
+                    evidence_json TEXT NOT NULL);
             ''')
             columns = {row['name'] for row in conn.execute('PRAGMA table_info(dividend_declarations)')}
             if 'tax_character' not in columns:
@@ -138,7 +148,7 @@ class DividendPortfolio:
     @staticmethod
     def _symbol(symbol):
         value = str(symbol or '').strip().upper()
-        if value not in CANDIDATES:
+        if value not in REVIEWED_CANDIDATES:
             raise ValueError('Symbol is outside the reviewed dividend-stock candidate list')
         return value
 
@@ -176,58 +186,204 @@ class DividendPortfolio:
             raise ValueError('Quantity must be a positive whole number')
         quantity = int(number)
         price, observed = self._quote(price, observed_at, source, now)
-        value = quantity * price
-        fee = value * self.policy['cost_bps'] / 10000
         with self._connection() as conn:
             conn.execute('BEGIN IMMEDIATE')
             if proposal_id and conn.execute('SELECT 1 FROM dividend_trades WHERE proposal_id=?', (proposal_id,)).fetchone():
                 return self._status(conn, now)
-            self._advance(conn, now)
-            meta = dict(conn.execute('SELECT * FROM dividend_meta WHERE id=1').fetchone())
-            held = [dict(row) for row in conn.execute('SELECT * FROM dividend_positions')]
-            position = next((row for row in held if row['symbol'] == symbol), None)
-            if side == 'BUY':
-                if value + fee > meta['cash'] + 1e-8:
-                    raise ValueError('Insufficient cash including modeled costs')
-                old_basis = position['cost_basis'] if position else 0
-                current_exposure = max(old_basis, position['quantity'] * price) if position else 0
-                if current_exposure + value + fee > self.policy['capital'] * self.policy['max_position_pct'] + 1e-8:
-                    raise ValueError('Stock allocation exceeds 10% of initial capital')
-                sector = sum(max(row['cost_basis'], row['quantity'] * row['last_price'])
-                             for row in held if CANDIDATES[row['symbol']] == CANDIDATES[symbol])
-                if sector + value + fee > self.policy['capital'] * self.policy['max_sector_pct'] + 1e-8:
-                    raise ValueError('Sector allocation exceeds 25% of initial capital')
-                if CANDIDATES[symbol] in {'REIT', 'BDC'}:
-                    combined = sum(max(row['cost_basis'], row['quantity'] * row['last_price'])
-                                   for row in held if CANDIDATES[row['symbol']] in {'REIT', 'BDC'})
-                    cap = float(getattr(self.config, 'DIVIDEND_COMBINED_REIT_BDC_CAP_PCT', .40))
-                    if combined + value + fee > self.policy['capital'] * cap + 1e-8:
-                        raise ValueError('Combined REIT/BDC allocation exceeds its portfolio cap')
-                conn.execute('INSERT OR REPLACE INTO dividend_positions VALUES(?,?,?,?,?)',
-                             (symbol, quantity + (position['quantity'] if position else 0),
-                              old_basis + value + fee, price, observed.isoformat()))
-                conn.execute('UPDATE dividend_meta SET cash=cash-? WHERE id=1', (value + fee,))
+            return self._trade_in_connection(conn, side, symbol, quantity, price, observed, source, now, proposal_id)
+
+    def _trade_in_connection(self, conn, side, symbol, quantity, price, observed, source, now, proposal_id=None):
+        value = quantity * price
+        fee = value * self.policy['cost_bps'] / 10000
+        self._advance(conn, now)
+        meta = dict(conn.execute('SELECT * FROM dividend_meta WHERE id=1').fetchone())
+        held = [dict(row) for row in conn.execute('SELECT * FROM dividend_positions')]
+        position = next((row for row in held if row['symbol'] == symbol), None)
+        if side == 'BUY':
+            if value + fee > meta['cash'] + 1e-8:
+                raise ValueError('Insufficient cash including modeled costs')
+            old_basis = position['cost_basis'] if position else 0
+            current_exposure = max(old_basis, position['quantity'] * price) if position else 0
+            if current_exposure + value + fee > self.policy['capital'] * self.policy['max_position_pct'] + 1e-8:
+                raise ValueError('Stock allocation exceeds 10% of initial capital')
+            sector = sum(max(row['cost_basis'], row['quantity'] * row['last_price'])
+                         for row in held if REVIEWED_CANDIDATES[row['symbol']] == REVIEWED_CANDIDATES[symbol])
+            if sector + value + fee > self.policy['capital'] * self.policy['max_sector_pct'] + 1e-8:
+                raise ValueError('Sector allocation exceeds 25% of initial capital')
+            if REVIEWED_CANDIDATES[symbol] in {'REIT', 'BDC'}:
+                combined = sum(max(row['cost_basis'], row['quantity'] * row['last_price'])
+                               for row in held if REVIEWED_CANDIDATES[row['symbol']] in {'REIT', 'BDC'})
+                cap = float(getattr(self.config, 'DIVIDEND_COMBINED_REIT_BDC_CAP_PCT', .40))
+                if combined + value + fee > self.policy['capital'] * cap + 1e-8:
+                    raise ValueError('Combined REIT/BDC allocation exceeds its portfolio cap')
+            if not position and conn.execute("SELECT 1 FROM sqlite_master WHERE name='dividend_price_risk'").fetchone():
+                conn.execute('DELETE FROM dividend_price_risk WHERE symbol=?', (symbol,))
+            conn.execute('INSERT OR REPLACE INTO dividend_positions VALUES(?,?,?,?,?)',
+                         (symbol, quantity + (position['quantity'] if position else 0),
+                          old_basis + value + fee, price, observed.isoformat()))
+            conn.execute('UPDATE dividend_meta SET cash=cash-? WHERE id=1', (value + fee,))
+        else:
+            if not position or quantity > position['quantity']:
+                raise ValueError('Cannot sell more shares than are held')
+            basis = position['cost_basis'] * quantity / position['quantity']
+            remaining = position['quantity'] - quantity
+            if remaining:
+                conn.execute('UPDATE dividend_positions SET quantity=?,cost_basis=?,last_price=?,observed_at=? WHERE symbol=?',
+                             (remaining, position['cost_basis'] - basis, price, observed.isoformat(), symbol))
             else:
-                if not position or quantity > position['quantity']:
-                    raise ValueError('Cannot sell more shares than are held')
-                basis = position['cost_basis'] * quantity / position['quantity']
-                remaining = position['quantity'] - quantity
-                if remaining:
-                    conn.execute('UPDATE dividend_positions SET quantity=?,cost_basis=?,last_price=?,observed_at=? WHERE symbol=?',
-                                 (remaining, position['cost_basis'] - basis, price, observed.isoformat(), symbol))
-                else:
-                    conn.execute('DELETE FROM dividend_positions WHERE symbol=?', (symbol,))
-                conn.execute('UPDATE dividend_meta SET cash=cash+?,realized_pnl=realized_pnl+? WHERE id=1',
-                             (value - fee, value - fee - basis))
-            conn.execute('INSERT INTO dividend_trades(symbol,side,quantity,price,fee,traded_at,observed_at,source,proposal_id) VALUES(?,?,?,?,?,?,?,?,?)',
-                         (symbol, side, quantity, price, fee, now.isoformat(), observed.isoformat(), str(source).strip(), proposal_id))
-            return self._status(conn, now)
+                conn.execute('DELETE FROM dividend_positions WHERE symbol=?', (symbol,))
+            conn.execute('UPDATE dividend_meta SET cash=cash+?,realized_pnl=realized_pnl+? WHERE id=1',
+                         (value - fee, value - fee - basis))
+        conn.execute('INSERT INTO dividend_trades(symbol,side,quantity,price,fee,traded_at,observed_at,source,proposal_id) VALUES(?,?,?,?,?,?,?,?,?)',
+                     (symbol, side, quantity, price, fee, now.isoformat(), observed.isoformat(), str(source).strip(), proposal_id))
+        return self._status(conn, now)
 
     def record_paper_buy(self, symbol, quantity, price, observed_at, source, now=None):
         return self._trade('BUY', symbol, quantity, price, observed_at, source, now)
 
     def record_paper_sell(self, symbol, quantity, price, observed_at, source, now=None):
         return self._trade('SELL', symbol, quantity, price, observed_at, source, now)
+
+    def entry_pause(self, now=None):
+        """Enforce the income book's drawdown entry guard, without a forced sale."""
+        now = self._now(now)
+        with self._connection() as conn:
+            return self._entry_pause(conn, now)
+
+    def _entry_pause(self, conn, now):
+        state = self._status(conn, now)
+        if state['stale_symbols']:
+            return 'Current holding prices are required before new dividend allocations'
+        table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dividend_equity_risk'").fetchone()
+        row = conn.execute('SELECT peak_equity FROM dividend_equity_risk WHERE id=1').fetchone() if table else None
+        peak = max(state['initial_capital'], state['equity'], row[0] if row else state['initial_capital'])
+        limit = _number(getattr(self.config, 'DIVIDEND_PORTFOLIO_DRAWDOWN_PCT', .05))
+        if not 0 < limit <= .05:
+            raise ValueError('Dividend drawdown entry limit must be positive and no more than 5%')
+        return 'Dividend drawdown limit reached; new buys and rotations paused' if state['equity'] <= peak * (1-limit) else None
+
+    def _regular_income_rate(self, conn, symbol, now):
+        # Only current regular, explicitly dividend-classified income may
+        # justify a switch. Supplemental payouts and ROC never improve this.
+        from dividend_safety import _source
+        row = conn.execute('''SELECT amount_per_share,payments_per_year,declared_at,tax_character,source_url FROM (
+            SELECT amount_per_share,payments_per_year,declared_at,tax_character,source_url,1 AS priority
+            FROM dividend_declarations WHERE symbol=? AND kind='regular' AND declared_at<=?
+            UNION ALL SELECT amount_per_share,payments_per_year,declared_at,tax_character,source_url,0 AS priority
+            FROM dividend_regular_rates WHERE symbol=? AND declared_at<=?
+            ) ORDER BY declared_at DESC,priority DESC LIMIT 1''',
+            (symbol, now.isoformat(), symbol, now.isoformat())).fetchone()
+        if (not row or row['tax_character'] != 'dividend' or not row['payments_per_year']
+                or not 0 <= (now-_stamp(row['declared_at'])).total_seconds()/86400 <= 120):
+            raise ValueError('Current sourced regular dividend-classified rates are required for both stocks')
+        _source(symbol, row['source_url'])
+        return row['amount_per_share'] * row['payments_per_year']
+
+    def _verified_upcoming_event(self, conn, symbol, now):
+        from dividend_safety import _source
+        for row in conn.execute("SELECT * FROM dividend_declarations WHERE symbol=? AND kind='regular' "
+                "AND declared_at<=? AND ex_date>? AND pay_date>=ex_date AND tax_character='dividend' "
+                "ORDER BY declared_at DESC", (symbol, now.isoformat(), now.astimezone(EASTERN).date().isoformat())):
+            try:
+                _source(symbol, row['source_url'])
+            except ValueError:
+                continue
+            if 0 <= (now-_stamp(row['declared_at'])).total_seconds()/86400 <= 120:
+                return dict(row)
+        return None
+
+    def record_rotation(self, rotation_id, from_symbol, to_symbol, sell_quote, buy_quote, now=None):
+        """Commit an audited opportunity SELL and BUY in one transaction or neither."""
+        from dividend_safety import DividendSafetyStore
+        now = self._now(now)
+        old, new = self._symbol(from_symbol), self._symbol(to_symbol)
+        if not str(rotation_id).strip() or old == new:
+            raise ValueError('A distinct replacement and stable rotation id are required')
+        if not getattr(self.config, 'DIVIDEND_ROTATION_ENABLED', True):
+            raise ValueError('Dividend opportunity rotation is disabled')
+        safety = DividendSafetyStore(self.db_path, config=self.config)
+        with self._connection() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            prior = conn.execute('SELECT * FROM dividend_rotations WHERE rotation_id=?', (str(rotation_id),)).fetchone()
+            if prior:
+                if prior['from_symbol'] != old or prior['to_symbol'] != new:
+                    raise ValueError('Rotation id already belongs to a different pair')
+                return dict(prior)
+            sell_price, sold_at = self._quote(**sell_quote, now=now)
+            buy_price, bought_at = self._quote(**buy_quote, now=now)
+            state = self._status(conn, now)
+            pause = self._entry_pause(conn, now)
+            if pause:
+                raise ValueError(pause)
+            held = next((p for p in state['positions'] if p['symbol'] == old), None)
+            if not held or any(p['symbol'] == new for p in state['positions']):
+                raise ValueError('Rotation needs a held seller and an unheld replacement')
+            if sold_at < _stamp(held['observed_at']):
+                raise ValueError('Seller quote timestamp regressed')
+            conn.execute('UPDATE dividend_positions SET last_price=?,observed_at=? WHERE symbol=?',
+                         (sell_price, sold_at.isoformat(), old))
+            pause = self._entry_pause(conn, now)
+            if pause:
+                raise ValueError(pause)
+            last_buy = conn.execute("SELECT max(traded_at) FROM dividend_trades WHERE symbol=? AND side='BUY'", (old,)).fetchone()[0]
+            minimum = max(30, int(getattr(self.config, 'DIVIDEND_ROTATION_MIN_HOLD_DAYS', 30)))
+            if not last_buy or (now-_stamp(last_buy)).total_seconds() < minimum*86400:
+                raise ValueError('Dividend rotation minimum holding period has not elapsed')
+            month = now.astimezone(EASTERN).strftime('%Y-%m')
+            if any(_stamp(r[0]).astimezone(EASTERN).strftime('%Y-%m') == month
+                   for r in conn.execute('SELECT rotated_at FROM dividend_rotations')):
+                raise ValueError('At most one dividend opportunity rotation is allowed each calendar month')
+            last_sell = conn.execute("SELECT max(traded_at) FROM dividend_trades WHERE symbol=? AND side='SELL'", (new,)).fetchone()[0]
+            cooldown = max(30, int(getattr(self.config, 'DIVIDEND_ROTATION_COOLDOWN_DAYS', 30)))
+            if last_sell and (now-_stamp(last_sell)).total_seconds() < cooldown*86400:
+                raise ValueError('Replacement is in its dividend re-entry cooldown')
+            comparison = safety.rotation_comparison(old, new, now=now)
+            if not comparison['eligible']:
+                raise ValueError(comparison['reason'])
+            if last_sell and (not comparison.get('to_review_recorded_at')
+                              or _stamp(comparison['to_review_recorded_at']) <= _stamp(last_sell)):
+                raise ValueError('Replacement re-entry requires a new passing review recorded after the last sale')
+            # Latest verified future ex/pay dates must exist independently of
+            # the monitor's reference snapshot, including in direct API calls.
+            event = self._verified_upcoming_event(conn, new, now)
+            if not event:
+                raise ValueError('Replacement upcoming regular ex-dividend/payment dates are unverified')
+            old_rate = self._regular_income_rate(conn, old, now)
+            new_rate = self._regular_income_rate(conn, new, now)
+            if new_rate <= 0:
+                raise ValueError('Replacement regular dividend must be positive')
+            cost_rate = self.policy['cost_bps']/10000
+            sale_value = held['quantity'] * sell_price
+            budget = self.policy['capital'] * self.policy['max_position_pct']
+            target_quantity = math.floor(budget/(buy_price*(1+cost_rate)))
+            if target_quantity > 0 and state['cash'] >= target_quantity*buy_price*(1+cost_rate)-1e-8:
+                raise ValueError('Available cash can fund the target allocation; an opportunity sale is unnecessary')
+            quantity = math.floor(min(budget, state['cash'] + sale_value * (1-cost_rate)) / (buy_price*(1+cost_rate)))
+            if quantity <= 0:
+                raise ValueError('Replacement cannot be funded with whole shares and costs')
+            old_income, new_income = held['quantity']*old_rate, quantity*new_rate
+            fees = (sale_value+quantity*buy_price)*cost_rate
+            margin = max(.05, _number(getattr(self.config, 'DIVIDEND_ROTATION_MIN_ANNUAL_INCOME_IMPROVEMENT_PCT', .05)))
+            if not comparison.get('safety_exit') and new_income < old_income*(1+margin)+fees:
+                raise ValueError('Replacement regular annual income does not improve enough after both modeled fees')
+            evidence = {**comparison, 'old_annual_income': old_income, 'new_annual_income': new_income,
+                        'modeled_switch_fees': fees, 'sell_observed_at': sold_at.isoformat(),
+                        'buy_observed_at': bought_at.isoformat(), 'provisional_policy': True}
+            self._trade_in_connection(conn, 'SELL', old, held['quantity'], sell_price, sold_at,
+                                      sell_quote['source'], now)
+            sell_id = conn.execute('SELECT last_insert_rowid()').fetchone()[0]
+            self._trade_in_connection(conn, 'BUY', new, quantity, buy_price, bought_at,
+                                      buy_quote['source'], now)
+            buy_id = conn.execute('SELECT last_insert_rowid()').fetchone()[0]
+            if self._entry_pause(conn, now):
+                raise ValueError('Dividend drawdown limit would be breached after rotation costs')
+            conn.execute('INSERT INTO dividend_rotations VALUES(?,?,?,?,?,?,?)',
+                         (str(rotation_id), old, new, sell_id, buy_id, now.isoformat(), json.dumps(evidence, sort_keys=True)))
+            # An earlier holding in this name must not lend its trailing peak
+            # to a new income position.
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='dividend_price_risk'").fetchone():
+                conn.execute('DELETE FROM dividend_price_risk WHERE symbol IN (?,?)', (old, new))
+            return dict(conn.execute('SELECT * FROM dividend_rotations WHERE rotation_id=?', (str(rotation_id),)).fetchone())
 
     def mark_positions(self, observations, now=None):
         now = self._now(now)
@@ -358,7 +514,7 @@ class DividendPortfolio:
         known_annual, classified_annual = 0.0, 0.0
         for row in conn.execute('SELECT * FROM dividend_positions ORDER BY symbol'):
             position = dict(row)
-            position.update(sector=CANDIDATES[position['symbol']],
+            position.update(sector=REVIEWED_CANDIDATES[position['symbol']],
                             market_value=position['quantity'] * position['last_price'],
                             average_cost=position['cost_basis'] / position['quantity'],
                             mark_stale=not 0 <= (now - _stamp(position['observed_at'])).total_seconds() <= 300)

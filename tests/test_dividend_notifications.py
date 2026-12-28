@@ -132,5 +132,39 @@ class DividendNotificationTests(unittest.TestCase):
         self.assertNotIn('BUY RECORDED: O', message)
 
 
+class DividendRotationReceiptTests(unittest.TestCase):
+    def pair(self):
+        common = {'rotation_id': 'income-rotation-1', 'from_symbol': 'PG', 'to_symbol': 'PEP',
+                  'sell_trade_id': 4, 'buy_trade_id': 5,
+                  'reasons': ['Stronger verified payout coverage and regular income after costs']}
+        return [{'symbol': 'PG', 'action': 'SELL_RECORDED', 'trade_id': 4,
+                 'quantity': 12, 'price': 175, **common},
+                {'symbol': 'PEP', 'action': 'BUY_RECORDED', 'trade_id': 5,
+                 'quantity': 15, 'price': 140, **common}]
+
+    def test_both_sides_of_rotation_have_their_stock_fill_and_link(self):
+        status = {'paper_decisions': self.pair()}
+        before = deepcopy(status)
+        message = format_dividend_plan_message(status)
+        self.assertIn('DIVIDEND PAPER ROTATION RECORDED: PG -> PEP', message)
+        self.assertIn('SELL PG: 12 shares @ $175.00 | trade #4', message)
+        self.assertIn('BUY PEP: 15 shares @ $140.00 | trade #5', message)
+        self.assertIn('Stronger verified payout coverage', message)
+        self.assertIn('Linked rotation income-rotation-1', message)
+        self.assertEqual(status, before)
+
+    def test_missing_mismatched_or_invalid_pair_is_not_an_exit_receipt(self):
+        for pair in (self.pair()[:1], self.pair()[1:],
+                     [self.pair()[0], {**self.pair()[1], 'sell_trade_id': 88}],
+                     [self.pair()[0], {**self.pair()[1], 'quantity': float('nan')}],
+                     [{**self.pair()[0], 'price': True}, self.pair()[1]]):
+            with self.subTest(pair=pair):
+                message = format_dividend_plan_message({'paper_decisions': pair})
+                self.assertIn('ROTATION WAIT: Both linked dividend paper fills could not be verified', message)
+                self.assertNotIn('DIVIDEND PAPER ROTATION RECORDED:', message)
+                self.assertNotIn('SELL PG:', message)
+                self.assertNotIn('BUY PEP:', message)
+
+
 if __name__ == '__main__':
     unittest.main()

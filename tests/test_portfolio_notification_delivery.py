@@ -109,6 +109,7 @@ class PortfolioNotificationDeliveryTests(unittest.TestCase):
         notifications.assert_not_called()
 
     def test_daily_research_dispatches_same_batch_to_funded_paper_decision(self):
+        self.trading['positions'] = [{'symbol': 'HELD', 'quantity': 2, 'last_price': 100}]
         result = {'candidate_count': 2, 'recommendations': [], 'errors': [],
                   'generated_at': NOW.isoformat(), 'run_id': 'daily-batch'}
         outcome = {**self.trading, 'research_run_id': 'daily-batch', 'paper_decisions': [
@@ -129,7 +130,7 @@ class PortfolioNotificationDeliveryTests(unittest.TestCase):
             notifications.return_value.send_openclaw_whatsapp.return_value = True
             self.assertTrue(runner.send_trading_research_once())
         engine.return_value.get_top_recommendations.assert_called_once_with(
-            symbols=['NVDA', 'AAPL', 'TSLA'], horizon='WEEK', limit=5, universe_size=100)
+            symbols=['HELD', 'NVDA', 'AAPL', 'TSLA'], horizon='WEEK', limit=5, universe_size=4)
         body = notifications.return_value.send_openclaw_whatsapp.call_args.args[0]
         self.assertIn('GENERAL TRADING', body)
         self.assertNotIn('DIVIDEND PAPER BUY', body)

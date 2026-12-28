@@ -70,6 +70,18 @@ def format_campaign_signal(signal):
         lines.insert(1, 'SELL SIGNAL - PAPER EXIT RECORDED')
         if 'realized_pnl' in signal:
             lines.append(f"Net modeled P/L ${signal['realized_pnl']:+.2f}")
+    if signal.get('rotation_id'):
+        lines.append(f"Linked paper rotation: SELL {signal['rotate_from']} -> BUY {signal['rotate_to']}")
+        comparison = signal.get('comparison') or {}
+        lines.append(f"Current signed strength {comparison.get('held_strength', 0):+g} -> "
+                     f"{comparison.get('new_strength', 0):+g}; "
+                     f"remaining reward/risk {comparison.get('held_remaining_rr', 0):.2f} -> "
+                     f"{comparison.get('new_remaining_rr', 0):.2f}")
+        lines.append(f"Research: {comparison.get('held_research_generated_at', '?')} / "
+                     f"{comparison.get('new_research_generated_at', '?')}")
+        lines.append(f"Modeled sell + buy fees ${comparison.get('modeled_incremental_fees', 0):.2f}")
+        lines.append(f"Rotation {signal['rotation_id']} | trades "
+                     f"{signal['sold_trade_id']} -> {signal['bought_trade_id']}")
     lines.extend([f"Signal {signal['id']} | {signal['created_at']}", 'Simulated fill; no brokerage order.'])
     return '\n'.join(lines)
 
@@ -135,8 +147,9 @@ class SwingCampaignMonitor:
         from stock_screener import StockScreener
         agent = self._context()
         watched = self._requested_watch_symbols(self.clock())
+        held = [position['symbol'] for position in self.campaign.status(now=self.clock()).get('positions', [])]
         smart = StockScreener(agent.data_provider).get_smart_watchlist(size=100)
-        symbols = list(dict.fromkeys(watched + list(smart or [])))[:120]
+        symbols = list(dict.fromkeys(held + watched + list(smart or [])))[:120]
         research = agent.recommendation_engine.get_top_recommendations(
             symbols=symbols, horizon='WEEK', limit=10, universe_size=len(symbols))
         if isinstance(research, dict) and research.get('run_id'):
@@ -529,8 +542,10 @@ class SwingCampaignMonitor:
 
         entries = {row['symbol']: row for row in status.get('new_entries') or [] if isinstance(row, dict)}
         held = {row['symbol']: row for row in status.get('positions') or [] if isinstance(row, dict)}
-        ledger_rejections = {row.get('symbol'): row.get('reason') for row in diagnostics.get('ledger_rejections') or []
-                             if isinstance(row, dict)}
+        ledger_rejections = {
+            row.get('symbol'): str(row.get('reason') or '') +
+            ('; Rotation deferred: ' + str(row['rotation_reason']) if row.get('rotation_reason') else '')
+            for row in diagnostics.get('ledger_rejections') or [] if isinstance(row, dict)}
         try:
             floor = recommendation_confidence_floor(self.config)
         except ValueError:

@@ -11,7 +11,7 @@ paper portfolios and supplies their own data credentials. Your private runtime
 directory is separate from the shareable files.
 
 Build the clean archive with `py -3 scripts/build_shareable_skill.py`. The result
-is `dist/paper-stock-council-v1.0.2.zip`, with a SHA-256 checksum beside it.
+is `dist/paper-stock-council-v1.0.3.zip`, with a SHA-256 checksum beside it.
 Share that archive, then follow the included
 [setup guide](skills/paper-stock-council/references/setup.md). The recipient can
 invoke `$paper-stock-council` in a compatible skill host or use the included
@@ -44,12 +44,22 @@ are placed, and paper gains do not represent profits in a brokerage account.
 **PAPER BUY RECORDED — HOLD** means the simulation bought shares and now holds
 them. **SELL SIGNAL — PAPER EXIT RECORDED** means the simulation recorded an
 exit. **SELL REVIEW** identifies a concern without claiming a sale. Trading
-positions stay open until a stop, target or trend exit triggers. Dividend paper
+positions stay open until a stop, target, trend exit or qualifying opportunity rotation triggers. Dividend paper
 holdings receive 8% entry-loss/trailing and 5% book drawdown reviews; these
 review alerts do not themselves record exits. Gaps, stale data and notification
 delays can exceed these levels. Monitoring uses completed regular-session
 minute bars; it does not provide continuous after-hours coverage or a
 comprehensive breaking-news service.
+
+When a new eligible pick cannot fit, either paper portfolio can consider an
+opportunity rotation. A linked SELL -> BUY receipt identifies the old holding,
+replacement, simulated fills and reason. Both discretionary trades are recorded
+together or neither is. Trading requires a meaningful current signal and remaining
+payoff improvement; dividends require verified income-quality evidence and
+appropriate regular-income improvement. Minimum holding periods, cooldowns,
+turnover limits, allocation caps and loss pauses limit churn. See the
+[rotation rules](skills/paper-stock-council/references/operations.md#opportunity-rotation).
+These settings are provisional; a higher score or yield alone does not trigger a sale.
 
 Actual-holding recording and monitoring are disabled by default
 (`CONFIRMED_HOLDINGS_ENABLED=false`). The optional legacy actual-holdings

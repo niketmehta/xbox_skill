@@ -8,8 +8,9 @@ import json
 import math
 import sqlite3
 from contextlib import contextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from uuid import uuid4
 
 import pytz
 
@@ -53,6 +54,14 @@ class SwingCampaign:
         "sector_cap_pct": .25, "max_drawdown_pct": .05,
         "cost_bps": 5.0, "max_data_age_minutes": 5.0,
     }
+    # These provisional selection safeguards do not alter the frozen cash/risk
+    # policy or reset an existing campaign. They are not calibrated probabilities.
+    ROTATION_DEFAULTS = {
+        'enabled': True, 'min_score_gap': 10.0, 'min_hold_sessions': 3,
+        'cooldown_sessions': 5, 'max_per_session': 1,
+        'max_research_age_minutes': 60.0, 'min_rr_improvement': .25,
+        'min_reward_pct_improvement': .005,
+    }
 
     def __init__(self, db_path="swing_campaign.db", config=None, clock=None):
         self.db_path = Path(db_path)
@@ -78,6 +87,14 @@ class SwingCampaign:
         if not 0 <= policy["cost_bps"] < 100:
             raise ValueError("cost_bps must be between zero and 100")
         self.policy = policy
+        self.rotation_policy = {name: getattr(self.config, 'SWING_ROTATION_' + name.upper(), default)
+                                for name, default in self.ROTATION_DEFAULTS.items()}
+        for name, value in self.rotation_policy.items():
+            if name != 'enabled':
+                value = _number(value)
+                if value < 0 or (name.endswith('sessions') or name == 'max_per_session') and value != int(value):
+                    raise ValueError('invalid rotation policy: ' + name)
+                self.rotation_policy[name] = value
         with self._connection() as conn:
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS campaign_meta (
@@ -116,6 +133,11 @@ class SwingCampaign:
                     id INTEGER PRIMARY KEY, changed_at TEXT NOT NULL,
                     old_policy_json TEXT NOT NULL, new_policy_json TEXT NOT NULL,
                     reason TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS campaign_rotations (
+                    rotation_id TEXT PRIMARY KEY, session_date TEXT NOT NULL,
+                    sold_trade_id INTEGER NOT NULL UNIQUE, bought_trade_id INTEGER NOT NULL UNIQUE,
+                    created_at TEXT NOT NULL, payload_json TEXT NOT NULL
                 );
             """)
             columns = {row['name'] for row in conn.execute('PRAGMA table_info(campaign_trades)')}
@@ -284,6 +306,9 @@ class SwingCampaign:
             "stale_symbols": [p["symbol"] for p in positions if p["mark_stale"]],
             "open_stop_risk": sum(p["stop_risk"] for p in positions),
             "limits": dict(self.policy),
+            "rotation_policy": dict(self.rotation_policy),
+            "rotation_history": [json.loads(row[0]) for row in conn.execute(
+                'SELECT payload_json FROM campaign_rotations ORDER BY created_at DESC LIMIT 20')],
             "cost_assumption": f"{self.policy['cost_bps']:g} bps per side; modeled fills, no brokerage orders",
         }
 
@@ -304,7 +329,7 @@ class SwingCampaign:
         now = self._now(now)
         day = self._day(now)
         observations = observations or {}
-        new_entries, new_exits, rejections = [], [], []
+        new_entries, new_exits, rejections, rotations = [], [], [], []
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             for position in self._open(conn):
@@ -331,21 +356,7 @@ class SwingCampaign:
                 elif observation.get("thesis_exit") is True:
                     reason = str(observation.get("reason") or "Strategy thesis invalidated")
                 if reason:
-                    exit_fee = position["quantity"] * fill * self._cost
-                    pnl = position["quantity"] * (fill - position["entry_price"]) - position["entry_fee"] - exit_fee
-                    cursor = conn.execute("""INSERT INTO campaign_sell_signals
-                        (trade_id,symbol,quantity,reason,observed_price,fill_price,triggered_at)
-                        VALUES(?,?,?,?,?,?,?)""", (position["id"], symbol, position["quantity"], reason, price, fill, now.isoformat()))
-                    conn.execute("""UPDATE campaign_trades SET exit_price=?,exit_fee=?,exit_time=?,
-                        exit_reason=?,realized_pnl=? WHERE id=?""",
-                                 (fill, exit_fee, now.isoformat(), reason, pnl, position["id"]))
-                    conn.execute("UPDATE campaign_meta SET cash=cash+?,realized_pnl=realized_pnl+? WHERE id=1",
-                                 (position["quantity"] * fill - exit_fee, pnl))
-                    new_exits.append({"id": cursor.lastrowid, "trade_id": position["id"], "symbol": symbol,
-                                      "action": "SELL", "quantity": position["quantity"], "reason": reason,
-                                      "observed_price": price, "fill_price": fill, "triggered_at": now.isoformat(),
-                                      "realized_pnl": pnl})
-                    self._record_signal(conn, f"SELL:{position['id']}", new_exits[-1], now)
+                    new_exits.append(self._exit(conn, position, price, fill, reason, now))
                 else:
                     try:
                         atr = _number(observation.get("atr"))
@@ -368,10 +379,172 @@ class SwingCampaign:
                 if isinstance(rejection, dict):
                     new_entries.append(rejection)
                 else:
-                    rejections.append({"symbol": symbol, "reason": rejection})
+                    rotation, rotation_reason = self._try_rotation(conn, candidate, observations, now, rejection)
+                    if rotation:
+                        rotations.append(rotation)
+                        new_entries.append(rotation['buy'])
+                        new_exits.append(rotation['sell'])
+                    else:
+                        rejections.append({"symbol": symbol, "reason": rejection,
+                                           **({'rotation_reason': rotation_reason} if rotation_reason else {})})
             result = self._status(conn, now)
-            result.update(new_entries=new_entries, new_exits=new_exits, rejections=rejections)
+            result.update(new_entries=new_entries, new_exits=new_exits, rejections=rejections, rotations=rotations)
             return result
+
+    def _exit(self, conn, position, price, fill, reason, now):
+        exit_fee = position['quantity'] * fill * self._cost
+        pnl = position['quantity'] * (fill - position['entry_price']) - position['entry_fee'] - exit_fee
+        cursor = conn.execute('''INSERT INTO campaign_sell_signals
+            (trade_id,symbol,quantity,reason,observed_price,fill_price,triggered_at)
+            VALUES(?,?,?,?,?,?,?)''', (position['id'], position['symbol'], position['quantity'], reason,
+                                     price, fill, now.isoformat()))
+        conn.execute('''UPDATE campaign_trades SET exit_price=?,exit_fee=?,exit_time=?,exit_reason=?,realized_pnl=?
+            WHERE id=?''', (fill, exit_fee, now.isoformat(), reason, pnl, position['id']))
+        conn.execute('UPDATE campaign_meta SET cash=cash+?,realized_pnl=realized_pnl+? WHERE id=1',
+                     (position['quantity'] * fill - exit_fee, pnl))
+        result = {'id': cursor.lastrowid, 'trade_id': position['id'], 'symbol': position['symbol'],
+                  'action': 'SELL', 'quantity': position['quantity'], 'reason': reason,
+                  'observed_price': price, 'fill_price': fill, 'triggered_at': now.isoformat(),
+                  'exit_fee': exit_fee, 'realized_pnl': pnl}
+        self._record_signal(conn, f"SELL:{position['id']}", result, now)
+        return result
+
+    def _sessions_since(self, earlier, now):
+        day, end = date.fromisoformat(str(earlier)[:10]), date.fromisoformat(self._day(now))
+        if day > end:
+            return -1
+        # Avoid unbounded work for an old or malformed historical date.
+        if (end - day).days > 365:
+            return 250
+        count = 0
+        while day < end:
+            day += timedelta(days=1)
+            count += bool(self.calendar._fallback_is_trading_day(day))
+        return count
+
+    def _rotation_research(self, evidence, now):
+        if not isinstance(evidence, dict) or not evidence.get('research_run_id'):
+            raise ValueError('Fresh current research is missing')
+        if evidence.get('research_horizon') != 'WEEK':
+            raise ValueError('Rotation requires current WEEK research for both stocks')
+        stamp = _stamp(evidence.get('research_generated_at'))
+        age = (now - stamp).total_seconds()
+        if self._day(stamp) != self._day(now) or not 0 <= age <= self.rotation_policy['max_research_age_minutes'] * 60:
+            raise ValueError('Rotation research is stale or from another session')
+        score = _number(evidence.get('confidence'))
+        action = str(evidence.get('action') or '').upper()
+        if not 0 <= score <= 100 or action not in {'BUY', 'HOLD', 'SELL'}:
+            raise ValueError('Rotation direction or signal strength is invalid')
+        return {'BUY': score, 'HOLD': 0.0, 'SELL': -score}[action], stamp
+
+    def _try_rotation(self, conn, candidate, observations, now, rejection):
+        """A discretionary pair has one savepoint; protective exits precede it."""
+        if not self.rotation_policy['enabled'] or rejection not in {
+                'maximum positions reached', 'insufficient cash, sector capacity or stop-risk budget for one share'}:
+            return None, None
+        meta, positions, _ = self._account(conn)
+        if meta['paused'] or not self.enabled:
+            return None, 'Rotation cannot bypass a campaign pause'
+        count = conn.execute('SELECT COUNT(*) FROM campaign_rotations WHERE session_date=?',
+                             (self._day(now),)).fetchone()[0]
+        if count >= self.rotation_policy['max_per_session']:
+            return None, 'Daily rotation limit reached'
+        symbol = str(candidate.get('symbol') or '').strip().upper()
+        if any(p['symbol'] == symbol for p in positions):
+            return None, 'Replacement is already held'
+        last_sale = conn.execute('SELECT MAX(exit_time) FROM campaign_trades WHERE symbol=?', (symbol,)).fetchone()[0]
+        if last_sale and self._sessions_since(self._day(_stamp(last_sale)), now) < self.rotation_policy['cooldown_sessions']:
+            return None, 'Replacement remains in its post-sale cooldown'
+        try:
+            new_strength, new_stamp = self._rotation_research({**candidate, 'action': 'BUY'}, now)
+            new_price, new_observed = self._fresh(observations.get(symbol), now)[0] or (None, None)
+            if not new_price or new_observed < new_stamp:
+                raise ValueError('Fresh replacement quote is missing or predates research')
+            stop, target = _number(candidate.get('stop_loss')), _number(candidate.get('target_price'))
+            if not 0 < stop < new_price < target:
+                raise ValueError('Invalid replacement risk plan')
+            new_reward = target * (1 - self._cost) - new_price * (1 + self._cost)
+            new_rr = new_reward / (new_price - stop + self._cost * (new_price + stop))
+            new_reward_pct = new_reward / new_price
+        except (TypeError, ValueError, OverflowError) as error:
+            return None, str(error)
+        options = []
+        for held in positions:
+            try:
+                if self._sessions_since(held['entry_day'], now) < self.rotation_policy['min_hold_sessions']:
+                    continue
+                observation = observations.get(held['symbol']) or {}
+                usable, error = self._fresh(observation, now)
+                if error:
+                    continue
+                price, observed = usable
+                if observed < _stamp(held['observed_at']):
+                    continue
+                evidence = observation.get('rotation_research')
+                held_strength, held_stamp = self._rotation_research(evidence, now)
+                if observed < held_stamp or new_strength - held_strength < self.rotation_policy['min_score_gap']:
+                    continue
+                if not 0 < held['stop_loss'] < price < held['target_price']:
+                    continue
+                held_reward = (held['target_price'] - price) * (1 - self._cost)
+                held_risk = (price - held['stop_loss']) * (1 - self._cost)
+                held_rr, held_reward_pct = held_reward / held_risk, held_reward / price
+                if (new_rr < held_rr + self.rotation_policy['min_rr_improvement'] or
+                        new_reward_pct < held_reward_pct + self.rotation_policy['min_reward_pct_improvement']):
+                    continue
+                comparison = {'held_strength': held_strength, 'new_strength': new_strength,
+                              'score_gap': new_strength - held_strength,
+                              'held_remaining_rr': held_rr, 'new_remaining_rr': new_rr,
+                              'held_reward_pct': held_reward_pct, 'new_reward_pct': new_reward_pct,
+                              'held_research_run_id': evidence['research_run_id'],
+                              'new_research_run_id': candidate['research_run_id'],
+                              'held_research_generated_at': held_stamp.isoformat(),
+                              'new_research_generated_at': new_stamp.isoformat(),
+                              'held_price_observed_at': observed.isoformat(),
+                              'new_price_observed_at': new_observed.isoformat()}
+                options.append((held_strength, held_rr, held, price, comparison))
+            except (TypeError, ValueError, OverflowError):
+                continue
+        for _, _, held, price, comparison in sorted(options, key=lambda option: (option[0], option[1])):
+            conn.execute('SAVEPOINT opportunity_rotation')
+            try:
+                reason = (f"Opportunity rotation: {held['symbol']} -> {symbol}; current signed strength "
+                          f"{comparison['held_strength']:+g} -> {new_strength:+g}, improved remaining reward/risk")
+                sell = self._exit(conn, held, price, price, reason, now)
+                self._update_pause(conn, now)
+                preview = self._enter(conn, candidate, symbol, observations.get(symbol), now, preview=True)
+                if not isinstance(preview, dict):
+                    raise ValueError(str(preview))
+                buy = self._enter(conn, candidate, symbol, observations.get(symbol), now)
+                if not isinstance(buy, dict):
+                    raise ValueError(str(buy))
+                self._update_pause(conn, now)
+                if conn.execute('SELECT paused FROM campaign_meta WHERE id=1').fetchone()[0]:
+                    raise ValueError('Both rotation fees would breach the campaign drawdown limit')
+                rotation_id = str(uuid4())
+                comparison['modeled_incremental_fees'] = sell['exit_fee'] + buy['entry_fee']
+                common = {'rotation_id': rotation_id, 'rotate_from': held['symbol'], 'rotate_to': symbol,
+                          'sold_trade_id': held['id'], 'bought_trade_id': buy['trade_id'],
+                          'comparison': comparison}
+                for side in (sell, buy):
+                    side.update(common)
+                    conn.execute('UPDATE campaign_signals SET payload_json=? WHERE event_key=?',
+                                 (json.dumps({**side, 'created_at': now.isoformat()}, sort_keys=True),
+                                  f"{side['action']}:{side['trade_id']}"))
+                rotation = {**common, 'from_symbol': held['symbol'], 'to_symbol': symbol,
+                            'reason': reason, 'created_at': now.isoformat(), 'sell': sell, 'buy': buy}
+                conn.execute('INSERT INTO campaign_rotations VALUES(?,?,?,?,?,?)',
+                             (rotation_id, self._day(now), held['id'], buy['trade_id'], now.isoformat(),
+                              json.dumps(rotation, sort_keys=True)))
+                conn.execute('RELEASE opportunity_rotation')
+                return rotation, None
+            except Exception as error:
+                conn.execute('ROLLBACK TO opportunity_rotation')
+                conn.execute('RELEASE opportunity_rotation')
+                # Failed discretionary swaps leave the old holding, cash, fees,
+                # and outbox intact; genuine protective exits remain committed.
+                last_error = type(error).__name__ + ': ' + str(error)
+        return None, (last_error if options else 'No holding met the fresh score, holding-period and payoff improvement checks')
 
     def proposal_fill(self, proposal_id):
         with self._connection() as conn:

@@ -27,10 +27,48 @@ def _percent(value):
 def _decision_lines(decisions):
     """Summarize final scan outcomes. A research budget is never a BUY receipt."""
     lines = ['Final research and paper-ledger decisions:']
+    rotations = {}
+    for item in decisions:
+        key = item.get('rotation_id')
+        if isinstance(key, str) and key:
+            rotations.setdefault(key, []).append(item)
+    rendered = set()
     for item in decisions:
         symbol = str(item.get('symbol') or '?').replace('\n', ' ')[:12]
         action = str(item.get('action') or 'WAIT')
         quantity, price, trade_id = (_number(item.get(key)) for key in ('quantity', 'price', 'trade_id'))
+        rotation_id = item.get('rotation_id')
+        if rotation_id:
+            if not isinstance(rotation_id, str):
+                lines.append('ROTATION WAIT: Both linked dividend paper fills could not be verified.')
+                continue
+            if rotation_id in rendered:
+                continue
+            rendered.add(rotation_id)
+            pair = rotations.get(rotation_id, [])
+            sell = next((row for row in pair if row.get('action') == 'SELL_RECORDED'), None)
+            buy = next((row for row in pair if row.get('action') == 'BUY_RECORDED'), None)
+            valid = sell is not None and buy is not None and len(pair) == 2
+            if valid:
+                for row in (sell, buy):
+                    values = [_number(row.get(key)) for key in ('quantity', 'price', 'trade_id')]
+                    valid = valid and all(value is not None and value > 0 for value in values)
+                    valid = valid and all(value is not None and value == int(value) for value in (values[0], values[2]))
+                valid = (valid and sell.get('from_symbol') == buy.get('from_symbol') == sell.get('symbol')
+                         and sell.get('to_symbol') == buy.get('to_symbol') == buy.get('symbol')
+                         and sell.get('symbol') != buy.get('symbol')
+                         and _number(sell.get('sell_trade_id')) == _number(buy.get('sell_trade_id')) == _number(sell.get('trade_id'))
+                         and _number(sell.get('buy_trade_id')) == _number(buy.get('buy_trade_id')) == _number(buy.get('trade_id')))
+            if not valid:
+                lines.append('ROTATION WAIT: Both linked dividend paper fills could not be verified.')
+                continue
+            old, new = (str(row['symbol']).replace('\n', ' ')[:12] for row in (sell, buy))
+            lines.extend([f'DIVIDEND PAPER ROTATION RECORDED: {old} -> {new}',
+                          f"SELL {old}: {int(_number(sell['quantity']))} shares @ {_money(sell['price'])} | trade #{int(_number(sell['trade_id']))}",
+                          f"BUY {new}: {int(_number(buy['quantity']))} shares @ {_money(buy['price'])} | trade #{int(_number(buy['trade_id']))}",
+                          'Why: '+str((buy.get('reasons') or ['Verified income replacement checks passed'])[0]).replace('\n', ' ')[:190],
+                          'Linked rotation '+str(rotation_id).replace('\n', ' ')[:80]+'. Both paper trades recorded.'])
+            continue
         if (action == 'BUY_RECORDED' and trade_id is not None and trade_id > 0
                 and trade_id == int(trade_id) and quantity is not None and quantity > 0
                 and quantity == int(quantity) and price is not None and price > 0):

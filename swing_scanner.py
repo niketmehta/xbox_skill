@@ -199,6 +199,7 @@ class SwingCampaignScanner:
                 if pick.get('actionable') and score >= floor:
                     eligible.append({**pick, 'symbol': symbol, 'confidence': score,
                                      'research_run_id': payload.get('run_id'),
+                                     'horizon': str(pick.get('horizon') or payload.get('horizon') or '').upper(),
                                      'confidence_floor': floor,
                                      'generated_at': generated.isoformat()})
             actionable = any(pick.get('actionable') for pick in versions)
@@ -268,9 +269,62 @@ class SwingCampaignScanner:
             "confidence_floor": pick.get('confidence_floor'),
             "research_run_id": pick.get('research_run_id'),
             "research_generated_at": pick.get('generated_at'),
+            "research_horizon": str(pick.get('horizon') or '').upper(),
             "council_score": self._number(pick.get("council_score")),
             "reason": "Confirmed trend, relative strength, liquidity and " + strategy.replace("_", " "),
         }, None
+
+    def _held_rotation_research(self, symbols, now):
+        """Latest per-stock directions, including weak BUY, HOLD and SELL.
+
+        A newer invalid, MONTH, or incomplete record vetoes an older record;
+        research ranking and the incoming batch's candidate limit do not select
+        the incumbent evidence used to justify a discretionary sale.
+        """
+        wanted, latest = set(symbols), {}
+        day = now.tz_convert('America/New_York').date()
+        with closing(sqlite3.connect(self.agent.recommendation_engine.db_path)) as conn:
+            rows = conn.execute('SELECT rowid,generated_at,payload_json FROM recommendation_runs '
+                                'WHERE substr(generated_at,1,10) IN (?,?) ORDER BY rowid',
+                                (day.isoformat(), now.date().isoformat())).fetchall()
+        for row_id, generated_at, raw in rows:
+            try:
+                generated = pd.Timestamp(generated_at)
+                if generated.tzinfo is None:
+                    continue
+                generated = generated.tz_convert('UTC')
+                if generated > now or generated.tz_convert('America/New_York').date() != day:
+                    continue
+                payload = json.loads(raw)
+                if not isinstance(payload, dict):
+                    continue
+                picks = [pick for key in ('recommendations', 'candidate_snapshot')
+                         for pick in (payload.get(key) if isinstance(payload.get(key), list) else [])]
+                current = {}
+                for pick in picks:
+                    if not isinstance(pick, dict):
+                        continue
+                    symbol = str(pick.get('symbol') or '').strip().upper()
+                    if symbol not in wanted or (symbol in latest and latest[symbol][0] > (generated, row_id)):
+                        continue
+                    score = (self._number(pick.get('confidence'), default=None)
+                             if not isinstance(pick.get('confidence'), bool) and pick.get('confidence_valid') is not False
+                             else None)
+                    evidence = {'research_run_id': payload.get('run_id'),
+                                'research_generated_at': generated.isoformat(),
+                                'research_horizon': str(pick.get('horizon') or payload.get('horizon') or '').upper(),
+                                'action': str(pick.get('action') or '').upper(),
+                                'confidence': score}
+                    if symbol in current and current[symbol] != evidence:
+                        # Contradictory versions cannot make a holding look weak
+                        # merely because one happened to be serialized last.
+                        evidence = {**evidence, 'action': 'INVALID', 'confidence': None}
+                    current[symbol] = evidence
+                for symbol, evidence in current.items():
+                    latest[symbol] = ((generated, row_id), evidence)
+            except (TypeError, ValueError):
+                continue
+        return {symbol: evidence for symbol, (_, evidence) in latest.items()}
 
     def scan(self, now=None, allow_entries=True, proposals_only=False, expected_run_id=None):
         """Audit entry decisions even when data fails, preserving protective exits."""
@@ -441,6 +495,16 @@ class SwingCampaignScanner:
             current_symbols = {pick['symbol'] for pick in self._latest_candidates(
                 committed_at, expected_run_id=selected_run_id)}
             candidates = [candidate for candidate in candidates if candidate['symbol'] in current_symbols]
+        if candidates and not proposals_only:
+            try:
+                held_research = self._held_rotation_research(held, committed_at)
+                for symbol in held:
+                    if symbol in observations and symbol in held_research:
+                        observations[symbol]['rotation_research'] = held_research[symbol]
+            except Exception as error:
+                # Missing comparison research only defers discretionary swaps;
+                # protective exits and ordinary funded entries remain available.
+                self.last_scan['rotation_research_error'] = type(error).__name__
         self.last_candidates, self.last_observations = list(candidates), dict(observations)
         self.last_scan['entry_candidates'] = len(candidates)
         self.last_scan['committed_at'] = committed_at.isoformat()

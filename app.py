@@ -1009,14 +1009,16 @@ def reject_paper_proposal(book, proposal_id):
 @app.route('/api/dividends/safety')
 def get_dividend_safety():
     from dividend_safety import DividendSafetyStore
-    from dividend_portfolio import CANDIDATES
+    from dividend_portfolio import CANDIDATES, REVIEWED_CANDIDATES
     config = Config()
     path = Path(config.DIVIDEND_PORTFOLIO_DB_PATH)
     if not path.is_file():
         return jsonify({'error': 'Dividend ledger unavailable'}), 400
     store = DividendSafetyStore(path, config=config)
-    return jsonify({'checks': {symbol: store.evaluate(symbol) for symbol in CANDIDATES}, 'policy': store.policy,
-                    'basis': 'Sourced financial reviews; unknown or non-passing reviews block new dividend proposals'})
+    return jsonify({'checks': {symbol: store.evaluate(symbol) for symbol in REVIEWED_CANDIDATES}, 'policy': store.policy,
+                    'initial_allocation_symbols': list(CANDIDATES),
+                    'rotation_only_symbols': [symbol for symbol in REVIEWED_CANDIDATES if symbol not in CANDIDATES],
+                    'basis': 'Sourced financial reviews; unknown or non-passing reviews block new dividend buys'})
 
 
 @app.route('/api/dividends/safety-review', methods=['POST'])

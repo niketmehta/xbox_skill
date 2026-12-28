@@ -135,10 +135,14 @@ def send_trading_research_once(dry_run=False):
         provider = MarketDataProvider()
         size = max(5, min(120, int(config.TOP_RECOMMENDATIONS_UNIVERSE_SIZE)))
         symbols = StockScreener(provider).get_smart_watchlist(size=size)
+        held = status.get('positions') or []
+        held_symbols = (list(held) if isinstance(held, dict) else
+                        [row['symbol'] for row in held if isinstance(row, dict) and row.get('symbol')])
+        symbols = list(dict.fromkeys(held_symbols + list(symbols or [])))[:120]
         engine = TopRecommendationEngine(TradingStrategy(provider))
         research = engine.get_top_recommendations(
             symbols=symbols, horizon=config.TOP_RECOMMENDATIONS_HORIZON,
-            limit=5, universe_size=size,
+            limit=5, universe_size=len(symbols),
         )
         research_error = not research.get('candidate_count')
         if not dry_run and research.get('run_id'):

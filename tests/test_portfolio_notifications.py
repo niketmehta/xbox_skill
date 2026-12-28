@@ -410,6 +410,41 @@ class TradingDecisionMessageTests(unittest.TestCase):
         self.assertNotIn('75%', message)
         self.assertIn('not a calibrated win probability', message)
 
+    def test_rotation_receipt_requires_both_matching_recorded_fills(self):
+        sold = {'trade_id': 8, 'symbol': 'MSFT', 'quantity': 10, 'fill_price': 101, 'rotation_id': 'rotation-1'}
+        bought = {'id': 17, 'symbol': 'AAPL', 'quantity': 9, 'entry_price': 102, 'rotation_id': 'rotation-1'}
+        rotation = {'rotation_id': 'rotation-1', 'from_symbol': 'MSFT', 'to_symbol': 'AAPL',
+                    'sold_trade_id': 8, 'bought_trade_id': 17,
+                    'reason': 'Stronger current signal and more remaining payoff after costs.',
+                    'comparison': {'held_strength': -40, 'new_strength': 45,
+                                   'modeled_incremental_fees': .964}}
+        execution = self.execution([self.fill()], new_entries=[bought], new_exits=[sold], rotations=[rotation])
+        before = deepcopy(execution)
+        message = format_trading_decision_message(trading(), self.research(), execution)
+        self.assertIn('PAPER ROTATION RECORDED: MSFT -> AAPL', message)
+        self.assertIn('SELL MSFT: 10 shares @ $101.00 | trade 8', message)
+        self.assertIn('BUY AAPL: 9 shares @ $102.00 | trade 17', message)
+        self.assertIn('Current long signal: -40 -> 45/100 (direction included)', message)
+        self.assertIn('Modeled SELL + BUY fees: $0.96', message)
+        self.assertIn('Both paper trades recorded together', message)
+        self.assertEqual(execution, before)
+        for change in ({'new_exits': []}, {'new_entries': []},
+                       {'new_exits': [{**sold, 'rotation_id': 'unrelated'}]},
+                       {'new_exits': [{**sold, 'trade_id': 99}]},
+                       {'new_entries': [{**bought, 'quantity': float('nan')}]},
+                       {'new_exits': [{**sold, 'fill_price': True}]}):
+            with self.subTest(change=change):
+                invalid = format_trading_decision_message(trading(), self.research(), {**execution, **change})
+                self.assertIn('ROTATION WAIT: Both linked paper fills could not be verified', invalid)
+                self.assertNotIn('PAPER ROTATION RECORDED:', invalid)
+                self.assertNotIn('SELL MSFT:', invalid)
+
+    def test_rotation_receipt_cannot_bypass_exact_research_batch_binding(self):
+        execution = self.execution(rotations=[{'from_symbol': 'MSFT', 'to_symbol': 'AAPL'}],
+                                   research_run_id='unrelated')
+        message = format_trading_decision_message(trading(), self.research(), execution)
+        self.assertNotIn('ROTATION', message)
+
 
 if __name__ == '__main__':
     unittest.main()

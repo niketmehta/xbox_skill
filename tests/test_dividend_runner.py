@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 import pandas as pd
 
-from dividend_portfolio import CANDIDATES, DividendPortfolio
+from dividend_portfolio import CANDIDATES, REVIEWED_CANDIDATES, DividendPortfolio
 from dividend_runner import DividendPortfolioMonitor
 
 
@@ -292,7 +292,7 @@ class DividendRunnerTests(unittest.TestCase):
             result = self.monitor.scan(deliver=False)
         proposals.assert_not_called()
         by_symbol = {row['symbol']: row for row in result['paper_decisions']}
-        self.assertEqual(set(by_symbol), set(CANDIDATES))
+        self.assertEqual(set(by_symbol), set(REVIEWED_CANDIDATES))
         self.assertEqual(result['decisions'], result['paper_decisions'])
         decision = by_symbol['O']
         self.assertEqual(decision['action'], 'BUY_RECORDED')
@@ -392,8 +392,9 @@ class DividendRunnerTests(unittest.TestCase):
     def test_missing_session_and_reference_are_explicit_wait_decisions(self):
         self.calendar.get_session.side_effect = RuntimeError('test calendar unavailable')
         result = self.monitor.scan(deliver=False)
-        self.assertEqual(result['decision_counts']['WAIT'], len(CANDIDATES))
-        self.assertTrue(all(row['gate'] == 'session' for row in result['paper_decisions']))
+        self.assertEqual(result['decision_counts']['WAIT'], len(REVIEWED_CANDIDATES))
+        self.assertTrue(all(row['gate'] == ('session' if row['symbol'] in CANDIDATES else 'reference')
+                            for row in result['paper_decisions']))
         self.assertTrue(any('session' in error for error in result['scan_errors']))
         self.calendar.get_session.side_effect = self.session
         self.monitor._reference.side_effect = RuntimeError('test reference unavailable')

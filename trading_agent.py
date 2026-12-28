@@ -705,6 +705,18 @@ class TradingAgent:
     ) -> Dict:
         """Run the multi-agent council and return challenged top BUY candidates."""
         symbols = self.build_recommendation_universe(universe_size)
+        if getattr(self.config, 'SWING_CAMPAIGN_ENABLED', False):
+            try:
+                # Include the actual funded paper holdings in the same research
+                # snapshot as replacements. Never create a missing book here.
+                if Path(self.config.SWING_CAMPAIGN_DB_PATH).is_file():
+                    monitor = self._paper_monitor()
+                    held = monitor.campaign.status(now=monitor.clock()).get('positions') or []
+                    held_symbols = (list(held) if isinstance(held, dict) else
+                                    [row['symbol'] for row in held if isinstance(row, dict) and row.get('symbol')])
+                    symbols = list(dict.fromkeys(held_symbols + list(symbols or [])))[:120]
+            except Exception as error:
+                self.logger.warning('Current funded holdings could not join research (%s)', type(error).__name__)
         result = self.recommendation_engine.get_top_recommendations(
             symbols=symbols,
             horizon=horizon,

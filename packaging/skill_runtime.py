@@ -237,6 +237,7 @@ def _defaults(home, trading, dividend, start):
         'EVENT_RISK_ENABLED': 'true', 'EVENT_EVALUATION_ENABLED': 'true', 'LIVE_DASHBOARD_ENABLED': 'true',
         'DIVIDEND_SAFETY_REQUIRED': 'true', 'DIVIDEND_REQUIRE_VERIFIED_EVENT': 'true',
         'SWING_LEARNING_ENABLED': 'true', 'COUNCIL_RAG_ENABLED': 'true',
+        'SWING_ROTATION_ENABLED': 'true', 'DIVIDEND_ROTATION_ENABLED': 'true',
         'TOP_RECOMMENDATIONS_ENABLED': 'true', 'MACRO_CONTEXT_ENABLED': 'true',
         'MARKET_DATA_PRIMARY': 'alpaca', 'USE_ALPACA_MARKET_DATA': 'true', 'ALPACA_DATA_FEED': 'iex',
         'ALPACA_BASE_URL': 'https://paper-api.alpaca.markets', 'FLASK_HOST': '127.0.0.1', 'FLASK_PORT': '5001',

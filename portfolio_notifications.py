@@ -165,6 +165,52 @@ def _execution_reason(execution):
     return 'No recorded paper entry decision was returned for this check.'
 
 
+def _trading_rotation_lines(execution):
+    """Describe a switch only when both sides match this scan's fill proofs."""
+    rotations = execution.get('rotations')
+    if not isinstance(rotations, (list, tuple)):
+        return []
+    entries, exits = execution.get('new_entries'), execution.get('new_exits')
+    entries = entries if isinstance(entries, (list, tuple)) else []
+    exits = exits if isinstance(exits, (list, tuple)) else []
+    lines = []
+    for rotation in rotations[:1]:
+        if not isinstance(rotation, dict):
+            continue
+        old, new = (_text(rotation.get(key), 12).upper() for key in ('from_symbol', 'to_symbol'))
+        rotation_id = rotation.get('rotation_id')
+        sell_id, buy_id = (_trade_id(rotation.get(key)) for key in ('sold_trade_id', 'bought_trade_id'))
+        sold = next((row for row in exits if isinstance(row, dict)
+                     and sell_id is not None and _trade_id(row.get('trade_id')) == sell_id
+                     and row.get('symbol') == old), None)
+        bought = next((row for row in entries if isinstance(row, dict)
+                       and buy_id is not None and _trade_id(row.get('trade_id', row.get('id'))) == buy_id
+                       and row.get('symbol') == new), None)
+        if (not isinstance(rotation_id, str) or not rotation_id
+                or not _SYMBOL.fullmatch(old) or not _SYMBOL.fullmatch(new) or old == new
+                or sold is None or bought is None
+                or sold.get('rotation_id') != rotation_id or bought.get('rotation_id') != rotation_id
+                or any(_number(row.get(key)) is None or _number(row.get(key)) <= 0
+                       for row, key in ((sold, 'quantity'), (sold, 'fill_price'),
+                                        (bought, 'quantity'), (bought, 'entry_price')))):
+            lines.append('ROTATION WAIT: Both linked paper fills could not be verified in this scan.')
+            continue
+        lines.extend(['PAPER ROTATION RECORDED: '+old+' -> '+new,
+                      f"SELL {old}: {_number(sold['quantity']):g} shares @ {_money(sold['fill_price'])} | trade {sell_id}",
+                      f"BUY {new}: {_number(bought['quantity']):g} shares @ {_money(bought['entry_price'])} | trade {buy_id}",
+                      'Why: '+_text(rotation.get('reason') or 'Replacement passed the rotation checks.', 190)])
+        comparison = rotation.get('comparison')
+        comparison = comparison if isinstance(comparison, dict) else {}
+        before, after = (_number(comparison.get(key)) for key in ('held_strength', 'new_strength'))
+        if before is not None and after is not None:
+            lines.append(f'Current long signal: {before:g} -> {after:g}/100 (direction included).')
+        fees = _number(comparison.get('modeled_incremental_fees'))
+        if fees is not None and fees >= 0:
+            lines.append('Modeled SELL + BUY fees: '+_money(fees))
+        lines.append('Rotation '+_text(rotation.get('rotation_id'), 64)+' | Both paper trades recorded together.')
+    return lines
+
+
 def format_trading_decision_message(trading_status, research=None, execution=None,
                                     research_error=False, as_of=None):
     """Render one research batch's automatic paper execution receipt.
@@ -206,6 +252,9 @@ def format_trading_decision_message(trading_status, research=None, execution=Non
         return '\n'.join(lines+footer)
     if research_error:
         lines.append('Research coverage is incomplete; only verified ledger outcomes are reported.')
+    rotation_lines = _trading_rotation_lines(execution)
+    if rotation_lines:
+        lines.extend(['', *rotation_lines])
     picks = {}
     for key in ('recommendations', 'candidate_snapshot'):
         candidates = research.get(key)

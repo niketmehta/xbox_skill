@@ -23,7 +23,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_NAME = 'paper-stock-council'
-DEFAULT_VERSION = '1.0.2'
+DEFAULT_VERSION = '1.0.3'
 ZIP_DATE = (1980, 1, 1, 0, 0, 0)
 ROOT_MODULES = (
     'app.py', 'broker_integration.py', 'config.py', 'confirmed_holdings.py', 'council_memory.py',

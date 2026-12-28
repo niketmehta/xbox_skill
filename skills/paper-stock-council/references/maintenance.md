@@ -2,7 +2,7 @@
 
 ## Dividend evidence
 
-The dividend portfolio is stock-only. Fixed candidate weights express intended allocation, not a command to buy every candidate. Current quality and verified payout checks must pass before an automatic paper entry. An ETF such as LVHD needs a separately implemented and tested fund workflow; do not silently insert it into the stock safety model.
+The dividend portfolio is stock-only. The original ten candidate weights express intended initial allocation, not a command to buy every candidate. Additional reviewed names are replacement alternatives and do not add initial allocation weights. Current quality and verified payout checks must pass before an automatic paper entry or replacement. An ETF such as LVHD needs a separately implemented and tested fund workflow; do not silently insert it into the stock safety model.
 
 Review financial evidence after an earnings release, a changed dividend, or a material debt event, and before its configured freshness period expires. Revisit the income thesis quarterly even when prices are calm. Maintain sourced records for:
 
@@ -23,6 +23,8 @@ A $1,000 monthly income goal on $25,000 implies 48% annual cash yield before tax
 Use saved research evidence, model costs, observed slippage assumptions, source coverage, and independent forward comparisons before changing entry rules. Missed movers are hindsight observations; they do not establish an executable past trade. A separate comparison ledger does not add capital or establish better returns.
 
 Keep price-protection checks active when changing research, event sources, or message formatting. Preserve separate funding, loss limits, source timestamps, and paper-only execution. Assess news changes as evidence: reported adverse news can trigger a review or temporary entry pause without proving the headline's claims or automatically liquidating dividend holdings.
+
+Opportunity rotations have explicit cooldown, turnover and improvement rules documented in [operations.md](operations.md). Assess their saved outcomes after costs before loosening those rules. Preserve both linked trade IDs, immutable comparison evidence, earned dividend entitlements and the atomic replacement transaction. Do not convert missing financial evidence into a reason to sell, reinterpret absolute SELL confidence as bullish strength, or fund one book from the other.
 
 ## Upgrade and recover
 

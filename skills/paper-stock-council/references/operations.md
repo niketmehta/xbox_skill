@@ -45,6 +45,7 @@ identify the applied threshold and rejection reasons. Dividend safety is separat
 | Screening candidate | Internal research input; final paper-entry checks run before a published BUY decision |
 | Recorded PAPER BUY | A simulated holding exists; no broker purchase or reply is required |
 | Trading PAPER SELL / recorded exit | A simulated trading position was closed according to the recorded rule |
+| PAPER ROTATION RECORDED / linked SELL -> BUY | Both simulated trades were recorded together to replace one holding; the receipt names both stocks and its reason |
 | Dividend SELL REVIEW | A risk or income-thesis review is needed; this alert does not record a sale |
 | Research baseline / old sandbox | Evaluation records outside the two funded books |
 
@@ -59,6 +60,16 @@ Typical causes are an upcoming start session, a closed market, stale data, insuf
 News coverage is bounded polling, not a comprehensive wire. An unavailable earnings or BLS source is missing coverage, not a clearance to trade. SEC being disabled by choice should remain visible as disabled. Macro observations provide dated context; the app does not automatically infer the direction of an interest-rate decision or rewrite its strategy.
 
 Dividend stocks need current payout-coverage, leverage, valuation, dividend-history, and verified future ex-date/payment evidence. Bundled records may be partial or old. Automatic scanning can therefore continue with no dividend purchases until those reviews are supplied. See [maintenance.md](maintenance.md).
+
+## Opportunity rotation
+
+Protection checks run first, then ordinary cash-funded entries. If an eligible new idea cannot fit, the monitors can consider a linked paper sale and replacement purchase within the same portfolio. A replacement must pass its normal price, session, event, cash and allocation checks after modeled sale and purchase costs. Both discretionary fills commit together or neither does; earlier protective exits remain recorded. This paper cash model credits sale proceeds immediately and does not model brokerage settlement restrictions.
+
+General trading compares fresh current research for the held stock and the incoming stock. A SELL score is negative long strength; a HOLD score is zero. The default rules require a 10-point improvement, a minimum holding age of three exchange sessions, a five-session post-sale cooldown before rotating back into that stock, and at most one switch per exchange session. Research must be no older than 60 minutes. The replacement must also improve remaining reward/risk by 0.25 and remaining upside by 0.5 percentage points after modeled costs. These rules can reject a higher-scoring candidate, particularly when an existing holding still has ample upside. The trading reserve, stop-risk limits and loss pause still apply.
+
+Dividend rotation compares verified income evidence rather than the trading score. Initial target weights remain the original ten names, totaling 100%. PEP and ABBV are additional research alternatives for replacement only; being on that list does not establish eligibility. A current complete PASS review is required for the replacement. A passing incumbent can be replaced only when both reviews use the same coverage and debt methods and financial period, with at least 0.25 more payout coverage, no worse leverage and enough regular annual cash income improvement to exceed 5% plus the modeled switch costs. A verified, current income-safety failure has a separate replacement path; missing or stale evidence alone cannot justify selling. Current sourced rates, verified declarations and financial reviews recorded in the database can qualify a replacement even when its bundled reference record is missing. The default minimum holding period and reentry cooldown are 30 calendar days, with at most one switch per calendar month. A 5% dividend-book drawdown blocks new purchases and rotations; existing risk alerts remain separately labeled.
+
+Read the saved rotation record and linked SELL/BUY trade IDs, comparison timestamps and reason before reporting success. A rejected switch means no opportunity sale was recorded. Previously earned dividends remain eligible according to their saved ex-date entitlement even after a sale; unpaid receivables cannot fund a purchase. Rotation messages are automatic paper receipts, with no reply or broker confirmation required. All rotation thresholds are conservative trial settings, not measured optimal values or a promise of better returns.
 
 ## Keep it running
 

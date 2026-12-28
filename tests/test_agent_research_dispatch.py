@@ -108,6 +108,17 @@ class AgentResearchDispatchTests(unittest.TestCase):
         self.engine._save_run(payload)
         return payload
 
+    def test_current_funded_holdings_join_the_replacement_research_universe(self):
+        self.campaign.process_scan([{'symbol': 'HELD', 'entry_price': 100, 'stop_loss': 95,
+            'target_price': 115, 'sector': 'Health', 'generated_at': NOW.isoformat()}],
+            {'HELD': {'price': 100, 'observed_at': NOW.isoformat()}}, NOW)
+        result = self.agent.get_top_recommendations()
+        self.assertEqual(self.engine.get_top_recommendations.call_args.kwargs['symbols'], ['HELD', 'ABC'])
+        self.assertEqual(self.engine.get_top_recommendations.call_args.kwargs['universe_size'], 2)
+        self.assertIn('paper_execution', result)
+        self.approval.assert_not_called()
+        self.actual.assert_not_called()
+
     def trade_count(self):
         with closing(sqlite3.connect(self.campaign.db_path)) as conn:
             return conn.execute('SELECT COUNT(*) FROM campaign_trades').fetchone()[0]
