@@ -1,0 +1,15 @@
+# Portable runtime: Python 3.10 or 3.11, Windows and Linux/macOS.
+yfinance==0.2.28
+pandas==2.1.4
+numpy==1.24.3
+requests==2.31.0
+python-dotenv==1.0.0
+schedule==1.2.0
+flask==3.0.0
+flask-cors==4.0.0
+gunicorn==22.0.0; sys_platform != 'win32'
+waitress==3.0.2
+ta==0.10.2
+websocket-client==1.6.4
+alpaca-trade-api==3.2.0
+pytz==2023.3

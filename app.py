@@ -196,7 +196,30 @@ def _build_watchlist_recommendations(symbols, horizon):
 
 @app.route('/')
 def dashboard():
-    return render_template('dashboard.html')
+    config = Config()
+
+    def amount(setting):
+        value = getattr(config, setting, None)
+        try:
+            number = float(value)
+            return number if not isinstance(value, bool) and math.isfinite(number) and number > 0 else None
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    def money(value):
+        if value is None or not math.isfinite(value):
+            return 'Unknown'
+        return f'${value:,.0f}' if value.is_integer() else f'${value:,.2f}'
+
+    trading = amount('SWING_CAMPAIGN_CAPITAL')
+    dividend = amount('DIVIDEND_PORTFOLIO_CAPITAL')
+    goal = amount('DIVIDEND_PORTFOLIO_GOAL_MONTHLY')
+    required_yield = goal * 12 / dividend * 100 if goal is not None and dividend is not None else None
+    paper_capital = {'trading': money(trading), 'dividend': money(dividend),
+                     'combined': money(trading + dividend) if trading is not None and dividend is not None else 'Unknown',
+                     'monthly_goal': money(goal),
+                     'required_yield': f'{required_yield:g}%' if required_yield is not None and math.isfinite(required_yield) else 'Unknown'}
+    return render_template('dashboard.html', paper_capital=paper_capital)
 
 # ── Agent status & control ──────────────────────────────────────
 

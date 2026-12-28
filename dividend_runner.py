@@ -50,6 +50,9 @@ class DividendPortfolioMonitor:
                     (symbol TEXT PRIMARY KEY, peak_price REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS dividend_equity_risk
                     (id INTEGER PRIMARY KEY CHECK(id=1), peak_equity REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS dividend_scan_decisions
+                    (symbol TEXT PRIMARY KEY, action TEXT NOT NULL, payload_json TEXT NOT NULL,
+                     decided_at TEXT NOT NULL, scan_id TEXT NOT NULL);
             ''')
 
     def _connection(self):
@@ -79,6 +82,26 @@ class DividendPortfolioMonitor:
                                         'quarterly': 'Quarter-end review reminder',
                                         'events': 'Paper fills, due sourced cash, and verified reference payout cuts'},
                       reference_basis='Dated verified reference snapshot; not a live news or coverage feed')
+        with self._connection() as conn:
+            saved = {row[0]: json.loads(row[1]) for row in conn.execute(
+                'SELECT symbol,payload_json FROM dividend_scan_decisions')}
+        decisions = [saved[symbol] for symbol in CANDIDATES if symbol in saved]
+        inactive = not enabled or result['status'] == 'scheduled'
+        if not decisions or inactive:
+            held = {row['symbol']: row for row in result['positions']}
+            reason = ('Dividend monitoring is disabled; no automatic paper purchase' if not enabled else
+                      'Dividend paper start date has not arrived; no paper purchase' if result['status'] == 'scheduled' else
+                      'No completed research/execution scan is available; no paper purchase')
+            decisions = [self._decision(symbol, 'HOLD' if symbol in held else 'WAIT',
+                'holding' if symbol in held else 'session' if inactive else 'research',
+                ['Already held in the dividend paper ledger; ' + reason] if symbol in held else [reason],
+                **({'quantity': held[symbol]['quantity'], 'price': held[symbol]['last_price']} if symbol in held else {}))
+                for symbol in CANDIDATES]
+        if decisions:
+            result.update(paper_decisions=decisions, decisions=decisions,
+                          decision_as_of=max((row['decided_at'] for row in decisions if row.get('decided_at')), default=None),
+                          decision_counts={action: sum(row['action'] == action for row in decisions)
+                                           for action in ('BUY_RECORDED', 'HOLD', 'WAIT', 'REJECTED')})
         if getattr(self.config, 'DIVIDEND_SAFETY_REQUIRED', False):
             result['safety_checks'] = {symbol: self.safety.evaluate(symbol, now=now) for symbol in CANDIDATES}
             result['cash_waiting_reasons'] = {symbol: check['reasons'] for symbol, check in result['safety_checks'].items()
@@ -114,6 +137,10 @@ class DividendPortfolioMonitor:
                          (key, body, now.isoformat()))
 
     def _import_reference(self, now, errors):
+        self.reference_checks = {
+            symbol: {'eligible': False, 'action': 'WAIT', 'gate': 'reference',
+                     'reasons': ['No verified regular-payout reference is available for this candidate']}
+            for symbol in CANDIDATES}
         reference = self._reference()
         age = (now.astimezone(EASTERN).date() - date.fromisoformat(reference['as_of'])).days
         if age < 0:
@@ -167,13 +194,33 @@ class DividendPortfolioMonitor:
                 future_event = item.get('ex_date_verified') is True and any(event.get('ex_date', '') > now.astimezone(EASTERN).date().isoformat()
                                    and event.get('pay_date', '') >= event.get('ex_date', '')
                                    for event in item.get('events', []))
-                checked = (not getattr(self.config, 'DIVIDEND_SAFETY_REQUIRED', False)
-                           or self.safety.evaluate(symbol, now=now)['eligible'])
+                safety_check = self.safety.evaluate(symbol, now=now) if getattr(
+                    self.config, 'DIVIDEND_SAFETY_REQUIRED', False) else None
+                checked = safety_check is None or safety_check['eligible']
                 dates_checked = not getattr(self.config, 'DIVIDEND_REQUIRE_VERIFIED_EVENT', False) or future_event
+                gates = []
+                if age > int(getattr(self.config, 'DIVIDEND_REFERENCE_MAX_AGE_DAYS', 90)):
+                    gates.append(('reference', 'WAIT', 'Verified dividend-reference snapshot is stale'))
+                if not 0 <= declared_age <= 120:
+                    gates.append(('payout', 'WAIT', 'Latest sourced regular-payout declaration is stale or unavailable'))
+                if amount <= 0:
+                    gates.append(('payout', 'REJECTED', 'Regular payout is zero or suspended; no new income position'))
+                if not checked:
+                    action = 'REJECTED' if safety_check.get('status') in {'BLOCKED', 'REVIEW'} else 'WAIT'
+                    gates.extend(('financial_review', action, reason) for reason in safety_check['reasons'])
+                if not dates_checked:
+                    gates.append(('ex_date', 'WAIT', 'Upcoming ex-dividend and payment dates are not verified'))
+                self.reference_checks[symbol] = {
+                    'eligible': not gates, 'action': 'REJECTED' if any(row[1] == 'REJECTED' for row in gates) else 'WAIT',
+                    'gate': gates[0][0] if gates else 'research',
+                    'reasons': [row[2] for row in gates] or ['Current sourced payout and required financial/date reviews pass'],
+                }
                 if recent_rate and checked and dates_checked:
                     qualified.add(symbol)
             except (ValueError, KeyError, TypeError) as error:
                 errors.append({'symbol': symbol, 'error': str(error)})
+                self.reference_checks[symbol] = {'eligible': False, 'action': 'WAIT', 'gate': 'reference',
+                                                 'reasons': ['Verified payout reference could not be used: ' + str(error)]}
         return qualified, reference['as_of'], age
 
     def _quote(self, symbol, now, bounds):
@@ -212,7 +259,7 @@ class DividendPortfolioMonitor:
             key, symbol, side, quantity, price, fee, traded_at = trade
             budget = self.portfolio.policy['capital'] / 10
             action_label = 'PAPER BUY RECORDED - HOLD' if side == 'BUY' else 'PAPER SELL RECORDED'
-            next_action = (f'Approved initial weight 10% (${budget:,.2f} budget). Hold for income; risk checks continue.'
+            next_action = (f'Recorded initial allocation within the 10% (${budget:,.2f}) cap. Hold for income; risk checks continue.'
                            if side == 'BUY' else 'This quantity was sold in the paper ledger. Review any remaining holding separately.')
             self._queue('trade:' + str(key), f'{action_label}\nDIVIDEND PAPER {side}: {symbol}\n{quantity} shares @ ${price:.2f}'
                         f' | modeled cost ${fee:.2f}\nRecorded {traded_at}\n' + next_action + ' No brokerage order.', now)
@@ -222,7 +269,7 @@ class DividendPortfolioMonitor:
                         f'{kind} distribution for {quantity} eligible shares; declared pay date {pay_day}. '
                         'Modeled cash; final tax character may be unclassified. No brokerage order.', now)
 
-    def _summary_events(self, now, bounds):
+    def _summary_events(self, now, bounds, status=None):
         if bounds is None:
             return
         eastern = now.astimezone(EASTERN)
@@ -232,7 +279,7 @@ class DividendPortfolioMonitor:
         while first < day and not self._calendar().get_session(first).get('is_trading_day'):
             first += timedelta(days=1)
         first_slot = EASTERN.localize(datetime.combine(first, datetime.min.time())) + timedelta(hours=10)
-        status = self.status(now)
+        status = status if status is not None else self.status(now)
         body = format_dividend_plan_message(status, start_date=status['start_date'])
         body += '\nVerified reference as of: ' + str(getattr(self, 'reference_as_of', 'unavailable'))
         missing = getattr(self, 'missing_verified_events', list(CANDIDATES))
@@ -342,6 +389,22 @@ class DividendPortfolioMonitor:
                     break
                 store.mark_delivered(proposal['id'], now=self._now())
 
+    @staticmethod
+    def _decision(symbol, action, gate, reasons, **details):
+        return {'symbol': symbol, 'action': action, 'gate': gate,
+                'reasons': list(reasons), **details}
+
+    def _persist_decisions(self, decisions, now, scan_id):
+        records = [{**decisions[symbol], 'decided_at': now.isoformat(), 'scan_id': scan_id}
+                   for symbol in CANDIDATES]
+        with self._connection() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            for item in records:
+                conn.execute('INSERT OR REPLACE INTO dividend_scan_decisions VALUES(?,?,?,?,?)',
+                             (item['symbol'], item['action'], json.dumps(item, allow_nan=False),
+                              now.isoformat(), scan_id))
+        return records
+
     def scan(self, deliver=True):
         now = self._now()
         status = self.status(now)
@@ -356,6 +419,7 @@ class DividendPortfolioMonitor:
             conn.execute('INSERT OR REPLACE INTO dividend_monitor_lock VALUES(1,?,?)',
                          (owner, (now + timedelta(minutes=30)).isoformat()))
         errors, event_checks = [], {}
+        self.reference_checks = {}
         try:
             try:
                 qualified, reference_date, reference_age = self._import_reference(now, errors)
@@ -364,8 +428,34 @@ class DividendPortfolioMonitor:
                 qualified, reference_date, reference_age = set(), None, None
                 self.reference_as_of = 'unavailable'
                 self.missing_verified_events = list(CANDIDATES)
+                self.reference_checks = {symbol: {'eligible': False, 'action': 'WAIT', 'gate': 'reference',
+                    'reasons': ['Verified dividend research is unavailable: ' + str(error)]} for symbol in CANDIDATES}
             self.portfolio.process_payments(now=self._now())
-            bounds = self._bounds(self._now())
+            try:
+                bounds = self._bounds(self._now())
+            except Exception as error:
+                errors.append({'session': str(error)})
+                bounds = None
+            current = self.portfolio.status(self._now())
+            held_positions = {row['symbol']: row for row in current['positions']}
+            decisions = {}
+            for symbol in CANDIDATES:
+                if symbol in held_positions:
+                    position = held_positions[symbol]
+                    decisions[symbol] = self._decision(symbol, 'HOLD', 'holding',
+                        ['Already held in the dividend paper ledger; no additional purchase'],
+                        quantity=position['quantity'], price=position['last_price'])
+                elif symbol not in qualified:
+                    check = self.reference_checks.get(symbol, {})
+                    decisions[symbol] = self._decision(symbol, check.get('action', 'WAIT'),
+                        check.get('gate', 'reference'), check.get('reasons') or
+                        ['Current verified dividend research is unavailable; no paper purchase'])
+                elif not status['entry_research_enabled']:
+                    decisions[symbol] = self._decision(symbol, 'WAIT', 'automation',
+                        ['Automatic dividend allocation is disabled; no paper purchase'])
+                else:
+                    decisions[symbol] = self._decision(symbol, 'WAIT', 'session',
+                        ['Waiting for a confirmed regular exchange session and the initial 30-minute window'])
             if bounds and bounds[0] <= self._now() < bounds[1]:
                 with self._connection() as conn:
                     already = {row[0] for row in conn.execute("SELECT DISTINCT symbol FROM dividend_trades WHERE side='BUY'")}
@@ -388,16 +478,34 @@ class DividendPortfolioMonitor:
                         actual_held = {row['symbol'] for row in actual['positions']}
                 for symbol in CANDIDATES:
                     if symbol not in held and (symbol in used_today or symbol in actual_held):
+                        decisions[symbol] = self._decision(symbol, 'WAIT', 'existing_request',
+                            ['An existing proposal or separately confirmed holding prevents another paper entry'])
                         continue
                     if symbol not in held and (not status['entry_research_enabled']
                                                 or symbol in already or symbol not in qualified):
+                        if symbol in already:
+                            decisions[symbol] = self._decision(symbol, 'WAIT', 'prior_entry',
+                                ['Initial paper allocation was previously recorded and sold; automatic re-entry is disabled'])
                         continue
+                    gate = 'quote'
                     try:
                         quote, committed = self._quote(symbol, self._now(), bounds)
                         if symbol in held:
                             self.portfolio.mark_positions({symbol: quote}, now=committed)
+                            decisions[symbol] = self._decision(symbol, 'HOLD', 'holding',
+                                ['Existing paper holding marked with a fresh price; no additional purchase'],
+                                quantity=held_positions[symbol]['quantity'], price=quote['price'])
                         elif committed >= bounds[0] + timedelta(minutes=30):
+                            if getattr(self.config, 'DIVIDEND_SAFETY_REQUIRED', False):
+                                gate = 'financial_review'
+                                safety = self.safety.evaluate(symbol, now=committed)
+                                if not safety['eligible']:
+                                    decisions[symbol] = self._decision(symbol,
+                                        'REJECTED' if safety['status'] in {'BLOCKED', 'REVIEW'} else 'WAIT',
+                                        gate, safety['reasons'])
+                                    continue
                             if getattr(self.config, 'EVENT_RISK_ENABLED', False):
+                                gate = 'event'
                                 try:
                                     if self.event_risk is None:
                                         from event_risk import EventRiskService
@@ -411,13 +519,16 @@ class DividendPortfolioMonitor:
                                 event_checks[symbol] = check
                                 if not check['eligible']:
                                     errors.append({'symbol': symbol, 'event_gate': '; '.join(check['reasons'])})
+                                    decisions[symbol] = self._decision(symbol, 'WAIT', gate, check['reasons'])
                                     continue
+                            gate = 'cash'
                             cash = self.portfolio.status(committed)['cash']
                             available = min(cash, actual_cash) if actual_cash is not None else cash
                             budget = min(self.portfolio.policy['capital'] / 10, max(0, available-reserved_cash))
                             maximum = quote['price'] * (1 + float(getattr(self.config, 'PAPER_PROPOSAL_PRICE_BUFFER_PCT', .0025))) if proposal_mode else quote['price']
                             quantity = math.floor(budget / (maximum * 1.0005))
                             if quantity > 0:
+                                gate = 'allocation'
                                 exposure = self.safety.allocation_check(symbol, self.portfolio.status(committed)['positions'],
                                                                         quantity*maximum*1.0005, self.portfolio.policy['capital'])
                                 if not exposure['eligible']:
@@ -441,19 +552,49 @@ class DividendPortfolioMonitor:
                                     if created['status'] in {'OPEN', 'PENDING_DELIVERY', 'EXECUTING'}:
                                         reserved_cash += created['budget']
                                         used_today.add(symbol)
+                                    decisions[symbol] = self._decision(symbol, 'WAIT', 'proposal_mode',
+                                        ['Legacy proposal mode produced no paper fill; automatic paper entries are disabled'],
+                                        proposal_id=created['id'])
                                 else:
+                                    gate = 'ledger_fill'
+                                    with self._connection() as conn:
+                                        previous_id = conn.execute('SELECT coalesce(max(id),0) FROM dividend_trades').fetchone()[0]
                                     self.portfolio.record_paper_buy(symbol, quantity, now=committed, **quote)
+                                    with self._connection() as conn:
+                                        recorded = conn.execute("SELECT id,quantity,price,traded_at FROM dividend_trades "
+                                            "WHERE id>? AND symbol=? AND side='BUY' ORDER BY id LIMIT 1",
+                                            (previous_id, symbol)).fetchone()
+                                    if not recorded or recorded[1] != quantity or abs(recorded[2]-quote['price']) > 1e-8:
+                                        raise RuntimeError('No matching recorded paper trade could be verified')
+                                    decisions[symbol] = self._decision(symbol, 'BUY_RECORDED', gate,
+                                        ['Required research, fresh-price and cash/allocation checks passed; paper purchase recorded'],
+                                        trade_id=recorded[0], quantity=recorded[1], price=recorded[2], recorded_at=recorded[3])
+                            else:
+                                decisions[symbol] = self._decision(symbol, 'WAIT', gate,
+                                    ['Available funded budget cannot cover one whole share and modeled costs'])
                     except Exception as error:
                         errors.append({'symbol': symbol, 'error': str(error)})
+                        decisions[symbol] = self._decision(symbol, 'HOLD' if symbol in held else 'WAIT', gate,
+                            [('Existing paper holding retained; ' if symbol in held else 'No paper purchase: ') + str(error)],
+                            **({'quantity': held_positions[symbol]['quantity'], 'price': held_positions[symbol]['last_price']}
+                               if symbol in held else {}))
             completed = self._now()
             self.scan_errors = errors
             self._risk_events(completed)
             self._synchronize_events(completed)
-            self._summary_events(completed, bounds)
+            self._persist_decisions(decisions, completed, owner)
+            final_status = self.status(completed)
+            final_status.update(reference_as_of=reference_date, reference_age_days=reference_age,
+                                scan_errors=errors, event_risk_checks=event_checks)
+            self._summary_events(completed, bounds, final_status)
+            delivery_error = None
             if deliver:
-                self._deliver(completed)
-            return {**self.status(self._now()), 'reference_as_of': reference_date,
-                    'reference_age_days': reference_age, 'scan_errors': errors, 'event_risk_checks': event_checks}
+                try:
+                    self._deliver(completed)
+                except Exception as error:
+                    delivery_error = type(error).__name__
+                    self.logger.warning('Dividend paper decisions are recorded; notification delivery will retry (%s)', delivery_error)
+            return {**final_status, 'delivery_error': delivery_error}
         finally:
             with self._connection() as conn:
                 conn.execute('DELETE FROM dividend_monitor_lock WHERE owner=?', (owner,))

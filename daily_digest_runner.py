@@ -1,12 +1,14 @@
 import argparse
 import json
 import logging
+import os
 import threading
 import time
 from datetime import datetime, timezone
 import pytz
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from types import SimpleNamespace
 
 import schedule
 
@@ -63,6 +65,7 @@ def should_run_market_job(job_name: str) -> bool:
 
 
 def schedule_weekdays(run_time: str, job_func, *args, **kwargs):
+    schedule_timezone = os.environ.get('TRADING_SCHEDULE_TIMEZONE')
     for weekday in (
         schedule.every().monday,
         schedule.every().tuesday,
@@ -70,7 +73,8 @@ def schedule_weekdays(run_time: str, job_func, *args, **kwargs):
         schedule.every().thursday,
         schedule.every().friday,
     ):
-        weekday.at(run_time).do(job_func, *args, **kwargs)
+        job = weekday.at(run_time, schedule_timezone) if schedule_timezone else weekday.at(run_time)
+        job.do(job_func, *args, **kwargs)
 
 
 def send_digest_once() -> bool:
@@ -104,7 +108,7 @@ def send_digest_once() -> bool:
 
 
 def send_trading_research_once(dry_run=False):
-    """Daily research for the funded general book, separate from entry signals."""
+    """Research, make the funded paper decision, then report the recorded outcome."""
     from data_provider import MarketDataProvider
     from recommendation_engine import TopRecommendationEngine
     from stock_screener import StockScreener
@@ -118,12 +122,16 @@ def send_trading_research_once(dry_run=False):
         return True
     if not dry_run and not should_run_market_job('general trading research'):
         return True
-    status = campaign_status(config=config)
+    ledger_path = Path(config.SWING_CAMPAIGN_DB_PATH)
+    status = (campaign_status(config=config) if ledger_path.is_file() else
+              {'error': 'The active funded paper ledger is missing; no empty replacement was created'})
     from portfolio_actions import enrich_trading_status
     status = enrich_trading_status(status, config=config)
     research, research_error = None, False
+    execution = {'research_run_id': None, 'paper_decisions': [],
+                 'scan_skipped': 'Research unavailable; no new paper decision could be verified'}
     try:
-        # Research creates no broker client and never calls a paper fill path.
+        # This context has market data and the funded paper book, no broker.
         provider = MarketDataProvider()
         size = max(5, min(120, int(config.TOP_RECOMMENDATIONS_UNIVERSE_SIZE)))
         symbols = StockScreener(provider).get_smart_watchlist(size=size)
@@ -133,12 +141,27 @@ def send_trading_research_once(dry_run=False):
             limit=5, universe_size=size,
         )
         research_error = not research.get('candidate_count')
+        if not dry_run and research.get('run_id'):
+            if not ledger_path.is_file():
+                raise ValueError('The active funded paper ledger is missing')
+            context = SimpleNamespace(config=config, data_provider=provider,
+                                      market_calendar=MarketCalendar(), recommendation_engine=engine)
+            monitor = SwingCampaignMonitor(config=config, agent=context)
+            context.swing_campaign = monitor.campaign
+            execution = monitor.scan(research_run_id=research['run_id'], deliver=False)
+            status = execution
+        elif dry_run:
+            execution = {'research_run_id': research.get('run_id'), 'preview': True,
+                         'paper_decisions': [], 'scan_skipped': 'Preview only; paper trading was not run.'}
     except Exception:
         research_error = True
         logger.exception('General trading research unavailable; reporting the data gap')
+        if ledger_path.is_file():
+            status = campaign_status(config=config)
+    status = enrich_trading_status(status, config=config)
     body = format_trading_research_message(status, research=research,
                                           research_error=research_error,
-                                          as_of=datetime.now(timezone.utc))
+                                          as_of=datetime.now(timezone.utc), execution=execution)
     if dry_run:
         print(body)
         return True

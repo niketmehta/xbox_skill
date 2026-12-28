@@ -14,12 +14,17 @@ plain messages such as `NVDA`, `$AAPL`, `MSFT week`, or `Should I buy AMD?`.
 2. Use `WEEK` unless the user explicitly says `month` or `monthly`; then use `MONTH`.
 3. If there is no clear ticker or there are multiple tickers, ask for exactly one
    ticker and do not run a command.
-4. Run this command with the validated values:
-
-   `/home/trader/xbox_skill/.venv/bin/python /home/trader/xbox_skill/scripts/whatsapp_symbol_council.py SYMBOL --horizon HORIZON`
+4. Resolve the owner's installed app and loopback dashboard URL from their
+   existing setup. In the portable `paper-stock-council` skill, the app lives
+   under `assets/app`; use the owner's private runtime Python. Run
+   `scripts/whatsapp_symbol_council.py SYMBOL --horizon HORIZON` from that app.
+   For a custom dashboard port, set `TRADING_DASHBOARD_URL` to its configured
+   loopback origin for this command. Do not reuse another owner's server path.
 
 5. Return the command's stdout as the reply. Do not reinterpret or override its
    verdict. If it fails, return its error text.
 
-This workflow is analysis-only. Never place, submit, modify, or cancel an order in
-response to a symbol message.
+The published stock-picker response includes its automatic funded paper decision.
+BUY requires a recorded simulated fill; HOLD requires an existing paper holding.
+Other checks show WAIT/REJECTED and need no reply. Preserve the paper-only switches;
+never place, submit, modify, or cancel a brokerage order from a symbol message.

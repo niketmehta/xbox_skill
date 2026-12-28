@@ -259,6 +259,149 @@ class DividendRunnerTests(unittest.TestCase):
         self.assertIn('Actual ledger cash credited in 2027-01: $24.00', body)
         self.assertIn('Cash credited for 2027-01 declared pay dates: $0.00', body)
 
+    def checked_candidate(self):
+        """A complete sourced test review, never a production issuer assertion."""
+        self.config.PAPER_PROPOSALS_ENABLED = False
+        self.config.DIVIDEND_SAFETY_REQUIRED = self.config.DIVIDEND_REQUIRE_VERIFIED_EVENT = True
+        self.reference['stocks'] = {'O': self.reference['stocks']['O']}
+        item = self.reference['stocks']['O']
+        item['ex_date_verified'] = True
+        item['events'] = [dict(amount_per_share=1, ex_date='2026-12-22', pay_date='2026-12-28',
+                              declared_at=item['declared_at'], source_url=item['source_url'],
+                              kind='regular', currency='USD', payments_per_year=12)]
+        source = item['source_url']
+        self.review = {
+            'period_start': '2026-01-01', 'period_end': '2026-09-30',
+            'published_at': '2026-10-28T12:00:00Z', 'reviewed_at': '2026-12-20T12:00:00Z',
+            'source_url': source,
+            'coverage': {'method': 'affo', 'numerator': 130, 'regular_dividends': 100,
+                         'unit': 'USD', 'period_start': '2026-01-01', 'period_end': '2026-09-30'},
+            'debt': {'metric': self.monitor.safety.expected_debt_metric('O'), 'value': 3, 'as_of': '2026-09-30'},
+            'valuation': {'acceptable': True, 'basis': 'Supplied current valuation review for the test fixture',
+                          'observed_at': '2026-12-20T12:00:00Z', 'source_url': source},
+            'dividend_history': {'cut_or_suspension': False, 'lookback_start': '2025-12-20',
+                                 'lookback_end': '2026-12-20', 'reviewed_at': '2026-12-20T12:00:00Z',
+                                 'source_url': source},
+        }
+        check = self.monitor.safety.record_review('O', self.review, now=self.now)
+        self.assertTrue(check['eligible'], check)
+
+    def test_one_research_scan_records_the_funded_buy_without_a_proposal_or_confirmation(self):
+        self.checked_candidate()
+        with patch('dividend_runner.PaperProposalStore') as proposals:
+            result = self.monitor.scan(deliver=False)
+        proposals.assert_not_called()
+        by_symbol = {row['symbol']: row for row in result['paper_decisions']}
+        self.assertEqual(set(by_symbol), set(CANDIDATES))
+        self.assertEqual(result['decisions'], result['paper_decisions'])
+        decision = by_symbol['O']
+        self.assertEqual(decision['action'], 'BUY_RECORDED')
+        self.assertEqual(decision['quantity'], 24)
+        self.assertGreater(decision['trade_id'], 0)
+        self.assertAlmostEqual(result['cash'], 22598.8)
+        self.assertEqual(result['positions'][0]['quantity'], decision['quantity'])
+        with self.monitor._connection() as conn:
+            trade = conn.execute('SELECT symbol,quantity,price FROM dividend_trades WHERE id=?',
+                                 (decision['trade_id'],)).fetchone()
+            self.assertEqual(trade, ('O', decision['quantity'], decision['price']))
+            self.assertIsNone(conn.execute("SELECT name FROM sqlite_master WHERE name='paper_buy_proposals'").fetchone())
+        summary = next(body for key, body, _ in self.outbox() if key.startswith('week:'))
+        self.assertIn('BUY RECORDED: O | 24 shares @ $100.00', summary)
+        self.assertIn('Cash $22,598.80', summary)
+        self.assertIn('WAIT: ADC', summary)
+        self.assertNotIn('Target allocation', summary)
+        self.assertNotIn('Proposed allocation', summary)
+
+    def test_restart_persists_hold_decisions_and_never_refills_the_initial_purchase(self):
+        self.checked_candidate()
+        self.monitor.scan(deliver=False)
+        self.now += timedelta(minutes=5)
+        again = self.monitor.scan(deliver=False)
+        self.assertEqual(again['decision_counts']['BUY_RECORDED'], 0)
+        self.assertEqual(again['decision_counts']['HOLD'], 1)
+        restarted = DividendPortfolioMonitor(self.config, self.portfolio, clock=lambda: self.now)
+        saved = restarted.status(self.now)
+        self.assertEqual(saved['paper_decisions'], again['paper_decisions'])
+        with self.monitor._connection() as conn:
+            self.assertEqual(conn.execute('SELECT count(*) FROM dividend_trades').fetchone()[0], 1)
+        self.assertEqual(sum(key.startswith('trade:') for key, _, _ in self.outbox()), 1)
+
+    def test_missing_and_failed_financial_research_waits_or_rejects_without_a_buy(self):
+        self.checked_candidate()
+        self.review['coverage']['numerator'] = 80
+        self.monitor.safety.record_review('O', self.review, now=self.now)
+        result = self.monitor.scan(deliver=False)
+        decisions = {row['symbol']: row for row in result['paper_decisions']}
+        self.assertEqual(decisions['O']['action'], 'REJECTED')
+        self.assertEqual(decisions['O']['gate'], 'financial_review')
+        self.assertIn('exceed', ' '.join(decisions['O']['reasons']))
+        self.assertEqual(decisions['ADC']['action'], 'WAIT')
+        self.assertEqual(result['cash'], 25000)
+        self.provider.get_intraday_data.assert_not_called()
+
+    def test_unknown_review_and_unverified_ex_date_each_explain_why_cash_waits(self):
+        self.config.DIVIDEND_SAFETY_REQUIRED = True
+        first = self.monitor.scan(deliver=False)
+        one = first['paper_decisions'][0]
+        self.assertEqual((one['action'], one['gate']), ('WAIT', 'financial_review'))
+        self.assertIn('No sourced dividend-safety review', one['reasons'][0])
+        self.checked_candidate()
+        self.reference['stocks']['O']['ex_date_verified'] = False
+        result = self.monitor.scan(deliver=False)
+        decision = result['paper_decisions'][0]
+        self.assertEqual((decision['action'], decision['gate']), ('WAIT', 'ex_date'))
+        self.assertIn('not verified', decision['reasons'][0])
+        self.assertFalse(result['positions'])
+
+    def test_event_stale_quote_and_cash_gates_emit_no_unfilled_buy_decision(self):
+        self.checked_candidate()
+        self.config.EVENT_RISK_ENABLED = True
+        self.monitor.event_risk = Mock()
+        self.monitor.event_risk.entry_check.return_value = {'eligible': False, 'reasons': ['Known earnings event is too close']}
+        result = self.monitor.scan(deliver=False)
+        self.assertEqual(result['paper_decisions'][0]['gate'], 'event')
+        self.assertEqual(result['paper_decisions'][0]['action'], 'WAIT')
+        self.config.EVENT_RISK_ENABLED = False
+        self.provider.get_intraday_data.side_effect = lambda *args, **kwargs: self.minutes(at=self.now-timedelta(minutes=6))
+        result = self.monitor.scan(deliver=False)
+        self.assertEqual(result['paper_decisions'][0]['gate'], 'quote')
+        self.assertIn('stale', result['paper_decisions'][0]['reasons'][0])
+        self.provider.get_intraday_data.side_effect = lambda *args, **kwargs: self.minutes(price=3000)
+        result = self.monitor.scan(deliver=False)
+        self.assertEqual(result['paper_decisions'][0]['gate'], 'cash')
+        self.assertIn('one whole share', result['paper_decisions'][0]['reasons'][0])
+        self.assertEqual(result['decision_counts']['BUY_RECORDED'], 0)
+        self.assertFalse(result['positions'])
+
+    def test_delivery_exception_cannot_undo_a_researched_and_recorded_paper_purchase(self):
+        self.checked_candidate()
+        self.config.OPENCLAW_ENABLED = True
+        self.notifications.send_openclaw_whatsapp.side_effect = RuntimeError('test delivery outage')
+        result = self.monitor.scan()
+        self.assertEqual(result['delivery_error'], 'RuntimeError')
+        self.assertEqual(result['paper_decisions'][0]['action'], 'BUY_RECORDED')
+        self.assertEqual(result['positions'][0]['quantity'], 24)
+        self.assertTrue(any(key.startswith('trade:') and sent is None for key, _, sent in self.outbox()))
+        self.notifications.send_openclaw_whatsapp.side_effect = None
+        self.notifications.send_openclaw_whatsapp.return_value = True
+        retry = self.monitor.scan()
+        self.assertEqual(retry['paper_decisions'][0]['action'], 'HOLD')
+        with self.monitor._connection() as conn:
+            self.assertEqual(conn.execute('SELECT count(*) FROM dividend_trades').fetchone()[0], 1)
+
+    def test_missing_session_and_reference_are_explicit_wait_decisions(self):
+        self.calendar.get_session.side_effect = RuntimeError('test calendar unavailable')
+        result = self.monitor.scan(deliver=False)
+        self.assertEqual(result['decision_counts']['WAIT'], len(CANDIDATES))
+        self.assertTrue(all(row['gate'] == 'session' for row in result['paper_decisions']))
+        self.assertTrue(any('session' in error for error in result['scan_errors']))
+        self.calendar.get_session.side_effect = self.session
+        self.monitor._reference.side_effect = RuntimeError('test reference unavailable')
+        result = self.monitor.scan(deliver=False)
+        self.assertTrue(all(row['gate'] == 'reference' for row in result['paper_decisions']))
+        self.assertIn('reference unavailable', result['paper_decisions'][0]['reasons'][0])
+        self.assertEqual(result['cash'], 25000)
+
 
 if __name__ == '__main__':
     unittest.main()

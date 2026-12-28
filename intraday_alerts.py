@@ -145,7 +145,15 @@ class IntradayCouncilAlerts:
                     summary['skipped'][reason] += 1
                     self.logger.info('Intraday council %s skipped: %s', symbol, reason)
                     continue
-                result = self.agent.get_symbol_council_recommendation(symbol, self.config.TOP_RECOMMENDATIONS_HORIZON)
+                # Internal alert screening is analysis, not a published user
+                # stock-picker request. Do not invoke the funded dispatch hook.
+                engine = getattr(self.agent, 'recommendation_engine', None)
+                analyze = getattr(engine, 'get_symbol_recommendation', None)
+                if callable(analyze):
+                    result = analyze(symbol, self.config.TOP_RECOMMENDATIONS_HORIZON)
+                else:
+                    result = self.agent.get_symbol_council_recommendation(
+                        symbol, self.config.TOP_RECOMMENDATIONS_HORIZON)
                 summary['evaluated'] += 1
                 reason = self._eligible(result, price)
                 if reason:

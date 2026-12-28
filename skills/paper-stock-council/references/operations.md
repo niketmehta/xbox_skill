@@ -1,0 +1,120 @@
+# Run and understand the app
+
+Use one runtime home consistently. All examples assume the current directory is the installed skill folder and `STATE_HOME` is the owner's absolute runtime path.
+
+```text
+python scripts/paper_agent.py doctor --home "STATE_HOME"
+python scripts/paper_agent.py status --home "STATE_HOME"
+python scripts/paper_agent.py serve --home "STATE_HOME" --host 127.0.0.1 --port 5001
+python scripts/paper_agent.py scheduler --home "STATE_HOME"
+```
+
+Run `serve` and `scheduler` in separate terminals or supervised processes. The dashboard binds to loopback; making it accessible from another device is a separate hosting task, not a default installation step. Codex does not need to stay open once the processes are running under their supervisor.
+
+## Analyze one stock
+
+With this owner's app serving, request a single-symbol council analysis from the skill directory:
+
+```text
+python assets/app/scripts/whatsapp_symbol_council.py NVDA --horizon WEEK
+```
+
+Use `--horizon MONTH` for longer-horizon research. The helper defaults to `http://127.0.0.1:5001`; set `TRADING_DASHBOARD_URL` to the owner's loopback origin for another port. This published stock-picker request runs the funded paper decision automatically. Its final response reports a recorded BUY, an existing HOLD, or WAIT/REJECTED with a reason. The funded book's actual stop, target and planning window govern any fill. The helper itself prints locally rather than sending a WhatsApp message; the owner-only scheduler can separately deliver its recorded-fill receipt. No brokerage order is submitted.
+
+## What runs automatically
+
+The scheduler maintains paper scans, protective price checks, sourced news and calendar evidence, optional owner notifications, live-value observations, and learning/comparison jobs. Independent workers prevent slow source polling or message delivery from holding up price monitoring. They retry temporary failures; a running process alone does not prove every source is healthy.
+
+The dashboard normally polls observed values every 15 seconds while visible. Collection slows when the market is closed. General-trading scans, candidate research, dividend reviews, and provider caches have different cadences; consult the owner's configuration and timestamps instead of treating every value as a new tick. A quote feed can be delayed, incomplete, or stale.
+
+These services operate without LLM calls. The local learning memory retrieves saved outcomes and adjusts bounded research inputs; it does not retrain a language model or prove the strategy will improve. Skill invocation uses the host assistant. Optional OpenClaw free-form messages, heartbeats, or agent jobs may independently use a model even when its console is idle.
+
+## Read the two books correctly
+
+General-trading research and funded paper entries share one signal-strength
+minimum, provisionally 30/100 for a new installation. This is a rule-based score,
+not a probability of profit. Passing it allows further price, entry, event and
+risk checks; it does not record a purchase. Saved research and scan diagnostics
+identify the applied threshold and rejection reasons. Dividend safety is separate.
+
+| Display or alert | Meaning |
+| --- | --- |
+| General trading / dividend income | Separate paper portfolios, normally $25,000 each at initialization |
+| Combined paper equity | The sum of those two books, not a third investment |
+| Paper equity estimate | Cash plus held-share values and applicable unpaid dividend receivables; latest marks may differ from saved ledger marks |
+| Screening candidate | Internal research input; final paper-entry checks run before a published BUY decision |
+| Recorded PAPER BUY | A simulated holding exists; no broker purchase or reply is required |
+| Trading PAPER SELL / recorded exit | A simulated trading position was closed according to the recorded rule |
+| Dividend SELL REVIEW | A risk or income-thesis review is needed; this alert does not record a sale |
+| Research baseline / old sandbox | Evaluation records outside the two funded books |
+
+The history chart contains only saved observations for this installation. A single point or empty time window is valid. Longer histories may be sampled; stale marks are labeled. Source news has publication times, while calendar events describe scheduled times. Date-only events remain date-only and show that their release time is unconfirmed.
+
+## Diagnose a quiet portfolio
+
+Start with `doctor`, `status`, the dashboard's source-health chips, and the affected process log under `STATE_HOME/logs`. Use saved entry diagnostics and dividend safety reasons before fetching more data or changing thresholds.
+
+Typical causes are an upcoming start session, a closed market, stale data, insufficient cash or risk capacity, the loss pause, an entry price outside its rules, a known event window, or missing dividend evidence. Keep the allocation in cash until its actual condition clears. Do not fabricate an entry to make the dashboard look active.
+
+News coverage is bounded polling, not a comprehensive wire. An unavailable earnings or BLS source is missing coverage, not a clearance to trade. SEC being disabled by choice should remain visible as disabled. Macro observations provide dated context; the app does not automatically infer the direction of an interest-rate decision or rewrite its strategy.
+
+Dividend stocks need current payout-coverage, leverage, valuation, dividend-history, and verified future ex-date/payment evidence. Bundled records may be partial or old. Automatic scanning can therefore continue with no dividend purchases until those reviews are supplied. See [maintenance.md](maintenance.md).
+
+## Keep it running
+
+For unattended operation, supervise the web and scheduler processes independently, set their working directory to the installed skill, and pass the same absolute `--home` to both. The helper runs application children from the home's `work` directory with its private configuration. Use the helper's selected environment rather than an unrelated system Python.
+
+An operating-system service or scheduled task should restart a failed process and start it after reboot. Avoid launching duplicate schedulers for the same home. Closing an unsupervised terminal stops the service; leaving the assistant chat open does not replace process supervision.
+
+### Linux: systemd user services
+
+This example assumes the skill is at `~/.agents/skills/paper-stock-council` and state is at `~/.paper-stock-council/personal`. Adjust both paths if installed elsewhere. Create `~/.config/systemd/user/paper-stock-scheduler.service`:
+
+```ini
+[Unit]
+Description=Paper Stock Council scheduler
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.agents/skills/paper-stock-council
+ExecStart="%h/.paper-stock-council/personal/venv/bin/python" "%h/.agents/skills/paper-stock-council/scripts/paper_agent.py" scheduler --home "%h/.paper-stock-council/personal"
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=default.target
+```
+
+Create a second file, `paper-stock-web.service`, with the same settings and a web description, replacing `ExecStart` with:
+
+```ini
+ExecStart="%h/.paper-stock-council/personal/venv/bin/python" "%h/.agents/skills/paper-stock-council/scripts/paper_agent.py" serve --home "%h/.paper-stock-council/personal" --host 127.0.0.1 --port 5001
+```
+
+After stopping any foreground copies, enable both services:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now paper-stock-web.service paper-stock-scheduler.service
+systemctl --user status paper-stock-web.service paper-stock-scheduler.service
+```
+
+To start this user's services at boot and retain them after logout, enable lingering for the current account with `loginctl enable-linger`; host policy may require administrator authorization. These examples follow systemd's [service configuration](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html) and [user-session lingering](https://www.freedesktop.org/software/systemd/man/257/systemd-run.html) behavior.
+
+### Windows: Task Scheduler
+
+Create two tasks with **Create Task**, named `Paper Stock Council Web` and `Paper Stock Council Scheduler`. Use the owner's account and **Run whether user is logged on or not** for unattended startup. Windows may ask for that account's sign-in credentials; enter them into Windows.
+
+Give each task an **At startup** trigger with a short delay. Configure **Start a program** as follows, replacing `STATE_HOME` and `SKILL_DIR` with absolute paths:
+
+| Field | Web task | Scheduler task |
+| --- | --- | --- |
+| Program/script | `STATE_HOME\venv\Scripts\python.exe` | Same interpreter |
+| Arguments | `"SKILL_DIR\scripts\paper_agent.py" serve --home "STATE_HOME" --host 127.0.0.1 --port 5001` | `"SKILL_DIR\scripts\paper_agent.py" scheduler --home "STATE_HOME"` |
+| Start in | `SKILL_DIR`, without quote characters | Same directory |
+
+In **Settings**, allow on-demand runs, enable restart on failure every minute, and select **Do not start a new instance** if already running. Clear the maximum running-time limit so a healthy daemon is not stopped after several days. Review power/sleep conditions for the machine. See Microsoft's [Task Scheduler](https://learn.microsoft.com/en-us/windows/win32/taskschd/task-scheduler-start-page) and [restart/runtime settings](https://learn.microsoft.com/en-us/powershell/module/scheduledtasks/new-scheduledtasksettingsset) references.
+
+Stop foreground copies, run both tasks, and check that they remain **Running**. Verify fresh source timestamps and the local dashboard, then confirm startup after a planned reboot. A sleeping or powered-off computer cannot monitor markets.
+
+Check log growth, free disk space, data-provider access, and source health periodically. The paper app can keep collecting unattended, but credentials, provider changes, and source-reviewed dividend facts still need maintenance.

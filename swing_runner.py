@@ -1,5 +1,6 @@
 """Scheduled paper portfolio monitoring; deliberately has no broker dependency."""
 
+import json
 import logging
 import math
 import sqlite3
@@ -13,7 +14,7 @@ from uuid import uuid4
 import pandas as pd
 import pytz
 
-from config import Config
+from config import Config, recommendation_confidence_floor
 from swing_campaign import SwingCampaign
 from trade_presentation import trade_presentation
 
@@ -88,6 +89,12 @@ class SwingCampaignMonitor:
         with closing(sqlite3.connect(self.campaign.db_path)) as conn, conn:
             conn.execute('CREATE TABLE IF NOT EXISTS campaign_scan_lock (id INTEGER PRIMARY KEY, owner TEXT, expires_at TEXT)')
             conn.execute('CREATE TABLE IF NOT EXISTS campaign_research_lock (id INTEGER PRIMARY KEY, owner TEXT, expires_at TEXT)')
+            conn.execute('''CREATE TABLE IF NOT EXISTS campaign_research_requests (
+                run_id TEXT PRIMARY KEY, generated_at TEXT NOT NULL, session_date TEXT NOT NULL,
+                requested_at TEXT NOT NULL, last_attempt_at TEXT, attempt_count INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL, symbols_json TEXT NOT NULL, outcome_json TEXT)''')
+            conn.execute('CREATE INDEX IF NOT EXISTS campaign_research_requests_due '
+                         'ON campaign_research_requests(status,session_date,last_attempt_at,requested_at)')
 
     def _context(self):
         if self.agent is None:
@@ -127,8 +134,16 @@ class SwingCampaignMonitor:
     def _refresh_research(self):
         from stock_screener import StockScreener
         agent = self._context()
-        symbols = StockScreener(agent.data_provider).get_smart_watchlist(size=100)
-        agent.recommendation_engine.get_top_recommendations(symbols=symbols, horizon='WEEK', limit=10, universe_size=100)
+        watched = self._requested_watch_symbols(self.clock())
+        smart = StockScreener(agent.data_provider).get_smart_watchlist(size=100)
+        symbols = list(dict.fromkeys(watched + list(smart or [])))[:120]
+        research = agent.recommendation_engine.get_top_recommendations(
+            symbols=symbols, horizon='WEEK', limit=10, universe_size=len(symbols))
+        if isinstance(research, dict) and research.get('run_id'):
+            # The saved batch immediately enters the same funded decision path.
+            # A concurrent scan lease returns WAIT; the normal monitor retries.
+            return self.scan(research_run_id=research['run_id'], deliver=True)
+        return research
 
     def _start_research(self):
         """Research never blocks the next protective scan. Lease spans processes."""
@@ -343,25 +358,275 @@ class SwingCampaignMonitor:
             self.logger.warning('Proposal pause audit unavailable (%s)', type(error).__name__)
         return []
 
-    def scan(self, deliver=True, refresh_research=False):
+    def _research_payload(self, run_id):
+        """Read one stored research batch without creating or changing its DB."""
+        path = Path(self._context().recommendation_engine.db_path)
+        if not path.is_file():
+            raise ValueError('Stored research batch unavailable')
+        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+            columns = {row[1] for row in conn.execute('PRAGMA table_info(recommendation_runs)')}
+            if 'run_id' in columns:
+                rows = conn.execute('SELECT payload_json FROM recommendation_runs WHERE run_id=? LIMIT 2',
+                                    (run_id,)).fetchall()
+            else:
+                # Older local stores may identify runs only inside the payload.
+                rows = conn.execute('SELECT payload_json FROM recommendation_runs '
+                                    'ORDER BY generated_at DESC LIMIT 500').fetchall()
+        matches = []
+        for row in rows:
+            try:
+                payload = json.loads(row[0])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(payload, dict) and payload.get('run_id') == run_id:
+                matches.append(payload)
+        if len(matches) != 1:
+            raise ValueError('Exact stored research batch unavailable or ambiguous')
+        return matches[0]
+
+    def _enqueue_research_request(self, run_id, now):
+        """Remember valid published requests even when another scan owns the lease."""
+        try:
+            if (not isinstance(run_id, str) or not 0 < len(run_id) <= 128
+                    or any(ord(char) < 32 for char in run_id)):
+                return False
+            payload = self._research_payload(run_id)
+            if (not isinstance(payload.get('recommendations'), list)
+                    or not isinstance(payload.get('candidate_snapshot', []), list)):
+                return False
+            generated = pd.Timestamp(payload.get('generated_at'))
+            if pd.isna(generated) or generated.tzinfo is None or generated > pd.Timestamp(now):
+                return False
+            generated = generated.tz_convert('UTC')
+            session_day = generated.tz_convert('US/Eastern').date().isoformat()
+            today = now.astimezone(pytz.timezone('US/Eastern')).date().isoformat()
+            symbols = []
+            for key in ('recommendations', 'candidate_snapshot'):
+                for pick in payload.get(key) if isinstance(payload.get(key), list) else []:
+                    if (not isinstance(pick, dict) or str(pick.get('action') or '').upper() != 'BUY'
+                            or pick.get('asset_scope_eligible') is False):
+                        continue
+                    symbol = str(pick.get('symbol') or '').strip().upper()
+                    if (0 < len(symbol) <= 15 and symbol.replace('.', '').replace('-', '').isalnum()
+                            and symbol not in symbols and len(symbols) < 120):
+                        symbols.append(symbol)
+            with closing(sqlite3.connect(self.campaign.db_path, timeout=10)) as conn, conn:
+                conn.execute("UPDATE campaign_research_requests SET status='EXPIRED' "
+                             "WHERE status='PENDING' AND session_date<?", (today,))
+                conn.execute('''INSERT OR IGNORE INTO campaign_research_requests
+                    (run_id,generated_at,session_date,requested_at,status,symbols_json) VALUES(?,?,?,?,?,?)''',
+                    (run_id, generated.isoformat(), session_day, now.isoformat(),
+                     'EXPIRED' if session_day < today else 'PENDING', json.dumps(symbols)))
+            return True
+        except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError):
+            return False
+
+    def _pending_research_request(self, now):
+        today = now.astimezone(pytz.timezone('US/Eastern')).date().isoformat()
+        with closing(sqlite3.connect(self.campaign.db_path, timeout=10)) as conn, conn:
+            conn.execute("UPDATE campaign_research_requests SET status='EXPIRED' "
+                         "WHERE status='PENDING' AND session_date<?", (today,))
+            conn.execute("DELETE FROM campaign_research_requests WHERE status!='PENDING' AND requested_at<?",
+                         ((now - timedelta(days=30)).isoformat(),))
+            row = conn.execute('''SELECT run_id FROM campaign_research_requests
+                WHERE status='PENDING' AND session_date=?
+                ORDER BY COALESCE(last_attempt_at,requested_at),attempt_count,requested_at,run_id LIMIT 1''',
+                               (today,)).fetchone()
+        return row[0] if row else None
+
+    def _requested_watch_symbols(self, now):
+        """Carry recent requested symbols into fresh research, never old fills."""
+        symbols = []
+        with closing(sqlite3.connect(self.campaign.db_path, timeout=10)) as conn:
+            rows = conn.execute('''SELECT symbols_json FROM campaign_research_requests
+                WHERE requested_at>=? ORDER BY requested_at DESC,run_id LIMIT 120''',
+                                ((now - timedelta(days=7)).isoformat(),)).fetchall()
+        for row in rows:
+            try:
+                values = json.loads(row[0])
+            except (TypeError, ValueError):
+                continue
+            for symbol in values if isinstance(values, list) else []:
+                if (not isinstance(symbol, str) or not 0 < len(symbol) <= 15
+                        or not symbol.replace('.', '').replace('-', '').isalnum()):
+                    continue
+                if symbol not in symbols:
+                    symbols.append(symbol)
+                    if len(symbols) == 120:
+                        return symbols
+        return symbols
+
+    def _report_paper_decisions(self, status, research_run_id=None):
+        result = self._with_paper_decisions(status, research_run_id)
+        run_id = result.get('research_run_id')
+        now = self.clock()
+        if run_id and self._enqueue_research_request(run_id, now):
+            decisions = result.get('paper_decisions') or []
+            complete = (not result.get('paper_decision_error') and
+                        all(row.get('action') in {'BUY_RECORDED', 'HOLD', 'REJECTED'} for row in decisions))
+            # A stored batch with no BUY ideas has no purchase to retry.
+            outcome = json.dumps({'decisions': decisions, 'reason': result.get('scan_skipped')
+                                  or result.get('paper_decision_error')}, allow_nan=False)
+            with closing(sqlite3.connect(self.campaign.db_path, timeout=10)) as conn, conn:
+                conn.execute('''UPDATE campaign_research_requests SET last_attempt_at=?,
+                    attempt_count=attempt_count+1,status=?,outcome_json=? WHERE run_id=? AND status='PENDING' ''',
+                    (now.isoformat(), 'DONE' if complete else 'PENDING', outcome, run_id))
+        return result
+
+    def _trade_proofs(self, status):
+        """Verify entry/holding IDs against the funded paper ledger itself."""
+        ids = set()
+        for row in list(status.get('new_entries') or []) + list(status.get('positions') or []):
+            if not isinstance(row, dict):
+                continue
+            value = row.get('trade_id', row.get('id'))
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                ids.add(value)
+        if not ids:
+            return {}
+        path = Path(self.campaign.db_path)
+        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute('SELECT t.*,s.id AS signal_id FROM campaign_trades t '
+                                "LEFT JOIN campaign_signals s ON s.event_key='BUY:' || t.id "
+                                'WHERE t.id IN (' + ','.join('?' for _ in ids) + ')', sorted(ids)).fetchall()
+        return {row['id']: dict(row) for row in rows}
+
+    def _with_paper_decisions(self, status, research_run_id=None):
+        """Describe recorded outcomes; research alone can never prove a buy."""
+        diagnostics = status.get('scan_diagnostics') or {}
+        run_id = research_run_id or (diagnostics.get('research_filter') or {}).get('selected_run_id')
+        result = {**status, 'research_run_id': run_id, 'paper_decisions': []}
+        if not run_id:
+            return result
+        try:
+            payload = self._research_payload(run_id)
+        except (OSError, sqlite3.Error, ValueError, AttributeError) as error:
+            result['paper_decision_error'] = 'Stored research outcomes unavailable: ' + type(error).__name__
+            return result
+        try:
+            proofs = self._trade_proofs(status)
+        except (OSError, sqlite3.Error, ValueError):
+            proofs = {}
+            result['paper_decision_error'] = 'Recorded paper trades could not be verified'
+        versions = {}
+        for key in ('recommendations', 'candidate_snapshot'):
+            for pick in payload.get(key) if isinstance(payload.get(key), list) else []:
+                if not isinstance(pick, dict) or str(pick.get('action') or '').upper() != 'BUY':
+                    continue
+                symbol = str(pick.get('symbol') or '').strip().upper()
+                if symbol:
+                    versions.setdefault(symbol, []).append(pick)
+
+        def safe_score(pick):
+            raw = pick.get('confidence')
+            try:
+                number = float(raw)
+                return number if (not isinstance(raw, bool) and math.isfinite(number)
+                                  and 0 <= number <= 100 and pick.get('confidence_valid') is not False) else None
+            except (TypeError, ValueError, OverflowError):
+                return None
+
+        entries = {row['symbol']: row for row in status.get('new_entries') or [] if isinstance(row, dict)}
+        held = {row['symbol']: row for row in status.get('positions') or [] if isinstance(row, dict)}
+        ledger_rejections = {row.get('symbol'): row.get('reason') for row in diagnostics.get('ledger_rejections') or []
+                             if isinstance(row, dict)}
+        try:
+            floor = recommendation_confidence_floor(self.config)
+        except ValueError:
+            floor = None
+        for symbol, picks in versions.items():
+            eligible = [pick for pick in picks if pick.get('actionable') and safe_score(pick) is not None
+                        and floor is not None and safe_score(pick) >= floor]
+            pick = (eligible or picks)[0]
+            decision = {'symbol': symbol, 'action': 'WAIT',
+                        'horizon': pick.get('horizon') or payload.get('horizon') or 'WEEK'}
+            score = safe_score(pick)
+            if score is not None:
+                decision['confidence'] = score
+            evidence, action = None, None
+            for candidate, label in ((entries.get(symbol), 'BUY_RECORDED'), (held.get(symbol), 'HOLD')):
+                if candidate is None:
+                    continue
+                proof = proofs.get(candidate.get('trade_id', candidate.get('id')))
+                if (proof and proof['symbol'] == symbol and proof['exit_time'] is None
+                        and proof['quantity'] > 0 and math.isfinite(proof['entry_price']) and proof['entry_price'] > 0):
+                    evidence, action = proof, label
+                    break
+            if evidence is not None:
+                decision.update(action=action, research_horizon=decision['horizon'], horizon='WEEK',
+                                trade_id=evidence['id'], signal_id=evidence['signal_id'],
+                                quantity=evidence['quantity'], entry_price=evidence['entry_price'],
+                                stop_loss=evidence['stop_loss'], target_price=evidence['target_price'],
+                                reason=('Paper purchase recorded in the funded trading book; hold until an exit rule applies.'
+                                        if action == 'BUY_RECORDED' else
+                                        'Already held in the funded paper book; no duplicate purchase.'))
+            elif symbol in (diagnostics.get('research_filter') or {}).get('superseded_symbols', {}):
+                replacement = diagnostics['research_filter']['superseded_symbols'][symbol]
+                reason = (diagnostics.get('entry_rejections', {}).get(symbol)
+                          or 'Superseded by newer same-session research; the older idea cannot purchase')
+                if replacement.get('run_id'):
+                    reason += ' [research batch ' + str(replacement['run_id']) + ']'
+                decision.update(action='REJECTED', reason=reason)
+            elif not eligible and floor is not None:
+                reason = (diagnostics.get('research_filter') or {}).get('rejections', {}).get(symbol)
+                if not reason:
+                    notes = list(str(item) for item in pick.get('objections') or [])
+                    if score is None:
+                        notes.insert(0, 'Research confidence score is missing or invalid')
+                    elif score < floor:
+                        notes.insert(0, f'Signal confidence score {score:g}/100 is below the common floor {floor:g}/100')
+                    if not pick.get('actionable') and not notes:
+                        notes.append('Research BUY did not pass existing council checks')
+                    reason = '; '.join(notes) or 'No actionable research version passed the common entry policy'
+                decision.update(action='REJECTED', reason=reason)
+            else:
+                reason = (status.get('scan_skipped') or status.get('pause_reason')
+                          or diagnostics.get('entry_rejections', {}).get(symbol)
+                          or diagnostics.get('observation_errors', {}).get(symbol)
+                          or ledger_rejections.get(symbol) or diagnostics.get('reason'))
+                research_filter = diagnostics.get('research_filter') or {}
+                selected_symbols = research_filter.get('selected_symbols')
+                if (not status.get('scan_skipped') and not status.get('pause_reason')
+                        and research_filter.get('selected_run_id') == run_id
+                        and isinstance(selected_symbols, list) and symbol not in selected_symbols):
+                    reason = 'Research qualified, but this scan reached its candidate evaluation limit; no simulated fill recorded'
+                if not reason and status.get('status') == 'scheduled':
+                    reason = 'Paper portfolio starts ' + str(status.get('start_date'))
+                if not reason and symbol in (entries.keys() | held.keys()):
+                    reason = 'Paper holding or fill was reported but its ledger record could not be verified'
+                decision['reason'] = reason or 'No simulated fill recorded; fresh entry checks must pass'
+            decision['reason'] = ' '.join(str(decision['reason']).split())[:700]
+            result['paper_decisions'].append(decision)
+        return result
+
+    def scan(self, deliver=True, refresh_research=False, research_run_id=None):
         from swing_scanner import SwingCampaignScanner
         now = self.clock()
         status = self.campaign.status(now=now)
+        if research_run_id:
+            self._enqueue_research_request(research_run_id, now)
+        else:
+            research_run_id = self._pending_research_request(now)
         if not self.config.SWING_CAMPAIGN_ENABLED or status['status'] == 'scheduled':
-            return status
+            return self._report_paper_decisions(status, research_run_id)
         owner = str(uuid4())
+        busy = False
         with closing(sqlite3.connect(self.campaign.db_path)) as conn, conn:
             conn.execute('BEGIN IMMEDIATE')
             row = conn.execute('SELECT expires_at FROM campaign_scan_lock WHERE id=1').fetchone()
             if row and datetime.fromisoformat(row[0]) > now:
-                return {**status, 'scan_skipped': 'another monitor is running'}
-            conn.execute('INSERT OR REPLACE INTO campaign_scan_lock VALUES (1, ?, ?)',
-                         (owner, (now + timedelta(minutes=30)).isoformat()))
+                busy = True
+            else:
+                conn.execute('INSERT OR REPLACE INTO campaign_scan_lock VALUES (1, ?, ?)',
+                             (owner, (now + timedelta(minutes=30)).isoformat()))
+        if busy:
+            return self._report_paper_decisions({**status, 'scan_skipped': 'another monitor is running'}, research_run_id)
         try:
             if not self._session_open(now):
                 if deliver:
                     self._deliver_pending()
-                return {**status, 'scan_skipped': 'outside confirmed exchange session'}
+                return self._report_paper_decisions({**status, 'scan_skipped': 'outside confirmed exchange session'}, research_run_id)
             scanner = SwingCampaignScanner(self._context(), clock=self.clock)
             # Protective exits run before the slower candidate research.
             status = scanner.scan(allow_entries=False)
@@ -374,7 +639,7 @@ class SwingCampaignMonitor:
                 current = self.clock()
                 if self._session_open(current):
                     if getattr(self.config, 'PAPER_PROPOSALS_ENABLED', False):
-                        status = scanner.scan(proposals_only=True)
+                        status = scanner.scan(proposals_only=True, **({'expected_run_id': research_run_id} if research_run_id else {}))
                         try:
                             proposals = self._create_entry_proposals(scanner, status.get('entry_proposals') or [])
                             status['buy_proposals'] = proposals
@@ -389,10 +654,10 @@ class SwingCampaignMonitor:
                             except Exception:
                                 pass  # An audit failure cannot suppress recorded exit delivery.
                     else:
-                        status = scanner.scan()
+                        status = scanner.scan(**({'expected_run_id': research_run_id} if research_run_id else {}))
             if deliver:
                 self._deliver_pending()
-            return {**status, 'scan_diagnostics': getattr(scanner, 'last_scan', {})}
+            return self._report_paper_decisions({**status, 'scan_diagnostics': getattr(scanner, 'last_scan', {})}, research_run_id)
         finally:
             with closing(sqlite3.connect(self.campaign.db_path)) as conn, conn:
                 conn.execute('DELETE FROM campaign_scan_lock WHERE owner=?', (owner,))

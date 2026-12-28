@@ -118,19 +118,21 @@ class SwingCampaignScanner:
         return {"price": price, "observed_at": completed_at.isoformat(),
                 "thesis_exit": False, "reason": "Fresh completed minute close"}, previous_price
 
-    def _latest_candidates(self, now):
+    def _latest_candidates(self, now, expected_run_id=None):
         """Use one latest eligible same-day council run, never historical fills."""
         floor = recommendation_confidence_floor(self.agent.config)
         research_filter = {
             'run_present': False, 'generated_at': None, 'confidence_floor': floor,
+            'requested_run_id': expected_run_id, 'selected_run_id': None,
             'research_buy_count': 0, 'actionable_buy_count': 0, 'eligible_buy_count': 0,
             'below_floor_count': 0, 'invalid_confidence_count': 0,
             'highest_buy_confidence': None, 'rejections': {},
+            'superseded_symbols': {},
         }
         if isinstance(self.last_scan, dict):
             self.last_scan['research_filter'] = research_filter
         day = now.tz_convert("America/New_York").date()
-        eligible_runs = []
+        eligible_runs, current_runs = [], []
         with closing(sqlite3.connect(self.agent.recommendation_engine.db_path)) as conn:
             rows = conn.execute(
                 "SELECT generated_at, payload_json FROM recommendation_runs "
@@ -145,13 +147,26 @@ class SwingCampaignScanner:
                 payload = json.loads(raw_payload)
                 if not isinstance(payload, dict):
                     continue
+                current_runs.append((generated, payload))
+                if expected_run_id is not None and payload.get('run_id') != expected_run_id:
+                    continue
                 eligible_runs.append((generated, payload))
             except (TypeError, ValueError):
                 continue
         if not eligible_runs:
             return []
         generated, payload = max(eligible_runs, key=lambda item: item[0])
-        research_filter.update(run_present=True, generated_at=generated.isoformat())
+        research_filter.update(run_present=True, generated_at=generated.isoformat(),
+                               selected_run_id=payload.get('run_id'))
+        newer_symbols = {}
+        for observed, newer in sorted(current_runs, key=lambda item: item[0]):
+            if observed <= generated:
+                continue
+            for key in ('recommendations', 'candidate_snapshot'):
+                for item in newer.get(key) if isinstance(newer.get(key), list) else []:
+                    if isinstance(item, dict) and item.get('symbol'):
+                        newer_symbols[str(item['symbol']).strip().upper()] = {
+                            'run_id': newer.get('run_id'), 'generated_at': observed.isoformat()}
         by_symbol, research_buys = {}, {}
         picks = [pick for key in ('recommendations', 'candidate_snapshot')
                  for pick in (payload.get(key) if isinstance(payload.get(key), (list, tuple)) else [])]
@@ -164,6 +179,14 @@ class SwingCampaignScanner:
             research_buys.setdefault(symbol, []).append(pick)
         research_filter['research_buy_count'] = len(research_buys)
         for symbol, versions in research_buys.items():
+            if symbol in newer_symbols:
+                replacement = newer_symbols[symbol]
+                reason = ('Superseded by newer research for this stock at '
+                          + replacement['generated_at'] + '; the older idea cannot create a purchase')
+                research_filter['superseded_symbols'][symbol] = replacement
+                research_filter['rejections'][symbol] = reason
+                self.last_scan.setdefault('entry_rejections', {})[symbol] = reason
+                continue
             scored, eligible = [], []
             for pick in versions:
                 value = pick.get('confidence')
@@ -175,6 +198,8 @@ class SwingCampaignScanner:
                 scored.append(score)
                 if pick.get('actionable') and score >= floor:
                     eligible.append({**pick, 'symbol': symbol, 'confidence': score,
+                                     'research_run_id': payload.get('run_id'),
+                                     'confidence_floor': floor,
                                      'generated_at': generated.isoformat()})
             actionable = any(pick.get('actionable') for pick in versions)
             research_filter['actionable_buy_count'] += int(actionable)
@@ -205,6 +230,7 @@ class SwingCampaignScanner:
         limit = max(0, int(getattr(self.agent.config, "SWING_CAMPAIGN_CANDIDATE_LIMIT", 30)))
         selected = sorted(by_symbol.values(), key=lambda pick: self._number(pick.get("council_score")),
                           reverse=True)[:limit]
+        research_filter['selected_symbols'] = [pick['symbol'] for pick in selected]
         research_filter.update(candidate_limit=limit, selected_buy_count=len(selected))
         return selected
 
@@ -239,15 +265,19 @@ class SwingCampaignScanner:
             "target_price": price + 2.5 * distance, "strategy": strategy,
             "generated_at": pick["generated_at"], "observed_at": observation["observed_at"],
             "confidence": self._number(pick.get("confidence")),
+            "confidence_floor": pick.get('confidence_floor'),
+            "research_run_id": pick.get('research_run_id'),
+            "research_generated_at": pick.get('generated_at'),
             "council_score": self._number(pick.get("council_score")),
             "reason": "Confirmed trend, relative strength, liquidity and " + strategy.replace("_", " "),
         }, None
 
-    def scan(self, now=None, allow_entries=True, proposals_only=False):
+    def scan(self, now=None, allow_entries=True, proposals_only=False, expected_run_id=None):
         """Audit entry decisions even when data fails, preserving protective exits."""
         self.last_scan = {}
         try:
-            return self._scan(now=now, allow_entries=allow_entries, proposals_only=proposals_only)
+            return self._scan(now=now, allow_entries=allow_entries, proposals_only=proposals_only,
+                              expected_run_id=expected_run_id)
         except Exception as error:
             self.last_scan.update(status='error', reason='Scan failed: ' + type(error).__name__)
             raise
@@ -262,7 +292,7 @@ class SwingCampaignScanner:
                     self.last_scan['audit_error'] = type(error).__name__
                     self.logger.warning('Scan audit could not be saved (%s)', type(error).__name__)
 
-    def _scan(self, now=None, allow_entries=True, proposals_only=False):
+    def _scan(self, now=None, allow_entries=True, proposals_only=False, expected_run_id=None):
         fixed_time = now is not None
         now = self._utc(now if fixed_time else self.clock())
         observations, candidates, daily_cache, previous_prices = {}, [], {}, {}
@@ -318,7 +348,8 @@ class SwingCampaignScanner:
                 regime_ok = benchmark.iloc[-1]["Close"] > benchmark.iloc[-1]["sma200"]
                 self.last_scan["benchmark"] = "uptrend" if regime_ok else "entries paused: SPY below SMA200"
                 self.last_scan['benchmark_status'] = 'available'
-                picks = self._latest_candidates(now) if regime_ok else []
+                picks = (self._latest_candidates(now, expected_run_id=expected_run_id)
+                         if regime_ok else [])
                 if not regime_ok:
                     self.last_scan.update(status='no_entry', reason='SPY is below its 200-session average; new entries paused')
                 elif not picks:
@@ -403,6 +434,13 @@ class SwingCampaignScanner:
                 if self._session is not None and not self._session[0] <= committed_at < self._session[1]:
                     candidates, observations = [], {}
                     self.last_scan.update(status='outside_session', reason='Session ended during the event check')
+        selected_run_id = (self.last_scan.get('research_filter') or {}).get('selected_run_id')
+        if candidates and selected_run_id:
+            # A slow quote/event request may overlap a newer research decision.
+            # Recheck this exact batch; never substitute another batch's picks.
+            current_symbols = {pick['symbol'] for pick in self._latest_candidates(
+                committed_at, expected_run_id=selected_run_id)}
+            candidates = [candidate for candidate in candidates if candidate['symbol'] in current_symbols]
         self.last_candidates, self.last_observations = list(candidates), dict(observations)
         self.last_scan['entry_candidates'] = len(candidates)
         self.last_scan['committed_at'] = committed_at.isoformat()

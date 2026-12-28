@@ -7,7 +7,10 @@ export default definePluginEntry({
   description: "Replies to WhatsApp ticker requests without invoking a language model.",
   register(api) {
     api.on("before_dispatch", (event, ctx) =>
-      handleStockCouncilDispatch(event, ctx, { logger: api.logger }),
+      handleStockCouncilDispatch(event, ctx, {
+        logger: api.logger,
+        baseUrl: api.pluginConfig?.baseUrl,
+      }),
     );
   },
 });

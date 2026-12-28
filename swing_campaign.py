@@ -474,5 +474,19 @@ class SwingCampaign:
                 "strategy": strategy, "entry_fee": fee, "entry_time": now.isoformat(),
                 "stop_risk": quantity * stop_unit_risk}
         result.update(trade_presentation(price, stop, target, horizon='WEEK'))
+        # Save the decision inputs with the fill, so later outcome reviews never
+        # reconstruct a historical entry from a newer score or research run.
+        if candidate.get('research_run_id'):
+            try:
+                score = _number(candidate.get('confidence'))
+                minimum = _number(candidate.get('confidence_floor'))
+                generated = _stamp(candidate.get('research_generated_at'))
+                if 0 <= score <= 100 and 0 <= minimum <= 100 and generated <= now:
+                    result.update(research_run_id=str(candidate['research_run_id']),
+                                  research_generated_at=generated.isoformat(),
+                                  confidence=score, confidence_floor=minimum,
+                                  calibrated_probability=False)
+            except (TypeError, ValueError, OverflowError):
+                pass  # A missing audit field cannot undo a committed paper fill.
         self._record_signal(conn, f"BUY:{cursor.lastrowid}", result, now)
         return result

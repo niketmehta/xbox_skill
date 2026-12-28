@@ -48,6 +48,171 @@ def _digest(value):
     return hashlib.sha256(_json(value).encode()).hexdigest()
 
 
+def paper_score_quality(db_path, now=None):
+    """Describe scored forward paper fills without reconstructing old scores.
+
+    A score is usable only when the matching immutable BUY event records its
+    contemporaneous research identity. Rates describe already closed paper
+    trades; they never validate a threshold or estimate future win probability.
+    """
+    reported = _stamp(now if now is not None else datetime.now(UTC))
+
+    def metrics():
+        return {'forward_trades': 0, 'open_trades': 0, 'closed_trades': 0,
+                'unknown_outcome_trades': 0, 'target_exits': 0, 'stop_exits': 0,
+                'trend_exits': 0, 'other_exits': 0,
+                'observed_target_exit_rate': None, 'net_realized_pnl': None}
+
+    result = {**metrics(), 'status': 'unproven', 'calibrated_probability': False,
+              'as_of': reported.isoformat(), 'unknown_score_trades': 0,
+              'excluded_future_trades': 0, 'excluded_backfill_trades': 0,
+              'exclusion_reasons': {}, 'recorded_confidence_floors': [],
+              'confidence_bands': {name: metrics() for name in ('below_30', '30-35', '35-40', '40+')},
+              'limitations': [
+                  'Descriptive closed-paper outcomes only; not a calibrated probability, optimal-score-floor test, or proof of an investment edge.',
+                  'Open trades remain unresolved and are excluded from the observed target-exit rate.',
+                  'Target exits are recorded paper exit reasons, not proof of every intraday target touch or an executable brokerage fill.',
+                  'Only matching BUY metadata is used; historical scores are never inferred from newer research.',
+                  'Net realized P/L includes recorded entry and exit modeled costs; taxes and actual execution differences are excluded.',
+              ]}
+
+    def unavailable(reason):
+        result.update(status='unavailable', reason=reason, confidence_bands={})
+        result.update({key: None for key in metrics()})
+        result['unknown_score_trades'] = None
+        return result
+
+    try:
+        path = Path(db_path) if db_path is not None else None
+        if path is None or not path.is_file():
+            return unavailable('Current paper ledger unavailable')
+        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if 'campaign_trades' not in tables:
+                return unavailable('Paper trade history unavailable')
+            if 'campaign_signals' in tables:
+                rows = conn.execute("SELECT t.*,s.payload_json AS quality_payload,"
+                                    "s.created_at AS quality_created_at,s.event_key AS quality_event_key "
+                                    "FROM campaign_trades t LEFT JOIN campaign_signals s "
+                                    "ON s.event_key='BUY:' || CAST(t.id AS TEXT) ORDER BY t.id").fetchall()
+            else:
+                rows = conn.execute('SELECT t.*,NULL AS quality_payload,NULL AS quality_created_at,'
+                                    'NULL AS quality_event_key FROM campaign_trades t ORDER BY t.id').fetchall()
+    except (OSError, ValueError, TypeError, sqlite3.Error):
+        return unavailable('Paper score evidence could not be read')
+
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(row['id'], []).append(dict(row))
+    floors = set()
+
+    def exclude(reason):
+        result['unknown_score_trades'] += 1
+        result['exclusion_reasons'][reason] = result['exclusion_reasons'].get(reason, 0) + 1
+
+    def increment(target, outcome, reason=None, pnl=None):
+        target['forward_trades'] += 1
+        target[outcome + '_trades'] += 1
+        if outcome != 'closed':
+            return
+        target['net_realized_pnl'] = (target['net_realized_pnl'] or 0.0) + pnl
+        if reason == 'Target reached':
+            target['target_exits'] += 1
+        elif reason in ('Stop loss', 'Trailing stop'):
+            target['stop_exits'] += 1
+        elif reason == 'Strategy thesis invalidated' or 'declining 50-session average' in reason:
+            target['trend_exits'] += 1
+        else:
+            target['other_exits'] += 1
+
+    for alternatives in grouped.values():
+        row = alternatives[0]
+        try:
+            entered = _stamp(row['entry_time'])
+            if entered > reported:
+                result['excluded_future_trades'] += 1
+                continue
+        except (TypeError, ValueError, KeyError, OverflowError):
+            exclude('unverifiable_entry_time')
+            continue
+        try:
+            if len(alternatives) != 1 or not row.get('quality_payload'):
+                raise ValueError('missing_or_ambiguous_buy_metadata')
+            payload = json.loads(row['quality_payload'])
+            if not isinstance(payload, dict):
+                raise ValueError('invalid_buy_metadata')
+            origin = ' '.join(str(item.get(key) or '') for item in (row, payload)
+                              for key in ('strategy', 'source', 'open_source', 'research_run_id')).lower()
+            if 'backfill' in origin:
+                result['excluded_backfill_trades'] += 1
+                raise ValueError('backfill_evidence')
+            if (payload.get('action') != 'BUY' or isinstance(payload.get('trade_id'), bool)
+                    or payload.get('trade_id') != row['id'] or payload.get('id') != row['id']
+                    or payload.get('symbol') != row['symbol']
+                    or payload.get('calibrated_probability') is not False):
+                raise ValueError('mismatched_buy_identity')
+            run_id = payload.get('research_run_id')
+            if not isinstance(run_id, str) or not run_id.strip() or run_id.strip().lower() in {'unknown', 'none', 'unavailable'}:
+                raise ValueError('unknown_research_identity')
+            generated = _stamp(payload['research_generated_at'])
+            created = _stamp(row['quality_created_at'])
+            if (generated > entered or generated.astimezone(ET).date() != entered.astimezone(ET).date()
+                    or created != entered or _stamp(payload['created_at']) != created
+                    or _stamp(payload['entry_time']) != entered):
+                raise ValueError('noncontemporaneous_buy_metadata')
+            score, minimum = _number(payload['confidence']), _number(payload['confidence_floor'])
+            if not 0 <= minimum <= score <= 100:
+                raise ValueError('invalid_score_metadata')
+            quantity, entry, entry_fee, target = [_number(row[key]) for key in
+                                                ('quantity', 'entry_price', 'entry_fee', 'target_price')]
+            buy_target = _number(payload['target_price'])
+            if (quantity <= 0 or quantity != int(quantity) or entry <= 0 or entry_fee < 0
+                    or target <= entry or buy_target <= entry):
+                raise ValueError('invalid_entry_ledger')
+            for key in ('quantity', 'entry_price', 'entry_fee', 'target_price'):
+                if not math.isclose(_number(payload[key]), _number(row[key]), rel_tol=1e-10, abs_tol=1e-8):
+                    raise ValueError('mismatched_entry_ledger')
+        except (ValueError, TypeError, KeyError, OverflowError) as error:
+            reason = str(error) if str(error) in {
+                'missing_or_ambiguous_buy_metadata', 'invalid_buy_metadata', 'backfill_evidence',
+                'mismatched_buy_identity', 'unknown_research_identity', 'noncontemporaneous_buy_metadata',
+                'invalid_score_metadata', 'invalid_entry_ledger', 'mismatched_entry_ledger',
+            } else 'unverifiable_buy_metadata'
+            exclude(reason)
+            continue
+        floors.add(minimum)
+        band = 'below_30' if score < 30 else '30-35' if score < 35 else '35-40' if score < 40 else '40+'
+        outcome, reason, pnl = 'open', None, None
+        try:
+            if row.get('exit_time'):
+                exited = _stamp(row['exit_time'])
+                if exited <= reported:
+                    if exited < entered:
+                        raise ValueError('Exit predates entry')
+                    exit_price, exit_fee, pnl = [_number(row[key]) for key in ('exit_price', 'exit_fee', 'realized_pnl')]
+                    expected = quantity * (exit_price - entry) - entry_fee - exit_fee
+                    reason = row.get('exit_reason')
+                    if (exit_price <= 0 or exit_fee < 0 or not isinstance(reason, str) or not reason
+                            or not math.isclose(pnl, expected, rel_tol=1e-8, abs_tol=.011)):
+                        raise ValueError('Invalid closed ledger outcome')
+                    if reason == 'Target reached' and not math.isclose(exit_price, _number(row['target_price']), rel_tol=1e-8, abs_tol=1e-8):
+                        raise ValueError('Target exit differs from recorded target')
+                    outcome = 'closed'
+        except (TypeError, ValueError, KeyError, OverflowError):
+            outcome, reason, pnl = 'unknown_outcome', None, None
+        increment(result, outcome, reason, pnl)
+        increment(result['confidence_bands'][band], outcome, reason, pnl)
+    result['recorded_confidence_floors'] = sorted(floors)
+    for item in (result, *result['confidence_bands'].values()):
+        if item['closed_trades']:
+            item['observed_target_exit_rate'] = item['target_exits'] / item['closed_trades']
+            item['net_realized_pnl'] = round(item['net_realized_pnl'], 2)
+    if result['closed_trades']:
+        result['status'] = 'descriptive_only'
+    return result
+
+
 class SwingLearningJob:
     def __init__(self, config=None, campaign_db=None, memory_db=None, provider=None, calendar=None, clock=None):
         self.config = config or Config()

@@ -78,6 +78,21 @@ def _book_lines(title, status):
     return lines
 
 
+def _score_quality_lines(status):
+    quality = status.get('score_quality') if isinstance(status, dict) else None
+    if not isinstance(quality, dict):
+        return []
+    label = {'unproven': 'unproven', 'descriptive_only': 'descriptive only'}.get(
+        quality.get('status'), 'unknown')
+
+    def count(key):
+        number = _number(quality.get(key))
+        return str(int(number)) if number is not None and number >= 0 and number.is_integer() else 'unknown'
+
+    return [f"Score validation: {label} | Scored closed paper trades {count('closed_trades')} "
+            f"| Target exits {count('target_exits')}"]
+
+
 def format_portfolio_snapshot(trading_status, dividend_status=None, label='EOD',
                               as_of=None, dividend_error=False, confirmed_status=None):
     """Render both books without aggregating their cash or position counts.
@@ -90,6 +105,7 @@ def format_portfolio_snapshot(trading_status, dividend_status=None, label='EOD',
         lines.append('Report as of ' + _text(as_of, 64))
     lines.extend(_book_lines('GENERAL TRADING', trading_status))
     if isinstance(trading_status, dict) and not trading_status.get('error'):
+        lines.extend(_score_quality_lines(trading_status))
         lines.append('Total P/L since inception: ' + _money(trading_status.get('total_pnl'), signed=True))
         if trading_status.get('status') == 'paused':
             lines.append('New buys paused: ' + _text(trading_status.get('pause_reason') or 'See portfolio risk status.'))
@@ -121,14 +137,171 @@ def format_portfolio_snapshot(trading_status, dividend_status=None, label='EOD',
     return '\n'.join(lines)
 
 
-def format_trading_research_message(trading_status, research=None,
-                                    research_error=False, as_of=None):
-    """Render at most five council BUY research candidates, never paper fills.
+def _trade_id(value):
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    if isinstance(value, str) and re.fullmatch(r'[1-9][0-9]{0,18}', value):
+        return int(value)
+    return None
 
-    The recorded signal policy governs new results. Legacy runs retain their
-    references without inventing a minimum or a missing strength score.
-    Reward/risk is recalculated from displayed levels using the 1-10 scale.
+
+def _execution_reason(execution):
+    for key in ('reason', 'scan_skipped', 'error'):
+        reason = execution.get(key)
+        if isinstance(reason, str) and reason.strip():
+            return _text(reason, 220)
+    diagnostics = execution.get('scan_diagnostics')
+    if isinstance(diagnostics, dict) and isinstance(diagnostics.get('reason'), str):
+        return _text(diagnostics['reason'], 220)
+    status = str(execution.get('status') or execution.get('scan_status') or '').lower()
+    if status in {'outside_session', 'market_closed', 'closed'}:
+        return 'Market session is closed; automatic checks resume at the next eligible session.'
+    if status in {'locked', 'already_running', 'another_monitor_running', 'lock_unavailable'}:
+        return 'Another paper scan is running; a later automatic check will retry.'
+    if status == 'scheduled':
+        return 'Waiting for the configured portfolio start session.'
+    if status in {'paused', 'disabled'}:
+        return 'New paper entries are '+status+'; see the portfolio status.'
+    return 'No recorded paper entry decision was returned for this check.'
+
+
+def format_trading_decision_message(trading_status, research=None, execution=None,
+                                    research_error=False, as_of=None):
+    """Render one research batch's automatic paper execution receipt.
+
+    The monitor supplies ledger-verified decisions. A score or research BUY
+    cannot establish a fill. Supplied new_entries are checked for agreement;
+    HOLD is checked against the post-scan holdings. This formatter never trades.
     """
+    lines = ['GENERAL TRADING | AUTOMATIC PAPER DECISIONS']
+    status_valid = isinstance(trading_status, dict) and not trading_status.get('error')
+    positions = _positions(trading_status) if status_valid else None
+    held = {}
+    if positions is not None:
+        for position in positions:
+            symbol = _text(position.get('symbol') if isinstance(position, dict) else position, 12).upper()
+            if _SYMBOL.fullmatch(symbol):
+                held[symbol] = position if isinstance(position, dict) else {'symbol': symbol}
+    if status_valid:
+        lines.extend([f"Initial {_money(trading_status.get('initial_capital'))} | Cash {_money(trading_status.get('cash'))} "
+                      f"| Equity {_money(trading_status.get('equity'))}", *_holding_lines(trading_status)])
+        lines.extend(_score_quality_lines(trading_status))
+        if trading_status.get('status') == 'paused':
+            lines.append('New buys paused: '+_text(trading_status.get('pause_reason') or 'Portfolio risk pause.', 160))
+    else:
+        lines.append('Trading ledger status unavailable; cash and holdings unknown.')
+    if as_of:
+        lines.append('Decision check as of '+_text(as_of, 64))
+    policy = research.get('confidence_policy') if isinstance(research, dict) else None
+    minimum = _number(policy.get('minimum')) if isinstance(policy, dict) else None
+    minimum = minimum if minimum is not None and 0 <= minimum <= 100 else None
+    lines.append(f'Shared minimum {minimum:g}/100 signal strength.' if minimum is not None else
+                 'Shared signal-strength minimum unavailable in this research batch.')
+    footer = ['', 'Automatic paper simulation. No brokerage orders.',
+              'Signal strength is a rule-based score, not a calibrated win probability. R/R measures planned payoff.']
+    run_id = research.get('run_id') if isinstance(research, dict) else None
+    if (not isinstance(execution, dict) or not isinstance(run_id, str) or not run_id
+            or execution.get('research_run_id') != run_id):
+        lines.append('WAIT: Research batch and paper execution could not be matched; this receipt verifies no new fill.')
+        return '\n'.join(lines+footer)
+    if research_error:
+        lines.append('Research coverage is incomplete; only verified ledger outcomes are reported.')
+    picks = {}
+    for key in ('recommendations', 'candidate_snapshot'):
+        candidates = research.get(key)
+        for pick in candidates if isinstance(candidates, (list, tuple)) else []:
+            if isinstance(pick, dict):
+                picks.setdefault(_text(pick.get('symbol'), 12).upper(), pick)
+    raw_decisions = execution.get('paper_decisions')
+    decisions = [row for row in raw_decisions if isinstance(row, dict)] if isinstance(raw_decisions, (list, tuple)) else []
+    seen, rows = set(), []
+    for row in decisions:
+        symbol = _text(row.get('symbol'), 12).upper()
+        if not _SYMBOL.fullmatch(symbol) or symbol in seen:
+            continue
+        seen.add(symbol)
+        action = str(row.get('action') or '').upper()
+        reason = _text(row.get('reason'), 150)
+        quantity, price, trade_id = _number(row.get('quantity')), _number(row.get('entry_price')), _trade_id(row.get('trade_id'))
+        fill = row
+        if action == 'BUY_RECORDED':
+            if trade_id is None or quantity is None or price is None or quantity <= 0 or price <= 0:
+                action, reason = 'WAIT', 'No valid recorded fill ID, quantity and entry price were supplied.'
+            elif 'new_entries' in execution:
+                entries = execution.get('new_entries')
+                match = next((entry for entry in entries if isinstance(entry, dict)
+                              and _trade_id(entry.get('trade_id', entry.get('id'))) == trade_id
+                              and _text(entry.get('symbol'), 12).upper() == symbol), None) if isinstance(entries, (list, tuple)) else None
+                if (match is None or _number(match.get('quantity')) != quantity
+                        or _number(match.get('entry_price')) != price):
+                    action, reason = 'WAIT', 'The claimed fill does not match this scan\'s recorded entries.'
+                else:
+                    fill = {**match, **row}
+        elif action == 'HOLD':
+            position = held.get(symbol)
+            held_quantity = _number(position.get('quantity')) if position else None
+            if position is None or (position.get('quantity') is not None and (held_quantity is None or held_quantity <= 0)):
+                action, reason = 'WAIT', 'An open holding could not be verified in the post-scan ledger.'
+            else:
+                quantity = held_quantity
+        elif action not in {'WAIT', 'REJECTED'}:
+            action, reason = 'WAIT', 'No recorded paper fill or supported holding decision was supplied.'
+        pick = picks.get(symbol) or {}
+        strength = _number(row.get('confidence', pick.get('confidence')))
+        strength = strength if strength is not None and 0 <= strength <= 100 else None
+        score_line = ('Signal strength '+(f'{strength:g}/100' if strength is not None else 'unknown')
+                      +(f' | shared minimum {minimum:g}/100' if minimum is not None else ' | shared minimum unknown'))
+        if action == 'BUY_RECORDED':
+            stop, target = _number(fill.get('stop_loss')), _number(fill.get('target_price'))
+            presentation = trade_presentation(price, stop, target,
+                horizon=row.get('horizon') or pick.get('horizon') or research.get('horizon', 'WEEK'))
+            block = [f'BUY RECORDED: {symbol} | Trade {trade_id} | {quantity:g} shares @ {_money(price)}',
+                     f"Stop {_money(stop)} | Target {_money(target)} | R/R "
+                     +(f"{presentation['risk_reward_score']}/10" if presentation['risk_reward_score'] is not None else 'N/A'),
+                     score_line, 'Target window: '+presentation['target_timeframe']['label']+' from entry.',
+                     'Reason: '+(reason or 'Paper purchase recorded in the ledger.')]
+        elif action == 'HOLD':
+            block = ['HOLD: '+symbol+(f' | {quantity:g} shares' if quantity is not None else ' | Recorded paper holding'),
+                     reason or 'Existing paper position remains open.', score_line]
+        else:
+            block = ['WAIT: '+symbol+' | '+('Entry rejected: ' if action == 'REJECTED' else '')
+                     +(reason or _execution_reason(execution)), score_line]
+        rows.append((action, block))
+    # A missing symbol decision must never fall back to the research BUY label.
+    for symbol in picks:
+        if symbol not in seen and _SYMBOL.fullmatch(symbol):
+            rows.append(('WAIT', ['WAIT: '+symbol+' | '+_execution_reason(execution)]))
+            seen.add(symbol)
+    counts = {action: sum(row[0] == action for row in rows) for action in ('BUY_RECORDED', 'HOLD')}
+    lines.append(f"This check: {counts['BUY_RECORDED']} buys recorded | {counts['HOLD']} holds | "
+                 f"{len(rows)-sum(counts.values())} waiting.")
+    if not rows:
+        lines.append('WAIT: '+_execution_reason(execution))
+    rows.sort(key=lambda row: {'BUY_RECORDED': 0, 'HOLD': 1}.get(row[0], 2))
+    rendered = 0
+    for _, block in rows[:10]:
+        # Reserve space for a complete footer and the omission count; never
+        # truncate a fill mid-line or hide that additional outcomes exist.
+        if len('\n'.join(lines+['']+block+footer))+90 > 3500:
+            break
+        lines.extend(['', *block])
+        rendered += 1
+    if len(rows) > rendered:
+        lines.append(f'{len(rows)-rendered} additional decision(s) not shown in this receipt.')
+    return '\n'.join(lines+footer)
+
+
+def format_trading_research_message(trading_status, research=None,
+                                    research_error=False, as_of=None, execution=None):
+    """Render a bound decision receipt or a legacy read-only research summary.
+
+    Supplying execution selects the unified receipt. Without it, at most five
+    saved references are shown without claiming any recorded fill. Reward/risk
+    is recalculated from displayed levels using the 1-10 scale.
+    """
+    if execution is not None:
+        return format_trading_decision_message(trading_status, research, execution,
+                                              research_error=research_error, as_of=as_of)
     lines = ['GENERAL TRADING | DAILY RESEARCH WATCHLIST']
     if isinstance(trading_status, dict) and not trading_status.get('error'):
         lines.extend([

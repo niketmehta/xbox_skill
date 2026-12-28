@@ -1,4 +1,4 @@
-"""Portfolio messaging must not turn research or status reads into fills."""
+"""Research dispatches funded decisions; status reads remain non-trading."""
 
 from contextlib import closing
 from datetime import datetime, timezone
@@ -24,6 +24,8 @@ class PortfolioNotificationDeliveryTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.config = SimpleNamespace(**{key: getattr(Config, key) for key in dir(Config) if key.isupper()})
         self.config.DIVIDEND_PORTFOLIO_DB_PATH = str(Path(self.temp.name) / 'income.db')
+        self.config.SWING_CAMPAIGN_DB_PATH = str(Path(self.temp.name) / 'trading.db')
+        Path(self.config.SWING_CAMPAIGN_DB_PATH).touch()
         self.config.DIVIDEND_PORTFOLIO_ENABLED = True
         self.config.CONFIRMED_HOLDINGS_DB_PATH = str(Path(self.temp.name) / 'confirmed.db')
         self.config.CONFIRMED_HOLDINGS_ENABLED = False
@@ -106,9 +108,11 @@ class PortfolioNotificationDeliveryTests(unittest.TestCase):
         provider.assert_not_called()
         notifications.assert_not_called()
 
-    def test_daily_research_uses_general_universe_and_no_fill_or_broker_path(self):
+    def test_daily_research_dispatches_same_batch_to_funded_paper_decision(self):
         result = {'candidate_count': 2, 'recommendations': [], 'errors': [],
-                  'generated_at': NOW.isoformat()}
+                  'generated_at': NOW.isoformat(), 'run_id': 'daily-batch'}
+        outcome = {**self.trading, 'research_run_id': 'daily-batch', 'paper_decisions': [
+            {'symbol': 'NVDA', 'action': 'WAIT', 'reason': 'Fresh entry trigger has not passed'}]}
         with patch.object(runner, 'should_run_market_job', return_value=True), \
                 patch.object(runner, 'campaign_status', return_value=self.trading), \
                 patch('data_provider.MarketDataProvider') as provider, \
@@ -117,10 +121,11 @@ class PortfolioNotificationDeliveryTests(unittest.TestCase):
                 patch('recommendation_engine.TopRecommendationEngine') as engine, \
                 patch('notifications.NotificationService') as notifications, \
                 patch('broker_integration.AlpacaBroker') as broker, \
-                patch('swing_campaign.SwingCampaign.process_scan') as fill, \
+                patch.object(runner, 'SwingCampaignMonitor') as monitor, \
                 patch('dividend_runner.DividendPortfolioMonitor.scan') as allocate:
             screener.return_value.get_smart_watchlist.return_value = ['NVDA', 'AAPL', 'TSLA']
             engine.return_value.get_top_recommendations.return_value = result
+            monitor.return_value.scan.return_value = outcome
             notifications.return_value.send_openclaw_whatsapp.return_value = True
             self.assertTrue(runner.send_trading_research_once())
         engine.return_value.get_top_recommendations.assert_called_once_with(
@@ -129,8 +134,25 @@ class PortfolioNotificationDeliveryTests(unittest.TestCase):
         self.assertIn('GENERAL TRADING', body)
         self.assertNotIn('DIVIDEND PAPER BUY', body)
         broker.assert_not_called()
-        fill.assert_not_called()
+        monitor.return_value.scan.assert_called_once_with(research_run_id='daily-batch', deliver=False)
+        self.assertEqual(monitor.call_args.kwargs['agent'].recommendation_engine, engine.return_value)
+        self.assertIn('AUTOMATIC PAPER DECISIONS', body)
+        self.assertIn('WAIT', body)
         allocate.assert_not_called()
+
+    def test_research_preview_never_dispatches_or_sends(self):
+        with patch.object(runner, 'campaign_status', return_value=self.trading), \
+                patch('data_provider.MarketDataProvider'), patch('stock_screener.StockScreener'), \
+                patch('trading_strategy.TradingStrategy'), \
+                patch('recommendation_engine.TopRecommendationEngine') as engine, \
+                patch.object(runner, 'SwingCampaignMonitor') as monitor, \
+                patch('notifications.NotificationService') as notifications, \
+                patch('sys.stdout', new_callable=StringIO):
+            engine.return_value.get_top_recommendations.return_value = {
+                'run_id': 'preview-batch', 'candidate_count': 1, 'recommendations': []}
+            self.assertTrue(runner.send_trading_research_once(dry_run=True))
+        monitor.assert_not_called()
+        notifications.assert_not_called()
 
     def test_analysis_outage_sends_explicit_research_gap_instead_of_empty_trade_claim(self):
         with patch.object(runner, 'should_run_market_job', return_value=True), \

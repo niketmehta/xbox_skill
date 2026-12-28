@@ -24,6 +24,31 @@ def _percent(value):
     return 'unknown' if value is None else f'{value:g}%'
 
 
+def _decision_lines(decisions):
+    """Summarize final scan outcomes. A research budget is never a BUY receipt."""
+    lines = ['Final research and paper-ledger decisions:']
+    for item in decisions:
+        symbol = str(item.get('symbol') or '?').replace('\n', ' ')[:12]
+        action = str(item.get('action') or 'WAIT')
+        quantity, price, trade_id = (_number(item.get(key)) for key in ('quantity', 'price', 'trade_id'))
+        if (action == 'BUY_RECORDED' and trade_id is not None and trade_id > 0
+                and trade_id == int(trade_id) and quantity is not None and quantity > 0
+                and quantity == int(quantity) and price is not None and price > 0):
+            lines.append(f'BUY RECORDED: {symbol} | {int(quantity)} shares @ {_money(price)} | trade #{int(trade_id)}')
+        elif action == 'HOLD':
+            shares = f' | {int(quantity)} shares recorded' if quantity is not None and quantity > 0 else ''
+            lines.append(f'HOLD: {symbol}{shares} | existing dividend paper holding')
+        else:
+            label = 'REJECTED' if action == 'REJECTED' else 'WAIT'
+            reasons = item.get('reasons') or ['No recorded paper purchase']
+            reason = ('Recorded paper fill is not verified' if action == 'BUY_RECORDED'
+                      else str(reasons[0]).replace('\n', ' '))
+            if len(reason) > 90:
+                reason = reason[:87] + '...'
+            lines.append(f'{label}: {symbol} | {reason}')
+    return lines
+
+
 def format_dividend_plan_message(status, start_date='2026-12-21', test=False):
     """Render current paper state separately from allocations and yield scenarios.
 
@@ -37,6 +62,7 @@ def format_dividend_plan_message(status, start_date='2026-12-21', test=False):
     goal = _number(status.get('goal_monthly'))
     estimate = _number(status.get('projected_monthly_regular_cash'))
     plan = status.get('allocation_plan') or []
+    decisions = status.get('paper_decisions') or status.get('decisions') or []
     limits = status.get('limits') or {}
     lines = [
         'TEST PREVIEW - DIVIDEND SIMULATION' if test else 'DIVIDEND PAPER SIMULATION',
@@ -58,20 +84,26 @@ def format_dividend_plan_message(status, start_date='2026-12-21', test=False):
     ])
     if goal is not None and (estimate is None or estimate < goal):
         lines.append('Goal is unfunded; this is not a sustainable yield expectation.')
-    lines.append('Yield examples, not forecasts (gross monthly averages):')
+    if decisions:
+        lines.extend(['', *_decision_lines(decisions)])
+        if status.get('decision_as_of'):
+            lines.append('Decision scan: ' + str(status['decision_as_of']))
+    else:
+        lines.append('Yield examples, not forecasts (gross monthly averages):')
     scenarios = []
     for scenario in status.get('yield_scenarios') or []:
         rate = _number(scenario.get('annual_yield_pct'))
         if rate in {4, 6, 8}:
             scenarios.append(f"{rate:g}% -> {_money(scenario.get('monthly_average'))}")
-    lines.append(' | '.join(scenarios) if scenarios else 'Scenarios unavailable.')
-    if plan:
+    if not decisions:
+        lines.append(' | '.join(scenarios) if scenarios else 'Scenarios unavailable.')
+    if plan and not decisions:
         budgets = [_number(item.get('budget')) for item in plan]
         same_budget = budgets[0] is not None and all(value == budgets[0] for value in budgets)
         lines.extend([
             '',
-            ('Proposed allocation' if test else 'Target allocation')
-            + (f': {_money(budgets[0])} per name:' if same_budget else ':'),
+            ('Proposed allocation' + (f': {_money(budgets[0])} per name:' if same_budget else ':')
+             if test else 'Research watchlist (names and budgets are not paper fills):'),
             ', '.join(str(item['symbol']) for item in plan),
         ])
         monthly = [item['symbol'] for item in plan if item.get('symbol') in {'O', 'ADC', 'MAIN'}]

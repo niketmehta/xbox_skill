@@ -1,6 +1,17 @@
 import { parseTickerRequest } from "./parser.js";
 
-const COUNCIL_BASE_URL = "http://127.0.0.1:5001";
+export const COUNCIL_BASE_URL = "http://127.0.0.1:5001";
+
+export function validateCouncilBaseUrl(value = COUNCIL_BASE_URL) {
+  if (typeof value !== "string" || value.trim() !== value) {
+    throw new Error("Council base URL must be an HTTP loopback origin.");
+  }
+  const match = value.match(/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::([0-9]{1,5}))?\/?$/);
+  if (!match || (match[2] !== undefined && (Number(match[2]) < 1 || Number(match[2]) > 65535))) {
+    throw new Error("Council base URL must be an HTTP loopback origin with a valid port.");
+  }
+  return new URL(value).origin;
+}
 
 export async function handleStockCouncilDispatch(
   event,
@@ -17,15 +28,15 @@ export async function handleStockCouncilDispatch(
   const request = parseTickerRequest(event.content);
   if (!request) return;
 
-  const url = new URL(
-    `/api/recommendations/symbol/${encodeURIComponent(request.symbol)}`,
-    baseUrl,
-  );
-  url.searchParams.set("horizon", request.horizon);
-
   try {
+    const url = new URL(
+      `/api/recommendations/symbol/${encodeURIComponent(request.symbol)}`,
+      validateCouncilBaseUrl(baseUrl),
+    );
+    url.searchParams.set("horizon", request.horizon);
     const response = await fetchImpl(url, {
       signal: AbortSignal.timeout(180_000),
+      redirect: "error",
     });
     const result = await response.json();
     if (!response.ok || !result.message_preview) {

@@ -18,6 +18,7 @@ from dividend_reference import load_reference
 from dividend_safety import DividendSafetyStore
 from scan_health import read_scan_health
 from trade_proposals import PaperProposalStore
+from swing_learning import paper_score_quality
 
 
 ET = ZoneInfo('America/New_York')
@@ -106,7 +107,8 @@ def enrich_trading_status(status, config=None, now=None):
     held = positions is not None and len(positions) > 0
     details = {'proposal_summary': proposals, 'holdings_available': positions is not None,
                'report_time': now.isoformat(), 'audit_date': None, 'audit_age_seconds': None}
-    result.update(scan_health=health, proposal_summary=proposals)
+    result.update(scan_health=health, proposal_summary=proposals,
+                  score_quality=paper_score_quality(path, now=now))
     scheduled, start = _scheduled(status, config, 'SWING_CAMPAIGN_START_DATE', now)
     if scheduled:
         return _set_action(result, 'WAIT', 'General trading starts ' + str(start) + '; no paper buys before that session.', details)

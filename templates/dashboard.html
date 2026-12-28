@@ -348,18 +348,18 @@
                 <h2>Paper equity estimate</h2>
                 <p id="live-combined-value" class="live-book-value">&mdash;</p>
                 <p id="live-combined-change" class="live-book-change live-neutral">Waiting for portfolio values</p>
-                <p id="live-combined-note" class="live-book-note">$50,000 starting capital across the two books below</p>
+                <p id="live-combined-note" class="live-book-note">{{ paper_capital.combined }} starting capital across the two books below</p>
             </article>
             <article class="live-book">
                 <h3>General trading</h3>
                 <p id="live-trading-value" class="live-book-value">&mdash;</p>
-                <p id="live-trading-change" class="live-book-change live-neutral">$25,000 starting capital</p>
+                <p id="live-trading-change" class="live-book-change live-neutral">{{ paper_capital.trading }} starting capital</p>
                 <p id="live-trading-note" class="live-book-note">Checking positions</p>
             </article>
             <article class="live-book">
                 <h3>Dividend income</h3>
                 <p id="live-dividend-value" class="live-book-value">&mdash;</p>
-                <p id="live-dividend-change" class="live-book-change live-neutral">$25,000 starting capital</p>
+                <p id="live-dividend-change" class="live-book-change live-neutral">{{ paper_capital.dividend }} starting capital</p>
                 <p id="live-dividend-note" class="live-book-note">Checking positions</p>
             </article>
         </div>
@@ -415,8 +415,8 @@
     </div>
 
     <div class="card" style="margin-bottom:20px;">
-        <div class="card-header">GENERAL TRADING &middot; $25,000 paper capital</div>
-        <p class="metric-label">Goal: $100,000 by December 31, 2027. Risk limits still apply.</p>
+        <div class="card-header">GENERAL TRADING &middot; {{ paper_capital.trading }} paper capital</div>
+        <p class="metric-label">Goal: Review the paper strategy's returns and drawdowns while following its risk limits.</p>
         <p id="campaign-status" class="metric-label">Loading portfolio...</p>
         <div id="campaign-metrics" class="returns-grid"></div>
         <p class="metric-label">The agent automatically records PAPER entries when fresh prices, quality checks and risk limits qualify. Watchlist ideas alone do not open positions. No reply or broker confirmation is needed. Recorded positions are held until the target, stop or trend fails. New buys pause at 5% drawdown.</p>
@@ -450,12 +450,12 @@
     </div>
 
     <div class="card" style="margin-bottom:20px;">
-        <div class="card-header">DIVIDEND INCOME &middot; Separate $25,000 paper capital</div>
+        <div class="card-header">DIVIDEND INCOME &middot; Separate {{ paper_capital.dividend }} paper capital</div>
         <p id="dividend-status" class="metric-label">Loading dividend plan...</p>
         <div id="dividend-metrics" class="returns-grid"></div>
-        <p class="metric-label">A $1,000 monthly goal requires 48% annual cash yield before tax. Yield scenarios are arithmetic examples. Monthly averages differ from actual payments; share sales and return of capital do not establish sustainable dividend income.</p>
+        <p class="metric-label">A {{ paper_capital.monthly_goal }} monthly goal requires {{ paper_capital.required_yield }} annual cash yield before tax. Yield scenarios are arithmetic examples. Monthly averages differ from actual payments; share sales and return of capital do not establish sustainable dividend income.</p>
         <div style="overflow-x:auto;">
-            <table><thead><tr><th>Annual yield scenario</th><th>Monthly average on $25,000</th><th>Capital for $1,000/month</th></tr></thead>
+            <table><thead><tr><th>Annual yield scenario</th><th>Monthly average on {{ paper_capital.dividend }}</th><th>Capital for {{ paper_capital.monthly_goal }}/month</th></tr></thead>
                 <tbody id="dividend-scenarios"></tbody></table>
             <table><thead><tr><th>Candidate</th><th>Sector</th><th>Target weight</th><th>Budget including costs</th><th>Status</th></tr></thead>
                 <tbody id="dividend-plan"></tbody></table>
@@ -474,7 +474,7 @@
 
     <details class="legacy-section">
         <summary>Legacy sandbox history</summary>
-        <p>These older sandbox balances are separate from the two paper portfolios above and are excluded from their $50,000 starting capital.</p>
+        <p>These older sandbox balances are separate from the two paper portfolios above and are excluded from their {{ paper_capital.combined }} starting capital.</p>
         <div class="controls" style="margin-bottom:18px;">
             <button class="btn btn-start" onclick="startAgent()">&#9654; Start legacy agent</button>
             <button class="btn btn-stop" onclick="stopAgent()">&#9632; Stop legacy agent</button>
@@ -552,8 +552,8 @@
             <label style="font-weight:600;color:#bdbdbd;">Sort:</label>
             <select id="sort-select" onchange="renderWatchlistTable()">
                 <option value="signal">Signal (BUY first)</option>
-                <option value="confidence-desc" selected>Confidence (high-low)</option>
-                <option value="confidence-asc">Confidence (low-high)</option>
+                <option value="confidence-desc" selected>Signal strength (high-low)</option>
+                <option value="confidence-asc">Signal strength (low-high)</option>
                 <option value="price-desc">Price (high-low)</option>
                 <option value="price-asc">Price (low-high)</option>
                 <option value="position-desc">Position Size (high-low)</option>
@@ -584,15 +584,16 @@
                 <option value="MONTH">Position (15-45 sessions)</option>
             </select>
             <button class="btn" style="background:#22c55e;padding:6px 14px;font-size:.9em;" onclick="sendTopRecommendations()">Send WhatsApp</button>
-            <button class="btn" style="background:#0ea5e9;padding:6px 14px;font-size:.9em;" onclick="scanEntryAlerts()">Scan Dip Alerts</button>
+            <button class="btn" style="background:#0ea5e9;padding:6px 14px;font-size:.9em;" onclick="scanEntryAlerts()">Recheck paper decisions</button>
             <span id="top-rec-status" style="font-size:.85em;color:#6b7280;"></span>
         </div>
-        <div id="top-recommendations"><div class="loading">Run the council to generate challenged top picks</div></div>
+        <p class="metric-label">Research and funded paper-entry checks run automatically. These controls refresh the result; no purchase approval is required.</p>
+        <div id="top-recommendations"><div class="loading">Loading automatic paper decisions...</div></div>
     </div>
 
     <details class="legacy-section">
         <summary>Separate intraday research</summary>
-        <p>Research signals and its sandbox capital do not fund or change either $25,000 portfolio above.</p>
+        <p>Research signals and its sandbox capital do not fund or change either funded paper portfolio above.</p>
     <section class="table-container" style="margin-top:20px;" aria-labelledby="paper-research-title">
         <div class="card-header">
             <span id="paper-research-title">Intraday Paper Research</span>
@@ -1876,7 +1877,7 @@ function renderWatchlistTable() {
         <th style="cursor:pointer" onclick="setSortAndRender('symbol-asc')">Symbol</th>
         <th style="cursor:pointer" onclick="toggleSort('price')">Price</th>
         <th style="cursor:pointer" onclick="setSortAndRender('signal')">Signal</th>
-        <th style="cursor:pointer" onclick="toggleSort('confidence')">Confidence</th>
+        <th style="cursor:pointer" onclick="toggleSort('confidence')">Signal strength</th>
         <th style="cursor:pointer" onclick="toggleSort('position')">Pos. Size</th>
         <th>SL</th><th>Target / planning window</th><th>R/R score</th><th>Trade</th><th>Actions</th>
     </tr></thead><tbody>`;
@@ -1888,7 +1889,7 @@ function renderWatchlistTable() {
             <td><strong>${rec.symbol}</strong></td>
             <td>$${rec.current_price ? rec.current_price.toFixed(2) : 'N/A'}</td>
             <td><span class="recommendation-badge ${aCls}">${rec.action || 'HOLD'}</span></td>
-            <td><span class="${cCls}">${rec.confidence ? rec.confidence.toFixed(1) : 'N/A'}%</span></td>
+            <td><span class="metric-label">${rec.confidence ? rec.confidence.toFixed(1) + '/100' : 'N/A'}</span></td>
             <td>$${rec.position_size ? rec.position_size.toFixed(2) : 'N/A'}</td>
             <td>${rec.stop_loss ? '$'+rec.stop_loss.toFixed(2) : '-'}</td>
             <td>${rec.take_profit ? '$'+rec.take_profit.toFixed(2) : '-'}<br><small>${escapeHtml(rec.target_timeframe?.label || 'Not provided')}</small></td>
@@ -2036,9 +2037,9 @@ function upsertWatchlistAssessments(recs) {
         inp.value = '';
         upsertWatchlistAssessments(d.assessments || []);
         const summary = (d.assessments || []).map(rec => {
-            const conf = rec.confidence ? `${rec.confidence.toFixed(1)}%` : 'N/A';
+            const conf = rec.confidence ? `${rec.confidence.toFixed(1)}/100` : 'N/A';
             const price = rec.current_price ? `$${rec.current_price.toFixed(2)}` : 'N/A';
-            return `${rec.symbol}: ${rec.action || 'HOLD'} at ${price}, confidence ${conf}`;
+            return `${rec.symbol}: ${rec.action || 'HOLD'} at ${price}, signal strength ${conf}`;
         }).join('\n');
         alert(`${d.message || 'Watchlist updated'}${summary ? '\n\nAssessment:\n' + summary : ''}`);
         refreshWatchlist(1, true);
@@ -2072,7 +2073,7 @@ function showAnalysis(a) {
             <h3 style="color:#bdbdbd;">Recommendation</h3>
             <div class="metric"><span class="metric-label">Action:</span>
                 <span class="recommendation-badge recommendation-${(rec.action||'hold').toLowerCase()}">${rec.action||'HOLD'}</span></div>
-            <div class="metric"><span class="metric-label">Confidence:</span><span class="metric-value">${rec.confidence ? rec.confidence.toFixed(1) : 'N/A'}%</span></div>
+            <div class="metric"><span class="metric-label">Signal strength:</span><span class="metric-value">${rec.confidence ? rec.confidence.toFixed(1) + '/100' : 'N/A'}</span></div>
             <div class="metric"><span class="metric-label">Position Size:</span><span class="metric-value">$${rec.position_size ? rec.position_size.toFixed(2) : 'N/A'}</span></div>
             <div class="metric"><span class="metric-label">Stop Loss:</span><span class="metric-value">$${rec.stop_loss ? rec.stop_loss.toFixed(2) : 'N/A'}</span></div>
             <div class="metric"><span class="metric-label">Take Profit:</span><span class="metric-value">$${rec.take_profit ? rec.take_profit.toFixed(2) : 'N/A'}</span></div>
@@ -2193,6 +2194,11 @@ function renderTopRecommendations(data) {
     _topRecData = data;
     const el = document.getElementById('top-recommendations');
     const status = document.getElementById('top-rec-status');
+    if (data.paper_execution) {
+        status.textContent = 'Research and funded paper decision' + (data.cached ? ' (saved receipt)' : '');
+        el.innerHTML = `<pre style="white-space:pre-wrap;background:rgba(20,20,45,.7);padding:12px;border-radius:8px;margin-top:10px;color:#c7d2fe;">${escapeHtml(data.message_preview || 'WAIT: No verified paper decision is available.')}</pre>`;
+        return;
+    }
     const picks = data.recommendations || [];
     status.textContent = `${picks.length} picks from ${data.candidate_count || 0} candidates${data.cached ? ' (cached)' : ''}`;
 

@@ -51,6 +51,13 @@ class IntradayAlertsTests(unittest.TestCase):
         self.assertEqual(restarted.scan()['sent'], 0)
         self.agent.notifications.send_openclaw_whatsapp.assert_called_once()
 
+    def test_internal_screening_does_not_dispatch_a_published_paper_request(self):
+        self.agent.recommendation_engine = SimpleNamespace(
+            get_symbol_recommendation=Mock(side_effect=lambda *args: dict(self.result)))
+        self.assertEqual(self.monitor.scan()['sent'], 1)
+        self.agent.recommendation_engine.get_symbol_recommendation.assert_called()
+        self.agent.get_symbol_council_recommendation.assert_not_called()
+
     def test_sell_reversal_bypasses_same_direction_cooldown(self):
         self.monitor.scan()
         self.result.update(council_action='SELL', action='SELL', actionable=False, exit_price=90, stop_loss=105)

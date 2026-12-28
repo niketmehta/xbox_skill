@@ -91,6 +91,46 @@ class DividendNotificationTests(unittest.TestCase):
         self.assertNotIn('$nan', message)
         self.assertNotIn('$inf', message)
 
+    def test_final_scan_decisions_replace_unfilled_allocation_recommendations(self):
+        status = self.portfolio.record_paper_buy('O', 10, 50, NOW, 'paper quote', now=NOW)
+        status['paper_decisions'] = [
+            {'symbol': 'O', 'action': 'BUY_RECORDED', 'trade_id': 1, 'quantity': 10, 'price': 50,
+             'reasons': ['Research and ledger checks passed']},
+            {'symbol': 'ADC', 'action': 'WAIT', 'reasons': ['Valuation review is missing']},
+            {'symbol': 'MAIN', 'action': 'REJECTED', 'reasons': ['Regular dividends exceed measured funding']},
+        ]
+        status['decision_as_of'] = NOW.isoformat()
+        previous = deepcopy(status)
+        message = format_dividend_plan_message(status)
+        self.assertIn('BUY RECORDED: O | 10 shares @ $50.00 | trade #1', message)
+        self.assertIn('WAIT: ADC | Valuation review is missing', message)
+        self.assertIn('REJECTED: MAIN | Regular dividends exceed measured funding', message)
+        self.assertNotIn('Target allocation', message)
+        self.assertNotIn('Proposed allocation', message)
+        self.assertNotIn('per name:', message)
+        self.assertNotIn('PAPER BUY PROPOSAL', message)
+        self.assertNotIn('Approve', message)
+        self.assertEqual(status, previous)
+
+    def test_unverified_buy_decision_cannot_be_formatted_as_a_recorded_purchase(self):
+        for bad in ({'trade_id': None}, {'trade_id': -1}, {'quantity': 0}, {'price': float('nan')}):
+            status = self.portfolio.status(NOW)
+            status['paper_decisions'] = [dict(symbol='O', action='BUY_RECORDED', trade_id=1,
+                                               quantity=10, price=50, **{})]
+            status['paper_decisions'][0].update(bad)
+            with self.subTest(bad=bad):
+                message = format_dividend_plan_message(status)
+                self.assertNotIn('BUY RECORDED: O', message)
+                self.assertIn('WAIT: O | Recorded paper fill is not verified', message)
+
+    def test_hold_decision_reports_existing_shares_without_a_new_purchase(self):
+        status = self.portfolio.record_paper_buy('O', 10, 50, NOW, 'paper quote', now=NOW)
+        status['paper_decisions'] = [{'symbol': 'O', 'action': 'HOLD', 'quantity': 10,
+                                     'price': 50, 'reasons': ['Already recorded']}]
+        message = format_dividend_plan_message(status)
+        self.assertIn('HOLD: O | 10 shares recorded', message)
+        self.assertNotIn('BUY RECORDED: O', message)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -2,6 +2,29 @@
 
 An equities research and paper trading system with explicit entry, target, stop and sell signals. The swing paper portfolio holds positions overnight until an exit rule triggers.
 
+## Shareable skill
+
+The self-contained **Paper Stock Council** skill packages this application with
+an isolated installer, dashboard, scheduler, optional owner-only WhatsApp adapter,
+and setup/maintenance instructions. Each recipient starts with their own two
+paper portfolios and supplies their own data credentials. Your private runtime
+directory is separate from the shareable files.
+
+Build the clean archive with `py -3 scripts/build_shareable_skill.py`. The result
+is `dist/paper-stock-council-v1.0.2.zip`, with a SHA-256 checksum beside it.
+Share that archive, then follow the included
+[setup guide](skills/paper-stock-council/references/setup.md). The recipient can
+invoke `$paper-stock-council` in a compatible skill host or use the included
+commands directly. Python 3.10 or 3.11 is required for the pinned application
+dependencies. Installing the skill does not deploy services or keep a computer
+running; unattended use needs the documented process supervision.
+
+The build uses an explicit source allowlist and checksums. It excludes credentials,
+pairings, logs, databases, personal configuration, and Git history. The archive
+does not transfer market-data entitlements or a model subscription. Dividend
+evidence still needs periodic review; this is a paper simulation, with no
+brokerage execution.
+
 The black dashboard now shows indicative values for the two funded paper books,
 a 15-second quote ticker, and an interactive chart of recorded observations.
 Public/existing-access news and dated event calendars can pause new paper entries
@@ -56,11 +79,12 @@ names its portfolio. Midday and EOD snapshots show both books with separate
 position counts, holdings, cash and equity; a trading count of zero does not
 describe dividend holdings. Missing income-ledger data is reported as unavailable.
 
-The daily general-trading research digest runs at `TOP_RECOMMENDATIONS_TIME`
-(05:35 Pacific on the deployed host), including when the funded campaign is
-active. Its candidates are a watchlist, not executed paper buys. A separate
-BUY/SELL alert identifies a recorded simulated fill. Research outages and empty
-candidate lists are reported explicitly. Midday and EOD snapshots run at 09:00
+The daily general-trading decision report runs at `TOP_RECOMMENDATIONS_TIME`
+(05:35 Pacific on the deployed host). Published research immediately invokes the
+same funded paper-entry checks; BUY is reported only after a recorded simulated
+fill. Premarket and failed checks show WAIT with a reason and retry automatically
+through the regular-session monitor. No reply or approval is needed. Research
+outages and empty candidate lists are reported explicitly. Midday and EOD snapshots run at 09:00
 and 13:10 Pacific on exchange trading days. Dividend-specific recommendations
 retain their weekly/monthly/event cadence; including holdings in a daily status
 message does not generate daily dividend trades. All messages use the same
@@ -227,7 +251,7 @@ portfolio snapshots replace unfunded legacy picks and same-day profit messages.
 ## 🚀 Quick Start
 
 ### Prerequisites
-- Python 3.8+
+- Python 3.10 or 3.11 (the pinned dependency set)
 - Internet connection for market data
 
 ### Installation
@@ -245,7 +269,7 @@ portfolio snapshots replace unfunded legacy picks and same-day profit messages.
 3. **Configure Environment**
    ```bash
    cp .env.example .env
-   # Edit .env with your API keys (Alpha Vantage key already configured)
+   # Edit .env with your own API keys
    ```
 
 4. **Run the Web Dashboard**
@@ -268,7 +292,7 @@ python trading_agent.py
 ### Environment Variables (.env)
 
 ```bash
-# Alpha Vantage API (already configured)
+# Optional Alpha Vantage API (supply your own key)
 ALPHA_VANTAGE_API_KEY=QLKXLIUQUBNYQEJU
 
 # Optional: Alpaca for live trading (paper trading by default)

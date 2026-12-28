@@ -185,7 +185,7 @@ class WhatsappConfigurationTests(unittest.TestCase):
         with patch.object(configure_council, 'read_env', return_value=self.env()), \
              patch.object(configure_council.subprocess, 'run', return_value=SimpleNamespace(
                  stdout=json.dumps(existing))) as run, patch('builtins.print'):
-            self.assertEqual(configure_council.main(), 0)
+            self.assertEqual(configure_council.main(['--apply']), 0)
         commands = [call.args[0] for call in run.call_args_list]
         self.assertEqual(commands[0], ['openclaw', 'config', 'get', 'plugins.allow', '--json'])
         operations = {}
@@ -195,12 +195,15 @@ class WhatsappConfigurationTests(unittest.TestCase):
             operations[command[3]] = json.loads(command[4])
         self.assertEqual(operations['plugins.allow'], existing + ['stock-council-router'])
         self.assertTrue(operations['plugins.entries.stock-council-router.hooks.allowConversationAccess'])
-        for prefix in ('channels.whatsapp', 'channels.whatsapp.accounts.default'):
+        for prefix in ('channels.whatsapp.accounts.default',):
             self.assertEqual(operations[prefix + '.dmPolicy'], 'allowlist')
             self.assertEqual(operations[prefix + '.allowFrom'], [OWNER])
             self.assertEqual(operations[prefix + '.groupPolicy'], 'disabled')
             self.assertEqual(operations[prefix + '.groupAllowFrom'], [])
             self.assertTrue(operations[prefix + '.selfChatMode'])
+        self.assertNotIn('channels.whatsapp.dmPolicy', operations)
+        self.assertNotIn('channels.whatsapp.selfChatMode', operations)
+        self.assertEqual(operations['plugins.entries.stock-council-router.config.baseUrl'], 'http://127.0.0.1:5001')
 
     def test_invalid_owner_policies_cannot_even_read_or_mutate_live_config(self):
         invalid = (
@@ -217,7 +220,7 @@ class WhatsappConfigurationTests(unittest.TestCase):
                  patch.object(configure_council, 'read_env', return_value=env), \
                  patch.object(configure_council.subprocess, 'run') as run:
                 with self.assertRaises(SystemExit):
-                    configure_council.main()
+                    configure_council.main([])
                 run.assert_not_called()
 
     def test_unreadable_plugin_allowlist_prevents_all_mutations(self):
@@ -227,7 +230,7 @@ class WhatsappConfigurationTests(unittest.TestCase):
                  patch.object(configure_council, 'read_env', return_value=self.env()), \
                  patch.object(configure_council.subprocess, 'run', return_value=SimpleNamespace(stdout=stdout)) as run:
                 with self.assertRaisesRegex(SystemExit, 'no configuration was changed'):
-                    configure_council.main()
+                    configure_council.main(['--apply'])
                 self.assertEqual(run.call_count, 1)
                 self.assertEqual(run.call_args.args[0][2], 'get')
 
@@ -238,7 +241,7 @@ class WhatsappConfigurationTests(unittest.TestCase):
                  patch.object(configure_council, 'read_env', return_value=self.env()), \
                  patch.object(configure_council.subprocess, 'run', side_effect=error) as run:
                 with self.assertRaisesRegex(SystemExit, 'no configuration was changed'):
-                    configure_council.main()
+                    configure_council.main(['--apply'])
                 self.assertEqual(run.call_count, 1)
                 self.assertEqual(run.call_args.args[0][2], 'get')
 

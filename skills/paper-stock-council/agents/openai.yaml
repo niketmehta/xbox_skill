@@ -1,0 +1,4 @@
+interface:
+  display_name: "Paper Stock Council"
+  short_description: "Run separate stock and dividend paper portfolios"
+  default_prompt: "Use $paper-stock-council to set up my own paper portfolios and dashboard."

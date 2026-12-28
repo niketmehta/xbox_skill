@@ -4,15 +4,18 @@ No day-trading logic — positions are held overnight.
 """
 
 import argparse
+import json
 import logging
 import time
 import schedule
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, List, Optional
 from concurrent.futures import ThreadPoolExecutor
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from uuid import uuid4
 
-from config import Config
+from config import Config, recommendation_confidence_floor
 from market_calendar import MarketCalendar
 from data_provider import MarketDataProvider
 from trading_strategy import TradingStrategy
@@ -47,7 +50,7 @@ class TradingAgent:
         self.stock_screener = StockScreener(self.data_provider)
         self.recommendation_engine = TopRecommendationEngine(
             self.trading_strategy,
-            portfolio_manager=self.portfolio_manager
+            portfolio_manager=None if getattr(self.config, 'SWING_CAMPAIGN_ENABLED', False) else self.portfolio_manager
         )
         self.trade_simulator = TradeSimulationEngine(
             data_provider=self.data_provider,
@@ -702,21 +705,82 @@ class TradingAgent:
     ) -> Dict:
         """Run the multi-agent council and return challenged top BUY candidates."""
         symbols = self.build_recommendation_universe(universe_size)
-        return self.recommendation_engine.get_top_recommendations(
+        result = self.recommendation_engine.get_top_recommendations(
             symbols=symbols,
             horizon=horizon,
             limit=limit,
             universe_size=len(symbols),
         )
+        return self._apply_paper_research(result)
+
+    def _paper_monitor(self):
+        from swing_runner import SwingCampaignMonitor
+        if not Path(self.config.SWING_CAMPAIGN_DB_PATH).is_file():
+            raise ValueError('The active funded paper ledger is missing; no empty replacement was created')
+        if not hasattr(self, '_swing_campaign_monitor'):
+            self._swing_campaign_monitor = SwingCampaignMonitor(
+                config=self.config, agent=self, notifications=getattr(self, 'notifications', None))
+        monitor = self._swing_campaign_monitor
+        # Both research and monitoring use this agent's provider, saved runs and
+        # isolated funded book; the legacy portfolio manager is never a source.
+        monitor.agent = self
+        self.swing_campaign = monitor.campaign
+        return monitor
+
+    def _apply_paper_research(self, research):
+        """Apply a published, persisted batch to the automatic funded paper book."""
+        if not isinstance(research, dict) or not getattr(self.config, 'SWING_CAMPAIGN_ENABLED', False):
+            return research
+        from portfolio_notifications import format_trading_decision_message
+        result = dict(research)
+        run_id = research.get('run_id')
+        state = {'error': 'Funded paper state unavailable'}
+        execution = {'research_run_id': run_id, 'paper_decisions': []}
+        try:
+            if getattr(self.config, 'PAPER_PROPOSALS_ENABLED', False):
+                raise ValueError('Automatic funded paper execution is disabled by legacy proposal mode')
+            if not isinstance(run_id, str) or not run_id:
+                raise ValueError('Research has no saved batch identifier')
+            monitor = self._paper_monitor()
+            stored = monitor._research_payload(run_id)
+            core_fields = ('run_id', 'generated_at', 'horizon', 'limit', 'candidate_count',
+                           'actionable_count', 'confidence_policy', 'recommendations', 'candidate_snapshot')
+            def batch_content(value):
+                return json.dumps({key: value.get(key) for key in core_fields},
+                                  sort_keys=True, default=str, allow_nan=False)
+            if batch_content(stored) != batch_content(research):
+                raise ValueError('Published research does not match its saved batch')
+            execution = monitor.scan(research_run_id=run_id, deliver=False)
+            if execution.get('research_run_id') != run_id:
+                raise ValueError('Paper decision is not bound to the published research batch')
+            state = {key: value for key, value in execution.items() if key not in {
+                'new_entries', 'new_exits', 'rejections', 'scan_diagnostics', 'paper_decisions',
+                'research_run_id', 'paper_decision_error'}}
+            try:
+                from portfolio_actions import enrich_trading_status
+                state = enrich_trading_status(state, config=self.config, now=monitor.clock())
+            except Exception as error:
+                state['score_quality_error'] = 'Saved paper-quality evidence unavailable: ' + type(error).__name__
+        except Exception as error:
+            # A missing/mismatched batch never falls back to an analysis BUY.
+            # The check may have recorded protective exits; do not claim that
+            # an exception proves no trade happened or that its marks are known.
+            execution = {'research_run_id': run_id, 'paper_decisions': [],
+                         'scan_skipped': 'Paper decision unavailable; no new fill was verified',
+                         'error': type(error).__name__}
+            if getattr(self.config, 'PAPER_PROPOSALS_ENABLED', False):
+                execution['scan_skipped'] = 'Automatic funded paper execution is unavailable in legacy proposal mode'
+        result['paper_execution'] = execution
+        result['paper_state'] = state
+        result['disclaimer'] = 'Automatic funded paper simulation. Recorded outcomes appear in paper_execution. No brokerage orders.'
+        result['message_preview'] = format_trading_decision_message(state, research, execution)
+        return result
 
     def monitor_intraday_council_alerts(self) -> Dict:
         return IntradayCouncilAlerts(self).scan()
 
     def monitor_swing_campaign(self) -> Dict:
-        from swing_runner import SwingCampaignMonitor
-        if not hasattr(self, '_swing_campaign_monitor'):
-            self._swing_campaign_monitor = SwingCampaignMonitor(config=self.config)
-        return self._swing_campaign_monitor.scan(refresh_research=True)
+        return self._paper_monitor().scan(refresh_research=True)
 
     def get_symbol_council_recommendation(
         self,
@@ -724,10 +788,33 @@ class TradingAgent:
         horizon: str = 'WEEK',
     ) -> Dict:
         """Return a challenged BUY, SELL, or HOLD council decision for one symbol."""
-        return self.recommendation_engine.get_symbol_recommendation(
+        candidate = self.recommendation_engine.get_symbol_recommendation(
             symbol=symbol,
             horizon=horizon,
         )
+        if (not isinstance(candidate, dict) or candidate.get('error')
+                or not getattr(self.config, 'SWING_CAMPAIGN_ENABLED', False)):
+            return candidate
+        candidate = {key: value for key, value in candidate.items() if key != 'message_preview'}
+        if not self.recommendation_engine._is_stock_candidate(candidate.get('symbol') or symbol):
+            candidate.update(actionable=False, asset_scope_eligible=False,
+                             objections=list(candidate.get('objections') or []) + [
+                                 'Excluded from the funded stock-only universe; no paper entry'])
+        result = {**candidate, 'run_id': str(uuid4()),
+                  'generated_at': datetime.now(timezone.utc).isoformat(),
+                  'horizon': candidate.get('horizon') or horizon, 'limit': 1,
+                  'candidate_count': 1, 'actionable_count': int(bool(candidate.get('actionable'))),
+                  'recommendations': [{**candidate, 'rank': 1}] if candidate.get('actionable') else [],
+                  'candidate_snapshot': [candidate],
+                  'confidence_policy': {'minimum': recommendation_confidence_floor(self.config),
+                                        'scale': '0-100 signal strength', 'calibrated_probability': False}}
+        try:
+            self.recommendation_engine._save_run(result)
+        except Exception:
+            # _apply verifies persistence even when the existing engine saver
+            # logs a storage error without raising it to its caller.
+            pass
+        return self._apply_paper_research(result)
 
     def send_top_recommendations_whatsapp(
         self,
@@ -742,7 +829,8 @@ class TradingAgent:
             limit=limit,
             universe_size=universe_size,
         )
-        body = format_top_recommendations_message(result)
+        body = (result['message_preview'] if 'paper_execution' in result
+                else format_top_recommendations_message(result))
         sent = self.notifications.send_openclaw_whatsapp(body, target=target)
         result['delivery'] = {
             'channel': 'openclaw_whatsapp',

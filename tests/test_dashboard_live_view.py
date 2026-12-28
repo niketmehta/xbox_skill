@@ -21,7 +21,7 @@ assert.ok(start > 0 && end > start);
 assert.ok(html.includes('background: #050505'));
 assert.ok(html.includes('Paper equity estimate'));
 assert.ok(html.includes('Legacy sandbox history'));
-assert.ok(html.includes('excluded from their $50,000 starting capital'));
+assert.ok(html.includes('excluded from their {{ paper_capital.combined }} starting capital'));
 const nodes = {};
 function descendants(element) { return element.children.flatMap(child => [child, ...descendants(child)]); }
 class Element {
