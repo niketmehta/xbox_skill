@@ -13,9 +13,9 @@ import sqlite3
 from zoneinfo import ZoneInfo
 
 from config import Config
-from dividend_portfolio import CANDIDATES
+from dividend_portfolio import CANDIDATES, REVIEWED_CANDIDATES
 from dividend_reference import load_reference
-from dividend_safety import DividendSafetyStore
+from dividend_safety import DividendSafetyStore, _source
 from scan_health import read_scan_health
 from trade_proposals import PaperProposalStore
 from swing_learning import paper_score_quality
@@ -175,14 +175,18 @@ def enrich_trading_status(status, config=None, now=None):
     return _set_action(result, 'WAIT', 'Latest recorded check: ' + _text(reason, 280), details)
 
 
-def _future_event_status(now, config):
-    reference = load_reference()
-    age = (now.astimezone(ET).date() - date.fromisoformat(reference['as_of'])).days
-    fresh = 0 <= age <= int(getattr(config, 'DIVIDEND_REFERENCE_MAX_AGE_DAYS', 30))
-    missing = []
-    for symbol in CANDIDATES:
+def _future_event_status(now, config, symbols=None, path=None):
+    """Read bundled or recorded date evidence without creating a ledger."""
+    symbols = list(dict.fromkeys(symbols if symbols is not None else CANDIDATES))
+    try:
+        reference = load_reference()
+        age = (now.astimezone(ET).date() - date.fromisoformat(reference['as_of'])).days
+        fresh = 0 <= age <= int(getattr(config, 'DIVIDEND_REFERENCE_MAX_AGE_DAYS', 30))
+    except (ValueError, KeyError, TypeError, OSError, RuntimeError):
+        reference, age, fresh = {}, None, False
+    verified = {}
+    for symbol in symbols:
         item = reference.get('stocks', {}).get(symbol, {})
-        valid = False
         if fresh and item.get('ex_date_verified'):
             for event in item.get('events', []):
                 try:
@@ -190,13 +194,34 @@ def _future_event_status(now, config):
                     declared = datetime.fromisoformat(event['declared_at'].replace('Z', '+00:00'))
                     if (declared.tzinfo is not None and declared <= now
                             and ex_day > now.astimezone(ET).date() and pay_day >= ex_day):
-                        valid = True
+                        verified[symbol] = {'basis': 'Bundled verified reference'}
                 except (ValueError, KeyError, TypeError):
                     pass
-        if not valid:
-            missing.append(symbol)
-    return {'reference_as_of': reference['as_of'], 'reference_age_days': age,
-            'reference_fresh': fresh, 'missing_verified_events': missing}
+    if path is not None:
+        try:
+            with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+                conn.row_factory = sqlite3.Row
+                for row in conn.execute("SELECT * FROM dividend_declarations WHERE kind='regular' "
+                        "AND declared_at<=? AND ex_date>? AND pay_date>=ex_date "
+                        "AND tax_character='dividend' AND currency='USD' ORDER BY declared_at DESC",
+                        (now.isoformat(), now.astimezone(ET).date().isoformat())):
+                    symbol = row['symbol']
+                    if symbol not in symbols or symbol in verified:
+                        continue
+                    try:
+                        declared = datetime.fromisoformat(row['declared_at'].replace('Z', '+00:00'))
+                        _source(symbol, row['source_url'])
+                        if declared.tzinfo is None or not 0 <= (now-declared).total_seconds() <= 120*86400:
+                            continue
+                        verified[symbol] = {'basis': 'Recorded issuer-sourced declaration',
+                                            'declaration_id': row['id'], 'source_url': row['source_url']}
+                    except (ValueError, KeyError, TypeError):
+                        continue
+        except sqlite3.Error:
+            pass  # A missing date-evidence table remains an explicit data gap.
+    return {'reference_as_of': reference.get('as_of'), 'reference_age_days': age,
+            'reference_fresh': fresh, 'missing_verified_events': [symbol for symbol in symbols if symbol not in verified],
+            'verified_event_sources': verified}
 
 
 def enrich_dividend_status(status, config=None, now=None):
@@ -205,27 +230,29 @@ def enrich_dividend_status(status, config=None, now=None):
     result = deepcopy(status)
     path = _ledger(config, 'DIVIDEND_PORTFOLIO_DB_PATH', 'dividend_meta')
     proposals = _proposal_state(path, 'dividend', config, now)
+    positions = _positions(status)
+    held = [position.get('symbol') for position in positions or [] if isinstance(position, dict) and position.get('symbol')]
+    relevant = list(dict.fromkeys(list(CANDIDATES) + held +
+                                 [item['symbol'] for item in proposals['proposals']]))
     checks = {}
     safety_error = None
     if path is not None:
         try:
             store = DividendSafetyStore(path, config=config)
-            checks = {symbol: store.evaluate(symbol, now=now) for symbol in CANDIDATES}
+            checks = {symbol: store.evaluate(symbol, now=now) for symbol in REVIEWED_CANDIDATES}
         except (sqlite3.Error, ValueError, TypeError) as error:
             safety_error = type(error).__name__
-    for symbol in CANDIDATES:
+    for symbol in REVIEWED_CANDIDATES:
         checks.setdefault(symbol, {'symbol': symbol, 'status': 'UNKNOWN', 'eligible': False,
                                    'reasons': ['Dividend-safety evidence unavailable'], 'automatic_sell': False})
     try:
-        dates = _future_event_status(now, config)
+        dates = _future_event_status(now, config, symbols=relevant, path=path)
     except (ValueError, KeyError, TypeError):
         dates = {'reference_as_of': None, 'reference_age_days': None, 'reference_fresh': False,
-                 'missing_verified_events': list(CANDIDATES)}
-    positions = _positions(status)
-    held = [position.get('symbol') for position in positions or [] if isinstance(position, dict) and position.get('symbol')]
+                 'missing_verified_events': relevant}
     blocked = [symbol for symbol in held if checks.get(symbol, {}).get('status') == 'BLOCKED']
     held_unknown = [symbol for symbol in held if checks.get(symbol, {}).get('status') != 'PASS']
-    need_review = [symbol for symbol, check in checks.items() if check['status'] != 'PASS']
+    need_review = [symbol for symbol in relevant if checks.get(symbol, {}).get('status') != 'PASS']
     details = {'proposal_summary': proposals, 'held_symbols': held, 'blocked_held_symbols': blocked,
                'review_held_symbols': held_unknown, 'needs_financial_review': need_review,
                'safety_reasons': {symbol: check.get('reasons', []) for symbol, check in checks.items() if check['status'] != 'PASS'},

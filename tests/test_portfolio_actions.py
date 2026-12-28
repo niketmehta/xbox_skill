@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from dividend_portfolio import CANDIDATES, DividendPortfolio
+from dividend_portfolio import CANDIDATES, REVIEWED_CANDIDATES, DividendPortfolio
 from dividend_safety import DividendSafetyStore
 from portfolio_actions import enrich_dividend_status, enrich_trading_status
 from scan_health import record_scan_health
@@ -163,7 +163,53 @@ class PortfolioActionTests(unittest.TestCase):
         self.assertEqual(result['action_summary']['action'], 'WAIT')
         self.assertIn('Verified upcoming', result['action_summary']['reason'])
         self.assertIn('JNJ', result['missing_verified_future_events'])
-        self.assertTrue(all(check['status'] == 'PASS' for check in result['safety_checks'].values()))
+        self.assertTrue(all(result['safety_checks'][symbol]['status'] == 'PASS' for symbol in CANDIDATES))
+
+    def test_reviewed_held_alternative_is_hold_and_uses_its_actual_safety_review(self):
+        status = self.income.record_paper_buy('ABBV', 1, 100, NOW, 'Offline alternate paper price', now=NOW)
+        DividendSafetyStore(self.income.db_path, config=self.config).record_review(
+            'ABBV', financial_review('ABBV'), now=NOW)
+        result = enrich_dividend_status(status, self.config, now=NOW)
+        self.assertEqual(set(result['safety_checks']), set(REVIEWED_CANDIDATES))
+        self.assertEqual(result['safety_checks']['ABBV']['status'], 'PASS')
+        self.assertEqual(result['action_summary']['action'], 'HOLD')
+        self.assertEqual(result['action_summary']['details']['review_held_symbols'], [])
+
+    def test_unheld_alternatives_do_not_block_passing_initial_allocation_reviews(self):
+        self.all_reviews()
+        with patch('portfolio_actions.load_reference', return_value=future_reference()):
+            result = enrich_dividend_status(self.income.status(now=NOW), self.config, now=NOW)
+        self.assertEqual(result['safety_checks']['ABBV']['status'], 'UNKNOWN')
+        self.assertEqual(result['action_summary']['details']['needs_financial_review'], [])
+        self.assertNotIn('ABBV', result['missing_verified_future_events'])
+        self.assertIn('waiting for a fresh session price', result['action_summary']['reason'])
+
+    def test_recorded_alternative_dates_remain_visible_when_bundled_reference_is_unavailable(self):
+        status = self.income.record_paper_buy('ABBV', 1, 100, NOW, 'Offline alternate paper price', now=NOW)
+        DividendSafetyStore(self.income.db_path, config=self.config).record_review(
+            'ABBV', financial_review('ABBV'), now=NOW)
+        self.income.record_dividend('ABBV', 1, '2027-01-08', '2027-01-15',
+            '2026-12-20T12:00:00Z', SOURCE, payments_per_year=4, tax_character='dividend', now=NOW)
+        before = self.income.status(NOW)
+        with patch('portfolio_actions.load_reference', side_effect=RuntimeError('Reference unavailable')):
+            result = enrich_dividend_status(status, self.config, now=NOW)
+        self.assertEqual(result['action_summary']['action'], 'HOLD')
+        self.assertNotIn('ABBV', result['missing_verified_future_events'])
+        dates = result['action_summary']['details']['verified_event_sources']
+        self.assertEqual(dates['ABBV']['basis'], 'Recorded issuer-sourced declaration')
+        self.assertEqual(self.income.status(NOW), before)
+
+    def test_recorded_alternative_dates_require_a_trusted_current_declaration(self):
+        status = self.income.record_paper_buy('ABBV', 1, 100, NOW, 'Offline alternate paper price', now=NOW)
+        DividendSafetyStore(self.income.db_path, config=self.config).record_review(
+            'ABBV', financial_review('ABBV'), now=NOW)
+        self.income.record_dividend('ABBV', 1, '2027-01-08', '2027-01-15',
+            '2026-12-20T12:00:00Z', 'https://attacker.example/payout', payments_per_year=4,
+            tax_character='dividend', now=NOW)
+        with patch('portfolio_actions.load_reference', return_value=future_reference()):
+            result = enrich_dividend_status(status, self.config, now=NOW)
+        self.assertIn('ABBV', result['missing_verified_future_events'])
+        self.assertEqual(result['action_summary']['action'], 'HOLD')
 
     def test_unknown_held_income_position_requires_review_without_a_sell_claim(self):
         status = self.income.record_paper_buy('JNJ', 1, 100, NOW, 'Offline paper test price', now=NOW)

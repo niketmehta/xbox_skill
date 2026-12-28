@@ -40,11 +40,25 @@ class DividendDeploymentIntegrationTests(unittest.TestCase):
         self.assertTrue(status['automatic_purchases'])
         self.assertFalse(status['proposals_enabled'])
         self.assertTrue(status['automation']['paper_only'])
+        self.assertTrue(status['rotation_policy']['enabled'])
+        self.assertEqual(set(status['rotation_policy']['alternatives']), {'PEP', 'ABBV'})
+        self.assertEqual(status['rotation_policy']['minimum_hold_days'], 30)
+        self.assertEqual(status['rotation_history'], [])
         self.assertEqual(sum(row['weight_pct'] for row in status['allocation_plan']), 100)
         self.assertTrue(all(row['weight_pct'] == 10 and row['budget'] == 2500 for row in status['allocation_plan']))
         self.assertIn('First trading session', status['automation']['weekly_update'])
         broker.assert_not_called()
         market.assert_not_called()
+
+    def test_public_status_reports_disabled_rotation_without_changing_funding(self):
+        self.config.DIVIDEND_ROTATION_ENABLED = False
+        with patch.object(app, 'Config', return_value=self.config):
+            response = app.app.test_client().get('/api/dividends')
+        self.assertEqual(response.status_code, 200)
+        status = response.get_json()
+        self.assertFalse(status['rotation_policy']['enabled'])
+        self.assertEqual(status['cash'], 25000)
+        self.assertEqual(status['positions'], [])
 
     def test_full_digest_daemon_owns_both_paper_workers_without_actual_monitors(self):
         self.config.SIMULATION_ENABLED = False

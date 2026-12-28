@@ -571,6 +571,16 @@ class DividendPortfolio:
                                            "JOIN dividend_declarations d ON d.id=p.declaration_id WHERE d.tax_character='dividend'").fetchone()[0]
         return {
             'status': 'ready_for_review', 'paper_only': True, 'automatic_purchases': False,
+            'rotation_policy': {
+                'enabled': bool(getattr(self.config, 'DIVIDEND_ROTATION_ENABLED', True)),
+                'minimum_hold_days': max(30, int(getattr(self.config, 'DIVIDEND_ROTATION_MIN_HOLD_DAYS', 30))),
+                'cooldown_days': max(30, int(getattr(self.config, 'DIVIDEND_ROTATION_COOLDOWN_DAYS', 30))),
+                'maximum_per_calendar_month': 1,
+                'minimum_coverage_improvement': float(getattr(self.config, 'DIVIDEND_ROTATION_MIN_COVERAGE_IMPROVEMENT', .25)),
+                'minimum_annual_income_improvement_pct': float(getattr(self.config, 'DIVIDEND_ROTATION_MIN_ANNUAL_INCOME_IMPROVEMENT_PCT', .05)),
+                'alternatives': list(ROTATION_CANDIDATES), 'provisional': True},
+            'rotation_history': [{**dict(row), 'evidence': json.loads(row['evidence_json'])}
+                                 for row in conn.execute('SELECT * FROM dividend_rotations ORDER BY rotated_at DESC LIMIT 20')],
             'as_of': now.isoformat(), 'initial_capital': self.policy['capital'],
             'cash': meta['cash'], 'market_value': market, 'equity': equity,
             'realized_pnl': meta['realized_pnl'], 'unrealized_pnl': sum(position['unrealized_pnl'] for position in positions),
