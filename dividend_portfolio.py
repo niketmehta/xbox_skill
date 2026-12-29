@@ -601,6 +601,9 @@ class DividendPortfolio:
             'uncertain_projected_months': ['Undeclared future payments and eligibility are not confirmed'],
             'payment_calendar': calendar,
             'allocation_weights': dict(TARGET_WEIGHTS),
+            'candidate_universe': [{'symbol': symbol, 'sector': sector,
+                                    'allocation_role': 'initial' if symbol in TARGET_WEIGHTS else 'replacement'}
+                                   for symbol, sector in REVIEWED_CANDIDATES.items()],
             'allocation_plan': [{'symbol': symbol, 'sector': sector, 'weight_pct': TARGET_WEIGHTS[symbol] * 100,
                                  'budget': self.policy['capital'] * TARGET_WEIGHTS[symbol],
                                  'next_step': 'Review issuer coverage and verify price, regular dividend and payment dates before paper purchase'}

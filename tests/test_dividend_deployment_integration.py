@@ -44,6 +44,12 @@ class DividendDeploymentIntegrationTests(unittest.TestCase):
         self.assertEqual(set(status['rotation_policy']['alternatives']), {'PEP', 'ABBV'})
         self.assertEqual(status['rotation_policy']['minimum_hold_days'], 30)
         self.assertEqual(status['rotation_history'], [])
+        candidates = {row['symbol']: row for row in status['candidate_universe']}
+        self.assertEqual(len(candidates), 12)
+        self.assertEqual(candidates['ABBV']['sector'], 'Health Care')
+        self.assertEqual(candidates['ABBV']['allocation_role'], 'replacement')
+        self.assertEqual(candidates['PEP']['allocation_role'], 'replacement')
+        self.assertEqual(sum(row['allocation_role'] == 'initial' for row in candidates.values()), 10)
         self.assertEqual(sum(row['weight_pct'] for row in status['allocation_plan']), 100)
         self.assertTrue(all(row['weight_pct'] == 10 and row['budget'] == 2500 for row in status['allocation_plan']))
         self.assertIn('First trading session', status['automation']['weekly_update'])

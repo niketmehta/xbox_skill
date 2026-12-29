@@ -457,15 +457,11 @@
         <div style="overflow-x:auto;">
             <table><thead><tr><th>Annual yield scenario</th><th>Monthly average on {{ paper_capital.dividend }}</th><th>Capital for {{ paper_capital.monthly_goal }}/month</th></tr></thead>
                 <tbody id="dividend-scenarios"></tbody></table>
-            <table><thead><tr><th>Candidate</th><th>Sector</th><th>Target weight</th><th>Budget including costs</th><th>Status</th></tr></thead>
-                <tbody id="dividend-plan"></tbody></table>
+            <table id="dividend-candidates-table"><thead><tr><th>Dividend candidate</th><th>Sector</th><th>Target weight</th><th>Budget including costs</th><th>Quality check</th><th>New paper entry</th><th>Why / what is missing</th></tr></thead>
+                <tbody id="dividend-candidate-rows"></tbody></table>
         </div>
         <p class="metric-label">Target weights: 10% per stock, subject to current quality and risk checks. Missing payout-coverage, debt or dividend-review evidence keeps new entries in cash. Eligible allocations become automatic PAPER purchases only when fresh session prices and all entry checks qualify. No reply or broker confirmation is needed. SELL REVIEW alerts call for review; they do not record a sale.</p>
         <p id="dividend-safety-status" class="metric-label" aria-live="polite">Loading dividend quality checks...</p>
-        <div style="overflow-x:auto;">
-            <table><thead><tr><th>Dividend candidate</th><th>Quality check</th><th>New paper entry</th><th>Why / what is missing</th></tr></thead>
-                <tbody id="dividend-safety-rows"></tbody></table>
-        </div>
         <div style="overflow-x:auto;">
             <table><thead><tr><th>Declared dividend</th><th>Ex-date</th><th>Pay date</th><th>Per share</th><th>Eligible shares</th><th>Cash if eligible</th><th>Status</th></tr></thead>
                 <tbody id="dividend-calendar"></tbody></table>
@@ -523,9 +519,11 @@
     <div class="table-container" style="margin-top:20px;">
         <div class="card-header">
             <span class="card-header-icon">&#128270;</span> Research Watchlist
-            <button class="refresh-btn" onclick="refreshWatchlist()">&#8635; Refresh</button>
+            <button class="refresh-btn" onclick="refreshWatchlist()">&#8635; Refresh research</button>
         </div>
         <p class="metric-label">Watchlist BUY ideas become funded PAPER positions only after fresh price, quality, cash and risk checks pass. The agent records qualifying paper entries automatically and reports their simulated performance separately from research ideas.</p>
+        <p id="watchlist-quote-status" class="metric-label" aria-live="polite">Prices update automatically every 5 seconds while this tab is visible. Feed coverage and source timestamps appear with each price.</p>
+        <p id="watchlist-research-status" class="metric-label">Research scores, stop-loss prices and targets are saved assessments; price updates do not rerun research.</p>
             
         <!-- Horizon selector + auto watchlist -->
         <div style="background:rgba(28,28,28,.5);padding:14px;border-radius:8px;margin:10px 0;display:flex;gap:14px;flex-wrap:wrap;align-items:center;">
@@ -1057,6 +1055,7 @@ function startLiveMarketView() {
 
         document.addEventListener('DOMContentLoaded', function() {
             startLiveMarketView();
+            startWatchlistQuoteUpdates();
             refreshDashboard();
             refreshPaperResearch();
             refreshEvidence();
@@ -1203,6 +1202,11 @@ function paperBookLabel(book) {
 function paperMoney(value) {
     return value !== null && value !== undefined && value !== '' && typeof value !== 'boolean' && Number.isFinite(Number(value))
         ? Number(value).toLocaleString('en-US', {style: 'currency', currency: 'USD'}) : 'Unknown';
+}
+
+function paperNumber(value) {
+    return value !== null && value !== undefined && !(typeof value === 'string' && value.trim() === '') && typeof value !== 'boolean' && Number.isFinite(Number(value))
+        ? Number(value) : null;
 }
 
 function paperDate(value) {
@@ -1427,23 +1431,56 @@ async function refreshPaperProposals(force = false) {
     }
 }
 
+const dividendCandidateView = {plan: [], checks: {}, universe: [], holdings: [], checksUnavailable: false,
+    requested: 0, applied: 0, portfolioRequested: 0, portfolioApplied: 0};
+
+function renderDividendCandidates() {
+    const rows = document.getElementById('dividend-candidate-rows');
+    rows.replaceChildren();
+    const candidates = new Map();
+    const add = (value, fields = {}) => {
+        const symbol = String(value || '').trim().toUpperCase();
+        if (/^[A-Z][A-Z0-9.-]{0,9}$/.test(symbol)) candidates.set(symbol, {...candidates.get(symbol), ...fields, symbol});
+    };
+    for (const item of dividendCandidateView.universe) if (item && typeof item === 'object') add(item.symbol, item);
+    for (const item of dividendCandidateView.plan) if (item && typeof item === 'object') add(item.symbol, item);
+    for (const [symbol, check] of Object.entries(dividendCandidateView.checks)) add(symbol, {check});
+    for (const item of dividendCandidateView.holdings) if (item && typeof item === 'object') add(item.symbol, {held: item});
+    for (const [symbol, item] of [...candidates].sort(([a], [b]) => a.localeCompare(b))) {
+        const check = item.check || {};
+        const reasons = Array.isArray(check.reasons) ? check.reasons.map(reason => typeof reason === 'string' ? reason : JSON.stringify(reason)) : [];
+        const weight = paperNumber(item.weight_pct), budget = paperNumber(item.budget);
+        const replacement = item.allocation_role === 'replacement';
+        let entry = check.eligible === true ? 'Eligible for entry checks' : 'Wait / review required';
+        if (item.held) entry = 'HOLD · ' + String(item.held.quantity ?? 'Unknown') + ' paper shares';
+        else if (replacement && check.eligible === true) entry = 'Eligible for replacement checks';
+        if (dividendCandidateView.checksUnavailable) entry += ' · quality update unavailable';
+        paperTableRow(rows, [symbol, item.sector || 'Not provided',
+            weight !== null && weight >= 0 ? weight + '%' : replacement ? 'Replacement only' : 'Allocation pending',
+            budget !== null && budget >= 0 ? paperMoney(budget) : replacement ? 'Uses replacement proceeds' : 'Budget unavailable',
+            (check.status || 'UNKNOWN') + (dividendCandidateView.checksUnavailable ? ' (last saved)' : ''),
+            entry, reasons.join('; ') || 'Current reviewed evidence is required before a new paper entry.']);
+    }
+    if (!candidates.size) paperTableRow(rows, ['All candidates', 'Not provided', 'Unknown', 'Unknown', 'UNKNOWN', 'Wait in cash', 'No current candidate data available.']);
+}
+
 async function refreshDividendSafety() {
     const status = document.getElementById('dividend-safety-status');
-    const rows = document.getElementById('dividend-safety-rows');
+    const revision = ++dividendCandidateView.requested;
     try {
         const data = await paperResponse(await fetch('/api/dividends/safety'));
         if (!data.checks || typeof data.checks !== 'object' || Array.isArray(data.checks)) throw new Error('Dividend checks unavailable.');
-        rows.replaceChildren();
-        const checks = Object.entries(data.checks);
-        status.textContent = 'Current reviewed evidence is required before a new PAPER purchase. Missing evidence keeps that allocation in cash.';
-        for (const [symbol, check] of checks) {
-            const reasons = Array.isArray(check?.reasons) ? check.reasons.map(reason => typeof reason === 'string' ? reason : JSON.stringify(reason)) : [];
-            paperTableRow(rows, [symbol, check?.status || 'UNKNOWN', check?.eligible === true ? 'Eligible for entry checks' : 'Wait / review required', reasons.join('; ') || 'Reviewed evidence unavailable.']);
-        }
-        if (!checks.length) paperTableRow(rows, ['All candidates', 'UNKNOWN', 'Wait in cash', 'No current reviewed evidence available.']);
+        if (revision < dividendCandidateView.applied) return;
+        dividendCandidateView.applied = revision;
+        dividendCandidateView.checks = data.checks;
+        dividendCandidateView.checksUnavailable = false;
+        status.textContent = 'One candidate list combines allocation and quality checks. Replacement-only names do not add to the initial allocation. Quality checked ' + new Date().toLocaleTimeString() + '.';
+        renderDividendCandidates();
     } catch (error) {
-        rows.replaceChildren();
-        paperTableRow(rows, ['All candidates', 'UNKNOWN', 'Wait / verify data', 'Quality checks could not be read.']);
+        if (revision < dividendCandidateView.applied) return;
+        dividendCandidateView.applied = revision;
+        dividendCandidateView.checksUnavailable = true;
+        renderDividendCandidates();
         status.textContent = 'Dividend quality data unavailable: ' + error.message;
     }
 }
@@ -1550,6 +1587,8 @@ async function refreshCampaign() {
 
 async function refreshDividendPortfolio() {
     const status = document.getElementById('dividend-status');
+    const qualityRevision = ++dividendCandidateView.requested;
+    const portfolioRevision = ++dividendCandidateView.portfolioRequested;
     const money = value => value === null ? 'Unknown' : Number(value || 0).toLocaleString('en-US', {style:'currency', currency:'USD'});
     function row(container, values) {
         const element = document.createElement('tr');
@@ -1564,6 +1603,8 @@ async function refreshDividendPortfolio() {
         const response = await fetch('/api/dividends');
         if (!response.ok) throw new Error('Dividend plan unavailable');
         const data = await response.json();
+        if (portfolioRevision < dividendCandidateView.portfolioApplied) return;
+        dividendCandidateView.portfolioApplied = portfolioRevision;
         status.textContent = String(data.status).toUpperCase() + ' · Starts ' + data.start_date + ' · '
             + data.positions.length + ' paper positions · '
             + Number(data.required_annual_yield_pct).toFixed(1) + '% annual yield needed for the income goal'
@@ -1587,11 +1628,15 @@ async function refreshDividendPortfolio() {
         for (const scenario of data.yield_scenarios) {
             row(scenarios, [scenario.annual_yield_pct + '%', money(scenario.monthly_average), money(scenario.capital_needed_for_goal)]);
         }
-        const plan = document.getElementById('dividend-plan');
-        plan.replaceChildren();
-        for (const candidate of data.allocation_plan) {
-            row(plan, [candidate.symbol, candidate.sector, candidate.weight_pct + '%', money(candidate.budget), candidate.next_step]);
+        dividendCandidateView.plan = Array.isArray(data.allocation_plan) ? data.allocation_plan : [];
+        dividendCandidateView.universe = Array.isArray(data.candidate_universe) ? data.candidate_universe : [];
+        dividendCandidateView.holdings = Array.isArray(data.positions) ? data.positions : [];
+        if (qualityRevision >= dividendCandidateView.applied && data.safety_checks && typeof data.safety_checks === 'object' && !Array.isArray(data.safety_checks)) {
+            dividendCandidateView.applied = qualityRevision;
+            dividendCandidateView.checks = data.safety_checks;
+            dividendCandidateView.checksUnavailable = false;
         }
+        renderDividendCandidates();
         const calendar = document.getElementById('dividend-calendar');
         calendar.replaceChildren();
         for (const payment of data.payment_calendar) {
@@ -1601,6 +1646,8 @@ async function refreshDividendPortfolio() {
         }
         if (!data.payment_calendar.length) row(calendar, ['No sourced payment events recorded yet']);
     } catch (error) {
+        if (portfolioRevision < dividendCandidateView.portfolioApplied) return;
+        dividendCandidateView.portfolioApplied = portfolioRevision;
         status.textContent = 'Dividend paper plan unavailable. Check the local ledger configuration.';
     }
 }
@@ -1790,7 +1837,7 @@ async function refreshPortfolio() {
             document.getElementById('positions-table').innerHTML = '<div class="loading">No open positions</div>'; return;
         }
         let html = `<table><thead><tr>
-            <th>Symbol</th><th>Horizon</th><th>Qty</th><th>Entry</th><th>Current</th><th>P&L</th><th>%</th><th>Value</th><th>SL</th><th>Target / planning window</th><th>R/R score</th><th>Days</th><th></th>
+            <th>Symbol</th><th>Horizon</th><th>Qty</th><th>Entry</th><th>Current</th><th>P&L</th><th>%</th><th>Value</th><th>Stop-loss price</th><th>Target / planning window</th><th>R/R score</th><th>Days</th><th></th>
         </tr></thead><tbody>`;
         data.positions.forEach(p => {
             const hCls = 'horizon-' + (p.horizon || 'week').toLowerCase();
@@ -1820,6 +1867,179 @@ async function refreshPortfolio() {
 let _watchlistLoading = false;
 let _watchlistData = [];
 let _watchlistCached = false;
+let _watchlistResearchAt = null;
+let _watchlistResearchPending = false;
+
+// Watchlist quote updates: read-only prices, separate from saved research.
+const watchlistQuoteView = {quotes: new Map(), started: false, timer: null, inFlight: null,
+    controller: null, revision: 0, key: '', lastReceived: null, feedBasis: '', unavailable: false, partial: false};
+
+function watchlistNumber(value) {
+    return value !== null && value !== undefined && !(typeof value === 'string' && value.trim() === '') && typeof value !== 'boolean' && Number.isFinite(Number(value))
+        ? Number(value) : null;
+}
+
+function watchlistStamp(value) {
+    return typeof value === 'string' && /(?:Z|[+-]\d\d:\d\d)$/i.test(value) && Number.isFinite(Date.parse(value))
+        ? Date.parse(value) : null;
+}
+
+function watchlistSymbols() {
+    return [...new Set(_watchlistData.map(rec => String(rec?.symbol || '').trim().toUpperCase())
+        .filter(symbol => /^[A-Z][A-Z0-9.-]{0,9}$/.test(symbol)))].sort();
+}
+
+function syncWatchlistQuoteSymbols() {
+    const key = document.getElementById('horizon-select').value + ':' + watchlistSymbols().join(',');
+    if (key === watchlistQuoteView.key) return;
+    watchlistQuoteView.key = key;
+    watchlistQuoteView.revision += 1;
+    watchlistQuoteView.controller?.abort();
+    if (watchlistQuoteView.timer) clearTimeout(watchlistQuoteView.timer);
+    watchlistQuoteView.timer = null;
+    const wanted = new Set(watchlistSymbols());
+    for (const symbol of watchlistQuoteView.quotes.keys()) if (!wanted.has(symbol)) watchlistQuoteView.quotes.delete(symbol);
+    if (watchlistQuoteView.started && !document.hidden && wanted.size) watchlistQuoteView.timer = setTimeout(refreshWatchlistQuotes, 0);
+}
+
+function watchlistDisplayQuote(rec) {
+    const quote = watchlistQuoteView.quotes.get(String(rec.symbol).toUpperCase());
+    const price = watchlistNumber(quote?.price), observed = watchlistStamp(quote?.observed_at);
+    const valid = price !== null && price > 0 && observed !== null && observed <= Date.now();
+    if (valid) {
+        const stale = quote.stale === true || quote.is_stale === true || Date.now() - observed >= 30000;
+        let label = quote.update_unavailable || watchlistQuoteView.unavailable ? 'Last quote · update unavailable' : stale ? 'Stale quote' : 'Observed quote';
+        if (quote.delayed === true) label += ' · delayed';
+        const kind = quote.quote_kind === 'bid_ask_midpoint' ? 'Indicative bid/ask midpoint'
+            : quote.quote_kind === 'latest_trade' ? 'Last trade' : 'Price type unconfirmed';
+        const change = watchlistNumber(quote.change_pct ?? quote.change_percent);
+        return {price, label, detail: kind + ' · ' + new Date(observed).toLocaleString() + ' · ' + String(quote.feed || quote.source || 'Source unconfirmed')
+                + (typeof quote.reason === 'string' && quote.reason ? ' · ' + quote.reason.slice(0, 160) : ''),
+            change: change === null ? '' : (change >= 0 ? '+' : '') + change.toFixed(2) + '%'};
+    }
+    const researchPrice = watchlistNumber(rec.current_price);
+    return {price: researchPrice !== null && researchPrice > 0 ? researchPrice : null,
+        label: 'Research price · ' + (quote?.update_unavailable || watchlistQuoteView.unavailable ? 'quote unavailable' : 'awaiting quote'),
+        detail: 'Price source time unconfirmed', change: ''};
+}
+
+function renderWatchlistQuoteStatus() {
+    const status = document.getElementById('watchlist-quote-status');
+    if (document.hidden) status.textContent = 'Price updates paused while this tab is hidden.';
+    else status.textContent = (watchlistQuoteView.unavailable ? 'Price update unavailable; last prices retained. Retrying every 5 seconds.'
+        : watchlistQuoteView.partial ? 'Some quotes are unavailable; available prices continue updating every 5 seconds.'
+        : 'Prices checked automatically every 5 seconds. Source timestamps determine freshness.')
+        + (watchlistQuoteView.lastReceived ? ' Last checked ' + new Date(watchlistQuoteView.lastReceived).toLocaleTimeString() + '.' : '')
+        + (watchlistQuoteView.feedBasis ? ' ' + watchlistQuoteView.feedBasis : ' Feed latency and coverage depend on the available provider.');
+    const research = document.getElementById('watchlist-research-status');
+    const stamp = watchlistStamp(_watchlistResearchAt);
+    research.textContent = 'Research assessment: ' + (stamp === null ? 'time unavailable' : new Date(stamp).toLocaleString())
+        + (_watchlistCached ? ' · cached assessment.' : '.')
+        + ' Scores, stop-loss prices and targets refresh separately from prices.';
+}
+
+function markWatchlistQuotesUnavailable(symbols) {
+    for (const symbol of symbols) watchlistQuoteView.quotes.set(symbol,
+        {...watchlistQuoteView.quotes.get(symbol), update_unavailable: true});
+}
+
+async function refreshWatchlistQuotes() {
+    if (document.hidden) return;
+    if (watchlistQuoteView.inFlight) return watchlistQuoteView.inFlight;
+    if (watchlistQuoteView.timer) clearTimeout(watchlistQuoteView.timer);
+    watchlistQuoteView.timer = null;
+    const symbols = watchlistSymbols();
+    if (!symbols.length) return;
+    const revision = watchlistQuoteView.revision, controller = new AbortController();
+    watchlistQuoteView.controller = controller;
+    watchlistQuoteView.inFlight = (async () => {
+        const timeout = setTimeout(() => controller.abort(), 10000);
+        try {
+            const batches = [];
+            for (let offset = 0; offset < symbols.length; offset += 50) batches.push(symbols.slice(offset, offset + 50));
+            const results = await Promise.allSettled(batches.map(async batch => {
+                const response = await fetch('/api/watchlist/quotes?symbols=' + encodeURIComponent(batch.join(',')),
+                    {signal: controller.signal, cache: 'no-store'});
+                if (!response.ok) throw new Error('Quote request unavailable');
+                const data = await response.json();
+                if (!Array.isArray(data.quotes)) throw new Error('Quote data unavailable');
+                return {data, batch};
+            }));
+            if (revision !== watchlistQuoteView.revision || document.hidden) return;
+            if (controller.signal.aborted) {
+                markWatchlistQuotesUnavailable(symbols);
+                watchlistQuoteView.unavailable = true;
+                renderWatchlistTable();
+                return;
+            }
+            let received = 0, failed = false;
+            results.forEach((result, index) => {
+                if (result.status !== 'fulfilled') { failed = true; markWatchlistQuotesUnavailable(batches[index]); return; }
+                const {data, batch} = result.value;
+                const seen = new Set();
+                for (const row of data.quotes) {
+                    const symbol = String(row?.symbol || '').toUpperCase();
+                    if (!batch.includes(symbol) || seen.has(symbol)) continue;
+                    seen.add(symbol);
+                    const price = watchlistNumber(row.price ?? row.current_price), stamp = watchlistStamp(row.observed_at);
+                    if (price === null || price <= 0 || stamp === null || stamp > Date.now()) {
+                        failed = true; markWatchlistQuotesUnavailable([symbol]); continue;
+                    }
+                    const prior = watchlistQuoteView.quotes.get(symbol);
+                    const priorStamp = watchlistStamp(prior?.observed_at);
+                    if (priorStamp !== null && stamp < priorStamp) {
+                        failed = true; received += 1; markWatchlistQuotesUnavailable([symbol]); continue;
+                    }
+                    const sourceUnavailable = typeof row.fetch_error === 'string' && !!row.fetch_error;
+                    if (sourceUnavailable) failed = true;
+                    watchlistQuoteView.quotes.set(symbol, {...row, price, update_unavailable: sourceUnavailable});
+                    received += 1;
+                }
+                const missing = batch.filter(symbol => !seen.has(symbol));
+                if (missing.length) failed = true;
+                markWatchlistQuotesUnavailable(missing);
+                if (typeof data.feed_basis === 'string') watchlistQuoteView.feedBasis = data.feed_basis;
+            });
+            watchlistQuoteView.unavailable = received === 0;
+            watchlistQuoteView.partial = received > 0 && failed;
+            watchlistQuoteView.lastReceived = Date.now();
+            renderWatchlistTable();
+        } catch (error) {
+            if (revision === watchlistQuoteView.revision && !document.hidden) {
+                markWatchlistQuotesUnavailable(symbols);
+                watchlistQuoteView.unavailable = true;
+                renderWatchlistTable();
+            }
+        } finally {
+            clearTimeout(timeout);
+            watchlistQuoteView.inFlight = null;
+            watchlistQuoteView.controller = null;
+            if (watchlistQuoteView.started && !document.hidden) watchlistQuoteView.timer = setTimeout(refreshWatchlistQuotes,
+                revision === watchlistQuoteView.revision ? 5000 : 0);
+        }
+    })();
+    return watchlistQuoteView.inFlight;
+}
+
+function handleWatchlistVisibility() {
+    if (document.hidden) {
+        if (watchlistQuoteView.timer) clearTimeout(watchlistQuoteView.timer);
+        watchlistQuoteView.timer = null;
+        watchlistQuoteView.controller?.abort();
+        renderWatchlistQuoteStatus();
+    } else if (watchlistQuoteView.started) {
+        renderWatchlistTable();
+        void refreshWatchlistQuotes();
+    }
+}
+
+function startWatchlistQuoteUpdates() {
+    if (watchlistQuoteView.started) return;
+    watchlistQuoteView.started = true;
+    document.addEventListener('visibilitychange', handleWatchlistVisibility);
+    syncWatchlistQuoteSymbols();
+}
+// End watchlist quote updates.
 
 async function fetchWithTimeout(url, timeoutMs = 45000) {
     const controller = new AbortController();
@@ -1849,9 +2069,9 @@ function sortWatchlistData(recs) {
             case 'confidence-asc':
                 return (a.confidence || 0) - (b.confidence || 0);
             case 'price-desc':
-                return (b.current_price || 0) - (a.current_price || 0);
+                return (watchlistDisplayQuote(b).price || 0) - (watchlistDisplayQuote(a).price || 0);
             case 'price-asc':
-                return (a.current_price || 0) - (b.current_price || 0);
+                return (watchlistDisplayQuote(a).price || 0) - (watchlistDisplayQuote(b).price || 0);
             case 'position-desc':
                 return (b.position_size || 0) - (a.position_size || 0);
             case 'symbol-asc':
@@ -1865,6 +2085,8 @@ function sortWatchlistData(recs) {
 
 function renderWatchlistTable() {
     const el = document.getElementById('watchlist-table');
+    syncWatchlistQuoteSymbols();
+    renderWatchlistQuoteStatus();
     if (!_watchlistData.length) {
         el.innerHTML = '<div class="loading">No symbols in watchlist</div>';
         return;
@@ -1875,19 +2097,22 @@ function renderWatchlistTable() {
 
     let html = `<table><thead><tr>
         <th style="cursor:pointer" onclick="setSortAndRender('symbol-asc')">Symbol</th>
-        <th style="cursor:pointer" onclick="toggleSort('price')">Price</th>
+        <th style="cursor:pointer" onclick="toggleSort('price')">Current price / source time</th>
         <th style="cursor:pointer" onclick="setSortAndRender('signal')">Signal</th>
         <th style="cursor:pointer" onclick="toggleSort('confidence')">Signal strength</th>
         <th style="cursor:pointer" onclick="toggleSort('position')">Pos. Size</th>
-        <th>SL</th><th>Target / planning window</th><th>R/R score</th><th>Trade</th><th>Actions</th>
+        <th>Stop-loss price</th><th>Target / planning window</th><th>R/R score</th><th>Trade</th><th>Actions</th>
     </tr></thead><tbody>`;
 
     sorted.forEach(rec => {
+        const quote = watchlistDisplayQuote(rec);
+        const symbol = String(rec.symbol || '').toUpperCase();
+        if (!/^[A-Z][A-Z0-9.-]{0,9}$/.test(symbol)) return;
         const aCls = rec.action ? `recommendation-${rec.action.toLowerCase()}` : 'recommendation-hold';
         const cCls = getConfidenceClass(rec.confidence);
         html += `<tr>
-            <td><strong>${rec.symbol}</strong></td>
-            <td>$${rec.current_price ? rec.current_price.toFixed(2) : 'N/A'}</td>
+            <td><strong>${escapeHtml(symbol)}</strong></td>
+            <td>${quote.price === null ? 'Unavailable' : '$' + quote.price.toFixed(2)} ${escapeHtml(quote.change)}<br><small>${escapeHtml(quote.label)}<br>${escapeHtml(quote.detail)}</small></td>
             <td><span class="recommendation-badge ${aCls}">${rec.action || 'HOLD'}</span></td>
             <td><span class="metric-label">${rec.confidence ? rec.confidence.toFixed(1) + '/100' : 'N/A'}</span></td>
             <td>$${rec.position_size ? rec.position_size.toFixed(2) : 'N/A'}</td>
@@ -1904,7 +2129,6 @@ function renderWatchlistTable() {
         </tr>`;
     });
     html += '</tbody></table>';
-    if (_watchlistCached) html += '<div style="text-align:right;font-size:.75em;color:#6b7280;margin-top:4px;">cached &middot; refreshes every 60s</div>';
     el.innerHTML = html;
 }
 
@@ -1921,24 +2145,27 @@ function toggleSort(field) {
 }
 
 async function refreshWatchlist(retries = 1, force = false) {
-    if (_watchlistLoading) return;
+    if (_watchlistLoading) { _watchlistResearchPending = true; return; }
     _watchlistLoading = true;
+    const horizon = document.getElementById('horizon-select').value;
     const el = document.getElementById('watchlist-table');
     if (!el.querySelector('table')) {
         el.innerHTML = '<div class="loading">&#8987; Analysing watchlist&hellip; (this may take a few seconds)</div>';
     }
     try {
-        const horizon = document.getElementById('horizon-select').value;
         const resp = await fetchWithTimeout(`/api/watchlist/recommendations?horizon=${horizon}&refresh=${force ? 'true' : 'false'}`, 120000);
         const data = await resp.json();
+        if (horizon !== document.getElementById('horizon-select').value) { _watchlistResearchPending = true; return; }
         if (data.error) { el.innerHTML = `<div class="error">${data.error}</div>`; _watchlistLoading = false; return; }
         if (!data.recommendations || data.recommendations.length === 0) {
             _watchlistData = [];
+            syncWatchlistQuoteSymbols();
             el.innerHTML = '<div class="loading">No symbols in watchlist</div>'; _watchlistLoading = false; return;
         }
 
         _watchlistData = data.recommendations;
         _watchlistCached = !!data.cached;
+        _watchlistResearchAt = data.generated_at || null;
         renderWatchlistTable();
     } catch (e) {
         console.error('Watchlist error:', e);
@@ -1951,6 +2178,7 @@ async function refreshWatchlist(retries = 1, force = false) {
         }
     } finally {
         _watchlistLoading = false;
+        if (_watchlistResearchPending) { _watchlistResearchPending = false; void refreshWatchlist(retries, force); }
     }
 }
 
@@ -1974,6 +2202,8 @@ function upsertWatchlistAssessments(recs) {
     _watchlistCached = false;
     renderWatchlistTable();
 }
+
+// End watchlist rendering.
 
 // ── Market movers ──────────────────────────────────────────
         async function refreshMarketMovers() {

@@ -44,6 +44,9 @@ trading_agent = None
 agent_thread = None
 _macro_provider = None
 _macro_lock = threading.Lock()
+_watchlist_quote_service = None
+_watchlist_quote_signature = None
+_watchlist_quote_lock = threading.Lock()
 
 def start_trading_agent():
     global trading_agent
@@ -581,6 +584,7 @@ def get_watchlist_recommendations():
         ):
             return jsonify({
                 'recommendations': cached['data'],
+                'generated_at': cached.get('generated_at') or datetime.fromtimestamp(cached['ts'], timezone.utc).isoformat(),
                 'horizon': horizon,
                 'cached': True,
                 'analyzed_count': cached.get('analyzed_count', len(symbols)),
@@ -599,12 +603,14 @@ def get_watchlist_recommendations():
         _rec_cache[horizon] = {
             'data': recommendations,
             'ts': _time.time(),
+            'generated_at': datetime.now(timezone.utc).isoformat(),
             'symbols': symbols,
             'analyzed_count': len(symbols),
         }
 
         return jsonify({
             'recommendations': recommendations,
+            'generated_at': _rec_cache[horizon]['generated_at'],
             'horizon': horizon,
             'analyzed_count': len(symbols),
             'returned_count': len(recommendations),
@@ -837,6 +843,32 @@ def get_swing_campaign():
         return jsonify(convert_numpy_types(state))
     except (ValueError, OSError) as exc:
         return jsonify({'error': str(exc)}), 400
+
+
+@app.route('/api/watchlist/quotes')
+def get_watchlist_quotes():
+    """Read prices only; never construct a trading agent or rerun research."""
+    from live_dashboard import WatchlistQuoteService
+    global _watchlist_quote_service, _watchlist_quote_signature
+    try:
+        symbols = WatchlistQuoteService.parse_symbols(request.args.get('symbols'))
+    except ValueError as error:
+        return jsonify({'error': str(error), 'quotes': [], 'read_only': True}), 400
+    try:
+        config = Config()
+        signature = tuple(getattr(config, name, None) for name in (
+            'USE_ALPACA_MARKET_DATA', 'ALPACA_API_KEY', 'ALPACA_SECRET_KEY', 'ALPACA_DATA_FEED'))
+        with _watchlist_quote_lock:
+            if _watchlist_quote_service is None or _watchlist_quote_signature != signature:
+                _watchlist_quote_service = WatchlistQuoteService(config=config)
+                _watchlist_quote_signature = signature
+            service = _watchlist_quote_service
+        response = jsonify(convert_numpy_types(service.get_quotes(symbols)))
+        response.headers['Cache-Control'] = 'no-store, max-age=0'
+        return response
+    except Exception:
+        app.logger.warning('Watchlist quote service unavailable')
+        return jsonify({'error': 'Market quotes temporarily unavailable', 'quotes': [], 'read_only': True}), 503
 
 
 @app.route('/api/market/live')

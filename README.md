@@ -11,7 +11,7 @@ paper portfolios and supplies their own data credentials. Your private runtime
 directory is separate from the shareable files.
 
 Build the clean archive with `py -3 scripts/build_shareable_skill.py`. The result
-is `dist/paper-stock-council-v1.0.3.zip`, with a SHA-256 checksum beside it.
+is `dist/paper-stock-council-v1.0.4.zip`, with a SHA-256 checksum beside it.
 Share that archive, then follow the included
 [setup guide](skills/paper-stock-council/references/setup.md). The recipient can
 invoke `$paper-stock-council` in a compatible skill host or use the included
@@ -27,6 +27,9 @@ brokerage execution.
 
 The black dashboard now shows indicative values for the two funded paper books,
 a 15-second quote ticker, and an interactive chart of recorded observations.
+The Research Watchlist independently refreshes prices every five seconds with
+quote timestamps and feed/freshness labels; scores and targets remain dated
+research. Dividend allocations and safety checks appear in one candidate table.
 Public/existing-access news and dated event calendars can pause new paper entries
 and produce source-linked review alerts. See [news and live dashboard notes](reports/news-and-live-dashboard.md)
 for source coverage, unavailable feeds, event rules, and the forward comparison.

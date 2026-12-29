@@ -6,13 +6,157 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import sqlite3
+import threading
 from zoneinfo import ZoneInfo
 
 from config import Config
 
 
 ET = ZoneInfo('America/New_York')
+
+
+class WatchlistQuoteService:
+    """Bounded, short-lived market observations; never reads or writes a book.
+
+    Snapshot requests bypass the research price cache. The lock coalesces
+    concurrent overlapping requests and the per-symbol attempt cache also
+    limits retries when the source is unavailable. Cached data keeps its actual
+    source observation and retrieval times.
+    """
+
+    REFRESH_SECONDS = 5
+    STALE_SECONDS = 30
+    MAX_SYMBOLS = 50
+    MAX_CACHED_SYMBOLS = 500
+    SYMBOL = re.compile(r'^[A-Z][A-Z0-9.\-]{0,11}$')
+
+    def __init__(self, config=None, provider=None, clock=None):
+        self.config = config or Config()
+        self.provider = provider
+        self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self._lock = threading.Lock()
+        self._cache = {}
+        self._attempts = {}
+
+    @classmethod
+    def parse_symbols(cls, value):
+        if not isinstance(value, str) or not value or len(value) > 800:
+            raise ValueError('Supply a comma-separated list of 1 to 50 stock symbols')
+        tokens = value.split(',')
+        if len(tokens) > cls.MAX_SYMBOLS:
+            raise ValueError('A maximum of 50 stock symbols is supported per quote request')
+        symbols = []
+        for token in tokens:
+            symbol = token.strip().upper()
+            if not cls.SYMBOL.fullmatch(symbol):
+                raise ValueError('Each stock symbol must contain only letters, numbers, dots or hyphens')
+            if symbol not in symbols:
+                symbols.append(symbol)
+        return symbols
+
+    @staticmethod
+    def _price(value):
+        try:
+            number = float(value)
+            return number if not isinstance(value, bool) and math.isfinite(number) and number > 0 else None
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    def _row(self, symbol, now):
+        from data_provider import MarketDataProvider
+        cached = self._cache.get(symbol)
+        feed = str(getattr(self.config, 'ALPACA_DATA_FEED', '') or 'iex').lower()
+        row = dict(cached or {})
+        row.update(symbol=symbol, price=None, current_price=None,
+                   source=row.get('source'), feed=row.get('feed') or feed,
+                   observed_at=row.get('observed_at'), fetched_at=row.get('fetched_at'),
+                   quote_kind=row.get('quote_kind'), data_status='unavailable',
+                   is_stale=True, stale=True, source_age_seconds=None, cache_age_seconds=None)
+        row['delayed'] = True if row['feed'] == 'delayed_sip' else None
+        row['coverage'] = 'single_exchange' if row['feed'] == 'iex' else 'configured_feed'
+        row['reason'] = row.get('fetch_error') or 'Latest market observation unavailable'
+        if not cached:
+            return row
+        quality = MarketDataProvider._cached_quote_quality(cached, now=now)
+        if quality['data_status'] in {'unavailable', 'historical'}:
+            row['reason'] = quality.get('reason') or row['reason']
+            return row
+        price = self._price(cached.get('current_price'))
+        if price is None:
+            row['reason'] = 'Market source supplied an invalid price'
+            return row
+        observed = _stamp(quality['observed_at'])
+        age = max(0.0, (now-observed).total_seconds())
+        stale = age > self.STALE_SECONDS or bool(cached.get('fetch_error'))
+        row.update(price=price, current_price=price, observed_at=quality['observed_at'],
+                   source_age_seconds=round(age, 3), data_status='stale' if stale else 'available',
+                   is_stale=stale, stale=stale,
+                   change_pct=cached.get('change_percent'),
+                   reason=(cached.get('fetch_error') or 'Source observation is older than 30 seconds') if stale else None)
+        if cached.get('fetched_at'):
+            row['cache_age_seconds'] = round(max(0.0, (now-_stamp(cached['fetched_at'])).total_seconds()), 3)
+        return row
+
+    def get_quotes(self, symbols):
+        """Return latest valid observations without running any research."""
+        from data_provider import MarketDataProvider
+        if not isinstance(symbols, list) or not symbols or len(symbols) > self.MAX_SYMBOLS:
+            raise ValueError('Supply between 1 and 50 stock symbols')
+        symbols = self.parse_symbols(','.join(symbols))
+        with self._lock:
+            now = self.clock()
+            due = [symbol for symbol in symbols if symbol not in self._attempts
+                   or not 0 <= (now-self._attempts[symbol]).total_seconds() < self.REFRESH_SECONDS]
+            if due:
+                raw = {}
+                try:
+                    if self.provider is None:
+                        self.provider = MarketDataProvider()
+                        self.provider.config = self.config
+                    raw = self.provider.get_live_quotes(due)
+                    raw = raw if isinstance(raw, dict) else {}
+                except Exception:
+                    pass  # Provider errors may contain credentials; expose only a safe status.
+                now = self.clock()
+                for symbol in due:
+                    self._attempts[symbol] = now
+                    candidate = raw.get(symbol)
+                    previous = self._cache.get(symbol)
+                    warning = 'Latest quote unavailable; displaying the last valid source observation'
+                    if isinstance(candidate, dict):
+                        quality = MarketDataProvider._cached_quote_quality(candidate, now=now)
+                        price = self._price(candidate.get('current_price'))
+                        valid_kind = candidate.get('quote_kind') in {'latest_trade', 'bid_ask_midpoint'}
+                        if (price is not None and valid_kind and quality['data_status'] not in {'unavailable', 'historical'}
+                                and (not previous or _stamp(quality['observed_at']) >= _stamp(previous['observed_at']))):
+                            change = candidate.get('change_percent')
+                            try:
+                                change = float(change) if not isinstance(change, bool) else None
+                                change = change if change is not None and math.isfinite(change) else None
+                            except (ValueError, TypeError, OverflowError):
+                                change = None
+                            self._cache[symbol] = {
+                                'current_price': price, 'change_percent': change,
+                                'observed_at': quality['observed_at'], 'fetched_at': now.isoformat(),
+                                'source': candidate.get('source'), 'feed': candidate.get('feed'),
+                                'quote_kind': candidate['quote_kind']}
+                            continue
+                        warning = 'Latest quote has invalid or regressed source evidence; displaying the last valid observation'
+                    if previous:
+                        previous['fetch_error'] = warning
+                if len(self._attempts) > self.MAX_CACHED_SYMBOLS:
+                    oldest = sorted(self._attempts, key=self._attempts.get)[:len(self._attempts)-self.MAX_CACHED_SYMBOLS]
+                    for symbol in oldest:
+                        self._attempts.pop(symbol, None)
+                        self._cache.pop(symbol, None)
+            now = self.clock()
+            return {'as_of': now.isoformat(), 'refresh_seconds': self.REFRESH_SECONDS,
+                    'paper_only': True, 'read_only': True, 'quotes': [self._row(symbol, now) for symbol in symbols],
+                    'feed_basis': 'Latest observations from the configured Alpaca feed. IEX covers one exchange; '
+                                  'a bid/ask midpoint is indicative. Source timestamps determine freshness; '
+                                  'polling does not guarantee consolidated real-time market data.'}
 
 
 def _stamp(value):

@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from io import StringIO
 from typing import Dict, List, Optional, Tuple
 import logging
+import math
 from config import Config
 import pytz
 import re
@@ -618,21 +619,34 @@ class MarketDataProvider:
                 item = data.get(symbol)
                 if not isinstance(item, dict):
                     continue
-                trade, quote = item.get('latestTrade') or {}, item.get('latestQuote') or {}
-                price = float(trade.get('p') or 0)
-                observed = trade.get('t')
-                if not _positive_price(price):
-                    bid, ask = float(quote.get('bp') or 0), float(quote.get('ap') or 0)
-                    price = (bid+ask)/2 if _positive_price(bid) and _positive_price(ask) else max(bid, ask)
-                    observed = quote.get('t')
-                if not _positive_price(price):
+                def positive(value):
+                    try:
+                        number = float(value)
+                        return number if not isinstance(value, (bool, np.bool_)) and math.isfinite(number) and number > 0 else None
+                    except (ValueError, TypeError, OverflowError):
+                        return None
+                trade = item.get('latestTrade') if isinstance(item.get('latestTrade'), dict) else {}
+                quote = item.get('latestQuote') if isinstance(item.get('latestQuote'), dict) else {}
+                choices = []
+                traded = positive(trade.get('p'))
+                trade_meta = self._quote_metadata(trade.get('t'))
+                if traded is not None and trade_meta['data_status'] != 'unavailable':
+                    choices.append((pd.Timestamp(trade_meta['observed_at']), 1, traded, 'latest_trade', trade_meta))
+                bid, ask = positive(quote.get('bp')), positive(quote.get('ap'))
+                quote_meta = self._quote_metadata(quote.get('t'))
+                if bid is not None and ask is not None and bid <= ask and quote_meta['data_status'] != 'unavailable':
+                    choices.append((pd.Timestamp(quote_meta['observed_at']), 0, (bid+ask)/2, 'bid_ask_midpoint', quote_meta))
+                if not choices:
                     continue
-                previous = float((item.get('prevDailyBar') or {}).get('c') or 0)
+                _, _, price, kind, metadata = max(choices, key=lambda row: (row[0], row[1]))
+                previous_bar = item.get('prevDailyBar') if isinstance(item.get('prevDailyBar'), dict) else {}
+                previous = positive(previous_bar.get('c'))
                 quotes[symbol] = {'symbol': symbol, 'current_price': price,
-                    'previous_close': previous if _positive_price(previous) else None,
-                    'change_percent': (price/previous-1)*100 if _positive_price(previous) else None,
+                    'previous_close': previous,
+                    'change_percent': (price/previous-1)*100 if previous is not None else None,
+                    'quote_kind': kind,
                     'source': 'alpaca_snapshot', 'feed': self.config.ALPACA_DATA_FEED or 'iex',
-                    **self._quote_metadata(observed)}
+                    **metadata}
             return quotes
         except (requests.RequestException, ValueError, TypeError, OverflowError) as error:
             self.logger.warning('Dashboard snapshot unavailable (%s)', type(error).__name__)
