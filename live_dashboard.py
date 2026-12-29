@@ -5,11 +5,14 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import math
+from numbers import Number
 from pathlib import Path
 import re
 import sqlite3
 import threading
 from zoneinfo import ZoneInfo
+
+import pandas as pd
 
 from config import Config
 
@@ -160,10 +163,15 @@ class WatchlistQuoteService:
 
 
 def _stamp(value):
-    value = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
-    if value.tzinfo is None or value.utcoffset() is None:
+    # Alpaca observations contain nanoseconds. Python 3.10's ISO parser rejects
+    # that precision, while reducing to datetime would also lose ordering of
+    # consecutive source observations within the same microsecond.
+    if value is None or isinstance(value, (Number, bool)):
         raise ValueError('A timezone-aware observation is required')
-    return value.astimezone(timezone.utc)
+    stamp = pd.Timestamp(value)
+    if pd.isna(stamp) or stamp.tzinfo is None or stamp.utcoffset() is None:
+        raise ValueError('A timezone-aware observation is required')
+    return stamp.tz_convert('UTC')
 
 
 def read_paper_books(config=None, now=None):

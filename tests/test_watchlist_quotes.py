@@ -6,9 +6,10 @@ from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+import warnings
 
 import app
-from live_dashboard import WatchlistQuoteService
+from live_dashboard import WatchlistQuoteService, _stamp
 
 
 NOW = datetime(2026, 12, 29, 16, 0, tzinfo=timezone.utc)
@@ -62,6 +63,44 @@ class WatchlistQuoteServiceTests(unittest.TestCase):
         self.assertEqual(second['source_age_seconds'], 1206)
         self.assertEqual(second['fetched_at'], self.now.isoformat())
         self.assertTrue(second['is_stale'])
+
+    def test_nanosecond_observation_preserves_source_precision_without_warning(self):
+        observed = '2026-12-29T15:59:59.123456789Z'
+        self.provider.get_live_quotes.return_value = {'AAPL': quote(observed=observed)}
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            row = self.service.get_quotes(['AAPL'])['quotes'][0]
+            self.now += timedelta(seconds=1)
+            cached = self.service.get_quotes(['AAPL'])['quotes'][0]
+        self.assertEqual(caught, [])
+        self.assertEqual(row['price'], 100)
+        self.assertEqual(row['observed_at'], '2026-12-29T15:59:59.123456789+00:00')
+        self.assertEqual(cached['observed_at'], row['observed_at'])
+        self.assertEqual(cached['fetched_at'], row['fetched_at'])
+        self.assertFalse(row['stale'])
+
+    def test_submicrosecond_source_regression_cannot_replace_newer_price(self):
+        first_time = '2026-12-29T15:59:59.123456789Z'
+        regressed = '2026-12-29T15:59:59.123456001Z'
+        newer = '2026-12-29T15:59:59.123456999Z'
+        self.provider.get_live_quotes.return_value = {'AAPL': quote(observed=first_time)}
+        self.service.get_quotes(['AAPL'])
+        self.now += timedelta(seconds=6)
+        self.provider.get_live_quotes.return_value = {'AAPL': quote(price=999, observed=regressed)}
+        row = self.service.get_quotes(['AAPL'])['quotes'][0]
+        self.assertEqual(row['price'], 100)
+        self.assertEqual(row['observed_at'], first_time.replace('Z', '+00:00'))
+        self.assertTrue(row['stale'])
+        self.now += timedelta(seconds=6)
+        self.provider.get_live_quotes.return_value = {'AAPL': quote(price=101, observed=newer)}
+        row = self.service.get_quotes(['AAPL'])['quotes'][0]
+        self.assertEqual(row['price'], 101)
+        self.assertEqual(row['observed_at'], newer.replace('Z', '+00:00'))
+
+    def test_timestamp_parser_rejects_ambiguous_numeric_naive_and_missing_values(self):
+        for value in (None, True, 1, 1.5, float('nan'), 'NaT', '2026-12-29T15:59:59.123456789'):
+            with self.subTest(value=value), self.assertRaises((ValueError, TypeError)):
+                _stamp(value)
 
     def test_failure_keeps_last_price_with_warning_without_resetting_fetched_time(self):
         first = self.service.get_quotes(['AAPL'])['quotes'][0]
@@ -202,6 +241,24 @@ class WatchlistQuoteRouteTests(unittest.TestCase):
         self.assertTrue(second['cached'])
         self.assertEqual(first['recommendations'], second['recommendations'])
         build.assert_called_once_with(['AAPL'], 'WEEK')
+
+    def test_public_endpoint_returns_nanosecond_market_observation(self):
+        observed = '2026-12-29T15:59:59.987654321Z'
+        config = SimpleNamespace(USE_ALPACA_MARKET_DATA=True, ALPACA_API_KEY='test-only',
+                                 ALPACA_SECRET_KEY='test-only', ALPACA_DATA_FEED='iex')
+        provider = Mock()
+        provider.get_live_quotes.return_value = {'AAPL': quote(observed=observed)}
+        service = WatchlistQuoteService(config, provider, clock=lambda: NOW)
+        with patch.object(app, 'Config', return_value=config), \
+                patch.object(app, '_watchlist_quote_service', service), \
+                patch.object(app, '_watchlist_quote_signature', (True, 'test-only', 'test-only', 'iex')), \
+                warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            response = self.client.get('/api/watchlist/quotes?symbols=AAPL')
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(response.get_json()['quotes'][0]['observed_at'], observed.replace('Z', '+00:00'))
+        self.assertEqual(response.get_json()['quotes'][0]['price'], 100)
+        self.assertEqual(caught, [])
 
 
 if __name__ == '__main__':

@@ -13,7 +13,7 @@ import app
 from config import Config
 from data_provider import MarketDataProvider
 from dividend_portfolio import DividendPortfolio
-from live_dashboard import WatchlistQuoteService
+from live_dashboard import LiveDashboardService, WatchlistQuoteService, read_paper_books
 from swing_campaign import SwingCampaign
 
 
@@ -167,6 +167,35 @@ class WatchlistRefreshBookIsolationTests(unittest.TestCase):
         self.assertEqual(row['fetched_at'], first['fetched_at'])
         self.assertTrue(row['is_stale'])
         self.assertNotIn('fixture-sensitive-provider-error', response.get_data(as_text=True))
+
+    def test_nanosecond_prices_value_real_holdings_without_changing_any_saved_book(self):
+        self.now += timedelta(seconds=1)
+        observed = '2026-12-29T16:00:00.999999999Z'
+        self.provider.get_live_quotes.side_effect = lambda symbols: {
+            symbol: {'current_price': 150 if symbol == 'ABC' else 103,
+                     'quote_kind': 'latest_trade', 'source': 'alpaca_snapshot',
+                     'feed': 'iex', 'observed_at': observed} for symbol in symbols}
+        before = self.hashes()
+        response = self.client.get('/api/watchlist/quotes?symbols=ABC,JNJ')
+        self.assertEqual(response.status_code, 200, response.get_json())
+        quotes = response.get_json()['quotes']
+        self.assertEqual(quotes[0]['observed_at'], observed.replace('Z', '+00:00'))
+        books = read_paper_books(self.config, self.now)
+        valued = LiveDashboardService._value(books, quotes, self.now)
+        for book, price in (('trading', 150), ('dividend', 103)):
+            quantity = books[book]['positions'][0]['quantity']
+            self.assertAlmostEqual(valued[book]['equity'], books[book]['equity']+quantity*(price-100))
+            self.assertFalse(valued[book]['marks_stale'])
+        self.now += timedelta(seconds=5)
+        self.provider.get_live_quotes.side_effect = lambda symbols: {
+            symbol: {'current_price': 1, 'quote_kind': 'latest_trade', 'source': 'alpaca_snapshot',
+                     'feed': 'iex', 'observed_at': observed.replace('999999999', '999999001')}
+            for symbol in symbols}
+        cached = self.client.get('/api/watchlist/quotes?symbols=ABC,JNJ').get_json()['quotes']
+        self.assertEqual(cached[0]['price'], 150)
+        self.assertEqual(cached[0]['observed_at'], quotes[0]['observed_at'])
+        self.assertTrue(cached[0]['stale'])
+        self.assertEqual(self.hashes(), before)
 
 
 if __name__ == '__main__':
