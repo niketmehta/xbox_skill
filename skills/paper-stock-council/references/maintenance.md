@@ -24,6 +24,8 @@ Use saved research evidence, model costs, observed slippage assumptions, source 
 
 Keep price-protection checks active when changing research, event sources, or message formatting. Preserve separate funding, loss limits, source timestamps, and paper-only execution. Assess news changes as evidence: reported adverse news can trigger a review or temporary entry pause without proving the headline's claims or automatically liquidating dividend holdings.
 
+When recommendations appear quiet, check saved broad research runs, entry-scan rejections, actual ledger fills and owner-delivery acknowledgements separately. A failed WhatsApp update does not establish a failed research job, and a research idea is not a recorded purchase. Preserve delivery evidence and uncertain outcomes when changing transports; never clear an outbox or replay research to make its counters appear healthy.
+
 Opportunity rotations have explicit cooldown, turnover and improvement rules documented in [operations.md](operations.md). Assess their saved outcomes after costs before loosening those rules. Preserve both linked trade IDs, immutable comparison evidence, earned dividend entitlements and the atomic replacement transaction. Do not convert missing financial evidence into a reason to sell, reinterpret absolute SELL confidence as bullish strength, or fund one book from the other.
 
 ## Upgrade and recover

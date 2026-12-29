@@ -232,6 +232,8 @@ def _defaults(home, trading, dividend, start):
         'SWING_CAMPAIGN_START_DATE': start, 'DIVIDEND_PORTFOLIO_START_DATE': start,
         'OPENCLAW_ENABLED': 'false', 'OPENCLAW_WHATSAPP_TARGET': '', 'OPENCLAW_ALLOWED_TARGETS': '',
         'OPENCLAW_CLI': 'openclaw', 'OPENCLAW_ACCOUNT': 'default', 'OPENCLAW_CHANNEL': 'whatsapp',
+        'OPENCLAW_USE_GATEWAY_RPC': 'true', 'OPENCLAW_RPC_TIMEOUT_MS': '120000',
+        'PAPER_RESEARCH_UPDATES_ENABLED': 'true',
         'OPENCLAW_STATE_DIR': '', 'OPENCLAW_CONFIG_PATH': '',
         'MARKET_EVENTS_ENABLED': 'true', 'MARKET_EVENTS_SEC_ENABLED': 'false', 'SEC_USER_AGENT': '',
         'EVENT_RISK_ENABLED': 'true', 'EVENT_EVALUATION_ENABLED': 'true', 'LIVE_DASHBOARD_ENABLED': 'true',

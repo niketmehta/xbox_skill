@@ -4,6 +4,7 @@ import logging
 import os
 import threading
 import time
+from collections import Counter
 from datetime import datetime, timezone
 import pytz
 from logging.handlers import RotatingFileHandler
@@ -169,8 +170,21 @@ def send_trading_research_once(dry_run=False):
     if dry_run:
         print(body)
         return True
-    sent = NotificationService().send_openclaw_whatsapp(body)
-    logger.info('General trading research sent=%s research_unavailable=%s', sent, research_error)
+    from paper_updates import queue_research, queue_health, deliver_pending_updates
+    if research and execution.get('research_run_id') == research.get('run_id'):
+        queued = queue_research(research, {**execution, **status}, config=config)
+    else:
+        queued = queue_health('Current stock research is unavailable. The research worker will retry; '
+                              'no new paper purchase is claimed.', config=config)
+    if not queued.get('queued') and queued.get('status') == 'DELIVERED':
+        return True
+    if not queued.get('queued') and not queued.get('status'):
+        logger.error('General trading update was not queued: %s', queued.get('reason'))
+        return False
+    outcomes = deliver_pending_updates(config=config, notifications=NotificationService(), limit=1)
+    sent = any(row['status'] == 'DELIVERED' for row in outcomes)
+    logger.info('General trading research queued=%s sent=%s research_unavailable=%s',
+                queued.get('queued'), sent, research_error)
     return sent
 
 
@@ -529,18 +543,90 @@ def run_swing_campaign_worker(monitor, stop):
     while not stop.is_set():
         started = time.monotonic()
         try:
-            monitor.scan(refresh_research=True)
+            monitor.scan(refresh_research=True, deliver=False)
         except Exception:
             logging.getLogger('daily_digest_runner').exception('Swing campaign monitor will retry')
         stop.wait(max(1, interval - (time.monotonic() - started)))
 
 
-def run_dividend_portfolio_worker(monitor, stop):
-    interval = max(60, monitor.config.DIVIDEND_PORTFOLIO_SCAN_SECONDS)
+def run_swing_delivery_worker(monitor, stop):
+    """Slow message transport must not hold up protective price scans."""
+    from paper_updates import deliver_pending_updates
     while not stop.is_set():
         started = time.monotonic()
         try:
-            monitor.scan()
+            monitor._deliver_pending()
+            # Recorded protective/trade signals have priority over research.
+            if not monitor.campaign.list_pending_signals():
+                deliver_pending_updates(config=monitor.config, notifications=monitor.notifications, limit=1)
+        except Exception:
+            logging.getLogger('daily_digest_runner').exception('Paper message delivery will retry independently')
+        stop.wait(max(1, 15-(time.monotonic()-started)))
+
+
+def run_paper_research_catchup_worker(config, stop):
+    """Persisted once-per-session scheduling survives restarts and missed jobs."""
+    from paper_updates import claim_daily_research, finish_daily_research
+    while not stop.is_set():
+        owner = None
+        try:
+            if campaign_has_started(config):
+                owner = claim_daily_research(config=config)
+                if owner:
+                    send_trading_research_once()
+        except Exception:
+            logging.getLogger('daily_digest_runner').exception('Daily paper research catch-up will retry')
+        finally:
+            if owner:
+                finish_daily_research(owner, config=config)
+        stop.wait(30)
+
+
+def run_dividend_portfolio_worker(monitor, stop):
+    interval = max(60, monitor.config.DIVIDEND_PORTFOLIO_SCAN_SECONDS)
+    previous_health = None
+    while not stop.is_set():
+        started = time.monotonic()
+        try:
+            result = monitor.scan()
+            if isinstance(result, dict):
+                actions = result.get('decision_counts') or {}
+                actions = {key: int(value) for key, value in actions.items()
+                           if key in {'BUY_RECORDED','SELL_RECORDED','HOLD','WAIT','REJECTED'}
+                           and isinstance(value, int) and not isinstance(value, bool) and value >= 0}
+                decisions = result.get('paper_decisions') or []
+                gates = Counter(str(row.get('gate') or 'unknown') for row in decisions if isinstance(row, dict))
+                # Log fixed coverage categories, never raw provider exceptions or keys.
+                categories = []
+                for error in result.get('scan_errors') or []:
+                    text = str(error).lower()
+                    if 'calendar' in text or 'session' in text:
+                        categories.append('calendar_unavailable')
+                    elif 'reference' in text or 'research' in text or 'snapshot' in text:
+                        categories.append('reference_unavailable')
+                    elif 'quote' in text or 'price' in text or 'minute' in text:
+                        categories.append('price_unavailable')
+                    elif 'safety' in text or 'coverage' in text or 'review' in text:
+                        categories.append('financial_evidence_unavailable')
+                    elif 'sqlite' in text or 'database' in text or 'locked' in text:
+                        categories.append('ledger_unavailable')
+                    else:
+                        categories.append('scan_error')
+                allowed_gates = {'startup','disabled','scheduled','session','reference','safety','financial_safety',
+                                 'event','event_risk','price','quote','cash','allocation','ledger_fill','already_held',
+                                 'rotation_only','opportunity_rotation','initial_allocation','proposal_mode','unknown'}
+                allowed_gates.update({'holding','automation','existing_request','prior_entry',
+                                      'financial_review','verified_event','rate','valuation','coverage',
+                                      'payout','ex_date','research','reviewed_ledger_research'})
+                safe_gates = Counter()
+                for gate, count in gates.items():
+                    safe_gates[gate if gate in allowed_gates else 'other_entry_check'] += count
+                health = json.dumps({'actions': actions, 'gates': dict(safe_gates),
+                                     'error_codes': dict(Counter(categories))}, sort_keys=True)
+                if health != previous_health:
+                    logger = logging.getLogger('daily_digest_runner')
+                    (logger.warning if categories else logger.info)('Dividend monitor health: %s', health)
+                    previous_health = health
         except Exception:
             logging.getLogger('daily_digest_runner').exception('Dividend paper monitor will retry')
         stop.wait(max(1, interval - (time.monotonic() - started)))
@@ -621,7 +707,7 @@ def run_swing_learning_worker(job, stop):
         started = time.monotonic()
         try:
             result = job.run()
-            if result.get('status') not in {'scheduled', 'before_close', 'disabled', 'market_closed'}:
+            if result.get('status') not in {'scheduled', 'before_close', 'awaiting_close', 'disabled', 'market_closed'}:
                 logging.getLogger('daily_digest_runner').info('Swing learning audit: %s', result)
         except Exception:
             logging.getLogger('daily_digest_runner').exception('Swing learning job will retry independently of message delivery')
@@ -651,10 +737,19 @@ def run_intraday_paper_worker(scanner, stop):
         stop.wait(max(1, interval - (time.monotonic() - started)))
 
 
+def _scheduled_legacy_digest_once():
+    if campaign_has_started(Config()):
+        return True
+    return send_digest_once()
+
+
 def run_daemon():
     config = Config()
     logger = logging.getLogger("daily_digest_runner")
-    schedule_weekdays(config.TOP_RECOMMENDATIONS_TIME, send_digest_once)
+    # The funded worker owns durable daily scheduling, including restart catch-up.
+    # Keep the legacy scheduler only until the independent paper campaign starts.
+    schedule_weekdays(config.TOP_RECOMMENDATIONS_TIME,
+                      _scheduled_legacy_digest_once if config.SWING_CAMPAIGN_ENABLED else send_digest_once)
     if config.INTRADAY_COUNCIL_ALERTS_ENABLED or (config.SIMULATION_ENABLED and config.ENTRY_ALERTS_ENABLED):
         schedule.every(max(1, config.ENTRY_ALERT_SCAN_INTERVAL_MINUTES)).minutes.do(monitor_entry_alerts_once)
     if config.SIMULATION_ENABLED or config.SWING_CAMPAIGN_ENABLED:
@@ -725,6 +820,8 @@ def run_daemon():
     if config.SWING_CAMPAIGN_ENABLED:
         monitor = SwingCampaignMonitor(config=config)
         threading.Thread(target=run_swing_campaign_worker, args=(monitor, stop), daemon=True).start()
+        threading.Thread(target=run_swing_delivery_worker, args=(monitor, stop), daemon=True).start()
+        threading.Thread(target=run_paper_research_catchup_worker, args=(config, stop), daemon=True).start()
     if getattr(config, "INTRADAY_PAPER_ENABLED", False):
         scanner = IntradayPaperScanner(config=config)
         threading.Thread(target=run_intraday_paper_worker, args=(scanner, stop), daemon=True).start()

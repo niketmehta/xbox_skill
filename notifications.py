@@ -9,6 +9,8 @@ Sends alerts for:
   - Trading council digests
 """
 
+import hashlib
+import json
 import logging
 import os
 import shutil
@@ -17,6 +19,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
+from uuid import uuid4
 
 from config import Config
 from whatsapp_recipient import normalize_e164, validate_single_recipient
@@ -33,6 +36,8 @@ def _format_signed_dollars(value: float) -> str:
 class NotificationService:
     """Thin wrapper around OpenClaw WhatsApp delivery."""
 
+    supports_delivery_keys = True
+
     RETRYABLE_NO_DELIVERY_ERRORS = (
         "No active WhatsApp Web listener",
         "Gateway not reachable",
@@ -45,6 +50,7 @@ class NotificationService:
         "send timed out",
         "timed out",
         "gateway closed",
+        "delivery status uncertain",
     )
     BLOCKED_TARGET_TOKENS = {
         "all",
@@ -78,6 +84,8 @@ class NotificationService:
                 except ValueError:
                     pass
         self._last_error = ""
+        self._last_delivery_outcome = 'not_sent'
+        self._last_delivery_id = None
 
     def is_enabled(self) -> bool:
         return self._openclaw_enabled
@@ -111,6 +119,12 @@ class NotificationService:
 
     def get_last_error(self) -> str:
         return self._last_error
+
+    def get_last_delivery_outcome(self) -> str:
+        return self._last_delivery_outcome
+
+    def get_last_delivery_id(self):
+        return self._last_delivery_id
 
     def _set_last_error(self, message: str) -> bool:
         self._last_error = message
@@ -192,7 +206,48 @@ class NotificationService:
     def _openclaw_process_timeout(self, timeout: int) -> int:
         handshake_ms = max(10000, int(self.config.OPENCLAW_HANDSHAKE_TIMEOUT_MS or 0))
         handshake_seconds = (handshake_ms + 999) // 1000
-        return max(int(timeout or 0), handshake_seconds + 15)
+        response_seconds = 0
+        if getattr(self.config, 'OPENCLAW_USE_GATEWAY_RPC', False):
+            response_seconds = (self._rpc_timeout_ms() + 999) // 1000 + 30
+        return max(int(timeout or 0), handshake_seconds + 15, response_seconds)
+
+    def _rpc_timeout_ms(self):
+        value = getattr(self.config, 'OPENCLAW_RPC_TIMEOUT_MS', 120000)
+        if isinstance(value, bool):
+            raise ValueError('Gateway response timeout must be between 30000 and 300000 milliseconds')
+        value = int(value)
+        if not 30000 <= value <= 300000:
+            raise ValueError('Gateway response timeout must be between 30000 and 300000 milliseconds')
+        return value
+
+    @staticmethod
+    def _rpc_receipt(output):
+        """A CLI exit code alone cannot establish that a send was acknowledged."""
+        output = str(output or '')[:65536]
+        decoder = json.JSONDecoder()
+        cursor = 0
+        for _ in range(32):
+            index = output.find('{', cursor)
+            if index < 0:
+                break
+            try:
+                value, consumed = decoder.raw_decode(output[index:])
+            except ValueError:
+                cursor = index+1
+                continue
+            cursor = index+consumed
+            if (not isinstance(value, dict) or ('ok' in value and value['ok'] is not True)
+                    or value.get('error') is not None or value.get('channel', 'whatsapp') != 'whatsapp'):
+                continue
+            for candidate in (value, value.get('result'), value.get('payload')):
+                if (not isinstance(candidate, dict) or ('ok' in candidate and candidate['ok'] is not True)
+                        or candidate.get('error') is not None):
+                    continue
+                message_id = candidate.get('messageId')
+                if (isinstance(message_id, str) and message_id.strip()
+                        and candidate.get('channel', 'whatsapp') == 'whatsapp'):
+                    return message_id
+        return None
 
     def _run_openclaw_command(self, cmd, timeout: int):
         env = os.environ.copy()
@@ -255,9 +310,19 @@ class NotificationService:
                 last_output = "OpenClaw WhatsApp send timed out"
             else:
                 if result.returncode == 0:
-                    return True, result.returncode, ""
-                last_returncode = result.returncode
-                last_output = (result.stderr or result.stdout or "").strip()
+                    rpc = any(cmd[index:index+3] == ['gateway', 'call', 'send']
+                              for index in range(max(0, len(cmd)-2)))
+                    if not rpc:
+                        return True, result.returncode, ""
+                    receipt = self._rpc_receipt(result.stdout)
+                    if receipt:
+                        self._last_delivery_id = receipt
+                        return True, result.returncode, ""
+                    last_returncode = 'unconfirmed'
+                    last_output = 'OpenClaw gateway returned no confirmed message id; delivery status uncertain'
+                else:
+                    last_returncode = result.returncode
+                    last_output = (result.stderr or result.stdout or "").strip()
 
             if (
                 attempt < attempts
@@ -288,9 +353,12 @@ class NotificationService:
 
         return False, last_returncode, last_output
 
-    def send_openclaw_whatsapp(self, body: str, target: Optional[str] = None) -> bool:
+    def send_openclaw_whatsapp(self, body: str, target: Optional[str] = None,
+                              delivery_key: Optional[str] = None) -> bool:
         """Send a WhatsApp message through OpenClaw's CLI gateway."""
         self._last_error = ""
+        self._last_delivery_outcome = 'not_sent'
+        self._last_delivery_id = None
         body = str(body or "").strip()
         if not body:
             return self._set_last_error("OpenClaw WhatsApp message body is empty")
@@ -305,6 +373,10 @@ class NotificationService:
         # the CLI, even when it canonicalizes to the same approved recipient.
         destination = self._pinned_target
 
+        if delivery_key is not None and (not isinstance(delivery_key, str) or not delivery_key.strip()
+                                         or len(delivery_key) > 512):
+            return self._set_last_error('OpenClaw delivery key is invalid')
+
         openclaw_cmd = self._resolve_openclaw_command_prefix()
         first_line = body.splitlines()[0] if body else ""
         logger.info(
@@ -316,18 +388,26 @@ class NotificationService:
             first_line[:120],
         )
 
-        cmd = openclaw_cmd + ["message", "send"]
-        if self.config.OPENCLAW_ACCOUNT:
-            cmd.extend(["--account", self.config.OPENCLAW_ACCOUNT])
-        cmd.extend([
-            "--channel",
-            self.config.OPENCLAW_CHANNEL,
-            "--target",
-            destination,
-            "--message",
-            body,
-            "--json",
-        ])
+        if getattr(self.config, 'OPENCLAW_USE_GATEWAY_RPC', False):
+            identity = delivery_key if delivery_key is not None else uuid4().hex
+            idempotency_key = hashlib.sha256((destination+'\0'+identity+'\0'+body).encode('utf-8')).hexdigest()
+            params = {'to': destination, 'message': body, 'channel': 'whatsapp',
+                      'idempotencyKey': idempotency_key}
+            if self.config.OPENCLAW_ACCOUNT:
+                params['accountId'] = self.config.OPENCLAW_ACCOUNT
+            try:
+                rpc_timeout = self._rpc_timeout_ms()
+            except (ValueError, TypeError, OverflowError):
+                return self._set_last_error('OpenClaw gateway response timeout is invalid')
+            cmd = openclaw_cmd + ['gateway', 'call', 'send', '--params',
+                                 json.dumps(params, ensure_ascii=False, separators=(',', ':')),
+                                 '--timeout', str(rpc_timeout), '--json']
+        else:
+            cmd = openclaw_cmd + ["message", "send"]
+            if self.config.OPENCLAW_ACCOUNT:
+                cmd.extend(["--account", self.config.OPENCLAW_ACCOUNT])
+            cmd.extend(["--channel", self.config.OPENCLAW_CHANNEL, "--target", destination,
+                        "--message", body, "--json"])
 
         try:
             sent, returncode, output = self._send_openclaw_with_retries(
@@ -335,6 +415,7 @@ class NotificationService:
                 self.config.OPENCLAW_SEND_ATTEMPTS,
             )
             if sent:
+                self._last_delivery_outcome = 'delivered'
                 logger.info("OpenClaw WhatsApp sent")
                 return True
             if (
@@ -347,8 +428,11 @@ class NotificationService:
                     self.config.OPENCLAW_SEND_ATTEMPTS,
                 )
                 if sent:
+                    self._last_delivery_outcome = 'delivered'
                     logger.info("OpenClaw WhatsApp sent after gateway restart")
                     return True
+            if self._is_ambiguous_delivery_error(output):
+                self._last_delivery_outcome = 'uncertain'
             return self._set_last_error(
                 "OpenClaw WhatsApp failed "
                 f"({returncode}): {output}"
@@ -356,6 +440,7 @@ class NotificationService:
         except FileNotFoundError:
             return self._set_last_error(f"OpenClaw CLI not found: {' '.join(openclaw_cmd)}")
         except Exception as e:
+            self._last_delivery_outcome = 'uncertain'
             return self._set_last_error(f"OpenClaw WhatsApp send error: {e}")
 
     def send_openclaw_test(self, target: Optional[str] = None) -> bool:

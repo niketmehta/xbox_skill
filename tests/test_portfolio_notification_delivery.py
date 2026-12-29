@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 from config import Config
 from dividend_portfolio import CANDIDATES, DividendPortfolio
+from swing_campaign import SwingCampaign
 import daily_digest_runner as runner
 
 
@@ -25,7 +26,8 @@ class PortfolioNotificationDeliveryTests(unittest.TestCase):
         self.config = SimpleNamespace(**{key: getattr(Config, key) for key in dir(Config) if key.isupper()})
         self.config.DIVIDEND_PORTFOLIO_DB_PATH = str(Path(self.temp.name) / 'income.db')
         self.config.SWING_CAMPAIGN_DB_PATH = str(Path(self.temp.name) / 'trading.db')
-        Path(self.config.SWING_CAMPAIGN_DB_PATH).touch()
+        self.config.OPENCLAW_ENABLED = True
+        SwingCampaign(self.config.SWING_CAMPAIGN_DB_PATH, config=self.config, clock=lambda: NOW)
         self.config.DIVIDEND_PORTFOLIO_ENABLED = True
         self.config.CONFIRMED_HOLDINGS_DB_PATH = str(Path(self.temp.name) / 'confirmed.db')
         self.config.CONFIRMED_HOLDINGS_ENABLED = False
@@ -111,7 +113,7 @@ class PortfolioNotificationDeliveryTests(unittest.TestCase):
     def test_daily_research_dispatches_same_batch_to_funded_paper_decision(self):
         self.trading['positions'] = [{'symbol': 'HELD', 'quantity': 2, 'last_price': 100}]
         result = {'candidate_count': 2, 'recommendations': [], 'errors': [],
-                  'generated_at': NOW.isoformat(), 'run_id': 'daily-batch'}
+                  'generated_at': datetime.now(timezone.utc).isoformat(), 'run_id': 'daily-batch'}
         outcome = {**self.trading, 'research_run_id': 'daily-batch', 'paper_decisions': [
             {'symbol': 'NVDA', 'action': 'WAIT', 'reason': 'Fresh entry trigger has not passed'}]}
         with patch.object(runner, 'should_run_market_job', return_value=True), \

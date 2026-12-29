@@ -1,9 +1,14 @@
 """Scheduled paper portfolio monitoring; deliberately has no broker dependency."""
 
+import hashlib
 import json
 import logging
 import math
+import os
+import re
+import socket
 import sqlite3
+import sys
 import threading
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -17,6 +22,95 @@ import pytz
 from config import Config, recommendation_confidence_floor
 from swing_campaign import SwingCampaign
 from trade_presentation import trade_presentation
+
+
+def _process_state(pid):
+    """Read process identity without signaling or terminating a Windows process."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return {'alive': None, 'started': None}
+    if sys.platform == 'win32':
+        try:
+            import ctypes
+            from ctypes import wintypes
+            kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+            kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel.OpenProcess.restype = wintypes.HANDLE
+            kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+            kernel.GetProcessTimes.restype = wintypes.BOOL
+            kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+            handle = kernel.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return {'alive': False if ctypes.get_last_error() in {87, 1168} else None, 'started': None}
+            try:
+                code = wintypes.DWORD()
+                queried = kernel.GetExitCodeProcess(handle, ctypes.byref(code))
+                alive = code.value == 259 if queried else None
+                created, exited, system, user = (wintypes.FILETIME() for _ in range(4))
+                started = None
+                if kernel.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                          ctypes.byref(system), ctypes.byref(user)):
+                    started = 'windows:' + str((created.dwHighDateTime << 32) | created.dwLowDateTime)
+                return {'alive': alive, 'started': started}
+            finally:
+                kernel.CloseHandle(handle)
+        except (OSError, ValueError, AttributeError):
+            return {'alive': None, 'started': None}
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return {'alive': False, 'started': None}
+    except PermissionError:
+        return {'alive': None, 'started': None}
+    except (OSError, OverflowError, ValueError):
+        return {'alive': None, 'started': None}
+    started = None
+    if sys.platform.startswith('linux'):
+        try:
+            fields = Path('/proc/' + str(pid) + '/stat').read_text().rsplit(')', 1)[1].split()
+            if fields[0] == 'Z':
+                return {'alive': False, 'started': None}
+            started = 'linux:' + fields[19]
+        except FileNotFoundError:
+            return {'alive': False, 'started': None}
+        except (OSError, IndexError):
+            pass
+    return {'alive': True, 'started': started}
+
+
+def _boot_identity():
+    try:
+        return Path('/proc/sys/kernel/random/boot_id').read_text().strip() or None
+    except OSError:
+        return None
+
+
+def _lease_owner(pid=None):
+    pid = os.getpid() if pid is None else pid
+    return json.dumps({'lease_version': 1, 'token': str(uuid4()), 'pid': pid,
+                       'started': _process_state(pid)['started'], 'host': socket.gethostname(),
+                       'boot': _boot_identity()}, sort_keys=True)
+
+
+def _lease_owner_is_dead(owner):
+    """Recover only proven dead local owners; legacy/remote owners keep their lease."""
+    try:
+        identity = json.loads(owner)
+        if (not isinstance(identity, dict) or identity.get('lease_version') != 1
+                or identity.get('host') != socket.gethostname()):
+            return False
+        pid = identity.get('pid')
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            return False
+        boot = _boot_identity()
+        if boot and identity.get('boot') and boot != identity['boot']:
+            return True
+        state = _process_state(pid)
+        return state['alive'] is False or bool(state['alive'] is True and identity.get('started')
+            and state['started'] and state['started'] != identity['started'])
+    except (ValueError, TypeError):
+        return False
 
 
 def _sector_key(value):
@@ -134,14 +228,67 @@ class SwingCampaignMonitor:
         return bound('open') <= now < bound('close')
 
     def _research_due(self, now):
-        with closing(sqlite3.connect(self._context().recommendation_engine.db_path)) as conn, conn:
-            row = conn.execute('SELECT generated_at FROM recommendation_runs ORDER BY generated_at DESC LIMIT 1').fetchone()
-        if not row:
-            return True
-        stamp = pd.Timestamp(row[0])
-        stamp = stamp.tz_localize('UTC') if stamp.tzinfo is None else stamp.tz_convert('UTC')
-        age = (now - stamp.to_pydatetime()).total_seconds()
-        return age < 0 or stamp.tz_convert('US/Eastern').date() != now.astimezone(pytz.timezone('US/Eastern')).date() or age >= 60 * self.config.SWING_CAMPAIGN_RESEARCH_MINUTES
+        """Isolated ticker and MONTH requests cannot postpone broad WEEK research."""
+        now = pd.Timestamp(now)
+        today = now.tz_convert('US/Eastern').date()
+        minimum = min(10, max(2, int(getattr(self.config, 'TOP_RECOMMENDATIONS_UNIVERSE_SIZE', 100))))
+        latest = None
+        with closing(sqlite3.connect(self._context().recommendation_engine.db_path)) as conn:
+            rows = conn.execute('SELECT run_id,generated_at,payload_json FROM recommendation_runs '
+                                'WHERE substr(generated_at,1,10) IN (?,?)',
+                                (today.isoformat(), now.date().isoformat())).fetchall()
+        for run_id, generated_at, raw in rows:
+            try:
+                stamp = pd.Timestamp(generated_at)
+                payload = json.loads(raw)
+                if (pd.isna(stamp) or stamp.tzinfo is None or stamp > now
+                        or stamp.tz_convert('US/Eastern').date() != today
+                        or not isinstance(payload, dict)
+                        or str(payload.get('horizon') or '').upper() != 'WEEK'
+                        or not isinstance(run_id, str) or not run_id or payload.get('run_id') != run_id):
+                    continue
+                published = pd.Timestamp(payload.get('generated_at'))
+                if pd.isna(published) or published.tzinfo is None or published != stamp:
+                    continue
+                symbols = set()
+                for symbol in payload.get('universe') if isinstance(payload.get('universe'), list) else []:
+                    if isinstance(symbol, str) and re.fullmatch(r'[A-Z][A-Z0-9.\-]{0,11}', symbol.strip().upper()):
+                        symbols.add(symbol.strip().upper())
+                for key in ('recommendations', 'candidate_snapshot'):
+                    for pick in payload.get(key) if isinstance(payload.get(key), list) else []:
+                        if (isinstance(pick, dict) and isinstance(pick.get('symbol'), str)
+                                and re.fullmatch(r'[A-Z][A-Z0-9.\-]{0,11}', pick['symbol'].strip().upper())):
+                            symbols.add(pick['symbol'].strip().upper())
+                if len(symbols) >= minimum and (latest is None or stamp > latest):
+                    latest = stamp
+            except (ValueError, TypeError):
+                continue
+        return latest is None or (now - latest).total_seconds() >= 60 * self.config.SWING_CAMPAIGN_RESEARCH_MINUTES
+
+    def _acquire_lease(self, table, now, duration):
+        if table not in {'campaign_research_lock', 'campaign_scan_lock'}:
+            raise ValueError('Unsupported campaign lease')
+        owner = _lease_owner()
+        with closing(sqlite3.connect(self.campaign.db_path, timeout=10)) as conn, conn:
+            conn.execute('BEGIN IMMEDIATE')
+            row = conn.execute('SELECT owner,expires_at FROM '+table+' WHERE id=1').fetchone()
+            if row:
+                try:
+                    expiry = pd.Timestamp(row[1])
+                    expired = not pd.isna(expiry) and expiry.tzinfo is not None and expiry <= pd.Timestamp(now)
+                except (ValueError, TypeError):
+                    expired = False
+                if not expired and not _lease_owner_is_dead(row[0]):
+                    return None
+            conn.execute('INSERT OR REPLACE INTO '+table+' VALUES(1,?,?)',
+                         (owner, (now+duration).isoformat()))
+        return owner
+
+    def _release_lease(self, table, owner):
+        if table not in {'campaign_research_lock', 'campaign_scan_lock'}:
+            raise ValueError('Unsupported campaign lease')
+        with closing(sqlite3.connect(self.campaign.db_path, timeout=10)) as conn, conn:
+            conn.execute('DELETE FROM '+table+' WHERE owner=?', (owner,))
 
     def _refresh_research(self):
         from stock_screener import StockScreener
@@ -155,31 +302,49 @@ class SwingCampaignMonitor:
         if isinstance(research, dict) and research.get('run_id'):
             # The saved batch immediately enters the same funded decision path.
             # A concurrent scan lease returns WAIT; the normal monitor retries.
-            return self.scan(research_run_id=research['run_id'], deliver=True)
+            execution = self.scan(research_run_id=research['run_id'], deliver=False)
+            try:
+                from paper_updates import queue_research
+                activity = queue_research(research, execution, config=self.config, now=self.clock())
+            except Exception as error:
+                self.logger.error('Funded research activity could not be queued (%s); recorded paper outcomes remain in the ledger',
+                                  type(error).__name__)
+                activity = {'queued': False, 'reason': 'Paper activity outbox unavailable'}
+            return {**execution, 'paper_update': activity}
         return research
+
+    def _queue_research_failure(self):
+        """Report incomplete coverage without putting transport in a scan loop."""
+        try:
+            from paper_updates import queue_health
+            queue_health('General trading research refresh failed; coverage incomplete. '
+                         'No new paper purchase is implied by this update; the worker will retry.',
+                         config=self.config, now=self.clock())
+        except Exception as error:
+            self.logger.error('Research-health activity could not be queued (%s); protective monitoring continues',
+                              type(error).__name__)
 
     def _start_research(self):
         """Research never blocks the next protective scan. Lease spans processes."""
         if self.research_thread and self.research_thread.is_alive():
             return
-        owner, now = str(uuid4()), self.clock()
-        with closing(sqlite3.connect(self.campaign.db_path)) as conn, conn:
-            conn.execute('BEGIN IMMEDIATE')
-            row = conn.execute('SELECT expires_at FROM campaign_research_lock WHERE id=1').fetchone()
-            if row and datetime.fromisoformat(row[0]) > now:
-                return
-            conn.execute('INSERT OR REPLACE INTO campaign_research_lock VALUES (1, ?, ?)',
-                         (owner, (now + timedelta(hours=6)).isoformat()))
+        owner = self._acquire_lease('campaign_research_lock', self.clock(), timedelta(hours=6))
+        if owner is None:
+            return
         def refresh():
             try:
                 self._refresh_research()
-            except Exception:
-                self.logger.exception('Campaign research refresh failed')
+            except Exception as error:
+                self.logger.error('Campaign research refresh failed (%s)', type(error).__name__)
+                self._queue_research_failure()
             finally:
-                with closing(sqlite3.connect(self.campaign.db_path)) as conn, conn:
-                    conn.execute('DELETE FROM campaign_research_lock WHERE owner=?', (owner,))
+                self._release_lease('campaign_research_lock', owner)
         self.research_thread = threading.Thread(target=refresh, daemon=True)
-        self.research_thread.start()
+        try:
+            self.research_thread.start()
+        except Exception:
+            self._release_lease('campaign_research_lock', owner)
+            raise
 
     def _deliver_pending(self):
         if not self.config.OPENCLAW_ENABLED:
@@ -187,8 +352,17 @@ class SwingCampaignMonitor:
         if self.notifications is None:
             from notifications import NotificationService
             self.notifications = NotificationService()
-        for signal in self.campaign.list_pending_signals():
-            if not self.notifications.send_openclaw_whatsapp(format_campaign_signal(signal)):
+        pending = self.campaign.list_pending_signals()
+        # Preserve every dated receipt, but surface protective outcomes before
+        # an older backlog of entry receipts. Sorting is stable within a type.
+        priority = {'SELL': 0, 'PAUSE': 1, 'BUY': 2}
+        for signal in sorted(pending, key=lambda item: priority.get(item.get('action'), 3)):
+            options = {}
+            if getattr(self.notifications, 'supports_delivery_keys', False) is True:
+                identity = '\0'.join([str(self.campaign.db_path.resolve()), str(signal['id']),
+                                      str(signal.get('created_at') or '')])
+                options['delivery_key'] = 'campaign:' + hashlib.sha256(identity.encode()).hexdigest()
+            if not self.notifications.send_openclaw_whatsapp(format_campaign_signal(signal), **options):
                 return
             self.campaign.mark_signal_delivered(signal['id'])
         if getattr(self.config, 'PAPER_PROPOSALS_ENABLED', False):
@@ -616,6 +790,16 @@ class SwingCampaignMonitor:
         return result
 
     def scan(self, deliver=True, refresh_research=False, research_run_id=None):
+        result = self._scan_once(refresh_research=refresh_research, research_run_id=research_run_id)
+        # Compatibility for explicit/manual callers: the lease is already
+        # released before any slow notification transport is invoked. The
+        # normal price worker uses deliver=False and a dedicated delivery loop.
+        if (deliver and self.config.SWING_CAMPAIGN_ENABLED and result.get('status') != 'scheduled'
+                and result.get('scan_skipped') != 'another monitor is running'):
+            self._deliver_pending()
+        return result
+
+    def _scan_once(self, refresh_research=False, research_run_id=None):
         from swing_scanner import SwingCampaignScanner
         now = self.clock()
         status = self.campaign.status(now=now)
@@ -625,22 +809,11 @@ class SwingCampaignMonitor:
             research_run_id = self._pending_research_request(now)
         if not self.config.SWING_CAMPAIGN_ENABLED or status['status'] == 'scheduled':
             return self._report_paper_decisions(status, research_run_id)
-        owner = str(uuid4())
-        busy = False
-        with closing(sqlite3.connect(self.campaign.db_path)) as conn, conn:
-            conn.execute('BEGIN IMMEDIATE')
-            row = conn.execute('SELECT expires_at FROM campaign_scan_lock WHERE id=1').fetchone()
-            if row and datetime.fromisoformat(row[0]) > now:
-                busy = True
-            else:
-                conn.execute('INSERT OR REPLACE INTO campaign_scan_lock VALUES (1, ?, ?)',
-                             (owner, (now + timedelta(minutes=30)).isoformat()))
-        if busy:
+        owner = self._acquire_lease('campaign_scan_lock', now, timedelta(minutes=30))
+        if owner is None:
             return self._report_paper_decisions({**status, 'scan_skipped': 'another monitor is running'}, research_run_id)
         try:
             if not self._session_open(now):
-                if deliver:
-                    self._deliver_pending()
                 return self._report_paper_decisions({**status, 'scan_skipped': 'outside confirmed exchange session'}, research_run_id)
             scanner = SwingCampaignScanner(self._context(), clock=self.clock)
             # Protective exits run before the slower candidate research.
@@ -650,7 +823,8 @@ class SwingCampaignMonitor:
                     if refresh_research and self._research_due(self.clock()):
                         self._start_research()
                 except Exception as exc:
-                    self.logger.warning('Campaign research refresh failed: %s', exc)
+                    self.logger.warning('Campaign research refresh failed (%s)', type(exc).__name__)
+                    self._queue_research_failure()
                 current = self.clock()
                 if self._session_open(current):
                     if getattr(self.config, 'PAPER_PROPOSALS_ENABLED', False):
@@ -670,9 +844,6 @@ class SwingCampaignMonitor:
                                 pass  # An audit failure cannot suppress recorded exit delivery.
                     else:
                         status = scanner.scan(**({'expected_run_id': research_run_id} if research_run_id else {}))
-            if deliver:
-                self._deliver_pending()
             return self._report_paper_decisions({**status, 'scan_diagnostics': getattr(scanner, 'last_scan', {})}, research_run_id)
         finally:
-            with closing(sqlite3.connect(self.campaign.db_path)) as conn, conn:
-                conn.execute('DELETE FROM campaign_scan_lock WHERE owner=?', (owner,))
+            self._release_lease('campaign_scan_lock', owner)

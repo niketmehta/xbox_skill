@@ -31,6 +31,16 @@ General-trading scans, candidate research, dividend reviews, and provider caches
 
 These services operate without LLM calls. The local learning memory retrieves saved outcomes and adjusts bounded research inputs; it does not retrain a language model or prove the strategy will improve. Skill invocation uses the host assistant. Optional OpenClaw free-form messages, heartbeats, or agent jobs may independently use a model even when its console is idle.
 
+### Research updates and delivery
+
+During confirmed market sessions, each regular broad trading-research run queues a dated funded decision update, normally hourly. It reports how many stocks were checked, how many passed the signal-strength floor, actual recorded purchases and the reasons other qualifying ideas remain WAIT. An update can legitimately report no purchases. Protective SELL and portfolio-pause receipts have priority over BUY receipts and research updates. The earlier independent sandbox alert streams remain disabled for a funded installation.
+
+The morning research job has a durable once-per-session catch-up. Restarting after its configured time can catch up before the exchange closes; a missing verified session calendar remains a coverage gap. Delivery retries use the saved receipt and run ID without rerunning research or repeating paper fills. Older unsent research is superseded or expires after 90 minutes by default, so a recovered connection does not send a backlog of old picks.
+
+The preferred OpenClaw transport uses the gateway's supported send RPC with a 120-second response window and a stable delivery key. Only an acknowledged message ID establishes delivery. Definite send failures remain pending for a later attempt; a lost acknowledgement is UNCERTAIN, not delivered. When `OPENCLAW_RETRY_AMBIGUOUS_SENDS=false`, uncertain sends are not blindly repeated. The gateway's deduplication is an additional safeguard, not a guarantee of exactly-once delivery across every restart. Consult the saved `paper_research_outbox` status and `paper_research_daily_jobs` records when diagnosing a quiet owner inbox.
+
+Notification delivery runs separately from normal protective price scans. Process-aware scan/research leases can recover a proven dead local owner after a restart; live, foreign-host and unidentifiable legacy leases remain protected. Research timing uses valid broad WEEK batches, so inspecting one ticker does not postpone the portfolio-wide refresh.
+
 ## Read the two books correctly
 
 General-trading research and funded paper entries share one signal-strength
@@ -62,6 +72,8 @@ Typical causes are an upcoming start session, a closed market, stale data, insuf
 News coverage is bounded polling, not a comprehensive wire. An unavailable earnings or BLS source is missing coverage, not a clearance to trade. SEC being disabled by choice should remain visible as disabled. Macro observations provide dated context; the app does not automatically infer the direction of an interest-rate decision or rewrite its strategy.
 
 Dividend stocks need current payout-coverage, leverage, valuation, dividend-history, and verified future ex-date/payment evidence. Bundled records may be partial or old. Automatic scanning can therefore continue with no dividend purchases until those reviews are supplied. See [maintenance.md](maintenance.md).
+
+News and event ingestion does not produce the required structured dividend financial reviews. Missing reviews are a data-maintenance gap, not a finding that every candidate is unsafe. The dividend worker logs changed decision counts and source-error categories; inspect each saved WAIT reason before changing its entry rules.
 
 ## Opportunity rotation
 

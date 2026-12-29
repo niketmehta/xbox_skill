@@ -11,7 +11,7 @@ paper portfolios and supplies their own data credentials. Your private runtime
 directory is separate from the shareable files.
 
 Build the clean archive with `py -3 scripts/build_shareable_skill.py`. The result
-is `dist/paper-stock-council-v1.0.4.zip`, with a SHA-256 checksum beside it.
+is `dist/paper-stock-council-v1.0.5.zip`, with a SHA-256 checksum beside it.
 Share that archive, then follow the included
 [setup guide](skills/paper-stock-council/references/setup.md). The recipient can
 invoke `$paper-stock-council` in a compatible skill host or use the included
@@ -43,6 +43,13 @@ fill. No dashboard approval, WhatsApp reply or broker confirmation is required.
 Simulation continues independently of WhatsApp delivery; a missed message does
 not prevent a qualifying paper trade or erase its record. No brokerage orders
 are placed, and paper gains do not represent profits in a brokerage account.
+
+Regular broad research also queues an owner-only decision update, normally hourly
+during the session, including WAIT reasons when no purchase qualifies. A missed
+morning job can catch up after a restart. Saved receipts retry independently of
+price monitoring; delivery retries never repeat paper trades. Gateway RPC uses
+an explicit response timeout and requires a confirmed message ID; an uncertain
+acknowledgement remains visible rather than being counted as delivered.
 
 **PAPER BUY RECORDED — HOLD** means the simulation bought shares and now holds
 them. **SELL SIGNAL — PAPER EXIT RECORDED** means the simulation recorded an

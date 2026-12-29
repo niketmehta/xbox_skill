@@ -53,6 +53,14 @@ class Config:
     OPENCLAW_SEND_ATTEMPTS = int(os.getenv('OPENCLAW_SEND_ATTEMPTS', 4))
     OPENCLAW_AUTO_RESTART = os.getenv('OPENCLAW_AUTO_RESTART', 'true').lower() == 'true'
     OPENCLAW_RETRY_AMBIGUOUS_SENDS = os.getenv('OPENCLAW_RETRY_AMBIGUOUS_SENDS', 'false').lower() == 'true'
+    # Gateway RPC exposes a response timeout; message send otherwise uses 10s.
+    OPENCLAW_USE_GATEWAY_RPC = os.getenv('OPENCLAW_USE_GATEWAY_RPC', 'true').lower() == 'true'
+    OPENCLAW_RPC_TIMEOUT_MS = int(os.getenv('OPENCLAW_RPC_TIMEOUT_MS', '120000'))
+
+    PAPER_RESEARCH_UPDATES_ENABLED = os.getenv('PAPER_RESEARCH_UPDATES_ENABLED', 'true').lower() == 'true'
+    PAPER_RESEARCH_UPDATE_MAX_AGE_MINUTES = int(os.getenv('PAPER_RESEARCH_UPDATE_MAX_AGE_MINUTES', '90'))
+    PAPER_RESEARCH_DELIVERY_RETRY_SECONDS = int(os.getenv('PAPER_RESEARCH_DELIVERY_RETRY_SECONDS', '120'))
+    PAPER_RESEARCH_CATCHUP_RETRY_SECONDS = int(os.getenv('PAPER_RESEARCH_CATCHUP_RETRY_SECONDS', '300'))
 
     # Live execution is opt-in. The default flow produces alerts and simulations only.
     AUTO_TRADE_ENABLED = os.getenv('AUTO_TRADE_ENABLED', 'false').lower() == 'true'

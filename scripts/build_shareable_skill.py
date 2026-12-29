@@ -23,7 +23,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_NAME = 'paper-stock-council'
-DEFAULT_VERSION = '1.0.4'
+DEFAULT_VERSION = '1.0.5'
 ZIP_DATE = (1980, 1, 1, 0, 0, 0)
 ROOT_MODULES = (
     'app.py', 'broker_integration.py', 'config.py', 'confirmed_holdings.py', 'council_memory.py',
@@ -32,7 +32,7 @@ ROOT_MODULES = (
     'dividend_runner.py', 'dividend_safety.py', 'event_evaluation.py', 'event_risk.py',
     'intraday_alerts.py', 'intraday_paper.py', 'intraday_strategy.py', 'live_dashboard.py',
     'macro_context.py', 'market_calendar.py', 'market_events.py', 'notifications.py',
-    'portfolio_actions.py', 'portfolio_manager.py', 'portfolio_notifications.py',
+    'paper_updates.py', 'portfolio_actions.py', 'portfolio_manager.py', 'portfolio_notifications.py',
     'proposal_execution.py', 'recommendation_engine.py', 'scan_health.py', 'simulation_replay.py',
     'stock_screener.py', 'swing_campaign.py', 'swing_learning.py', 'swing_runner.py',
     'swing_scanner.py', 'trade_presentation.py', 'trade_proposals.py', 'trade_simulator.py',

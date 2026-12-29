@@ -83,13 +83,15 @@ class DividendDeploymentIntegrationTests(unittest.TestCase):
                 daily_digest_runner.run_daemon()
         monitor.assert_called_once_with(config=self.config)
         swing_monitor.assert_called_once_with(config=self.config)
-        self.assertEqual(thread.call_count, 2)
+        self.assertEqual(thread.call_count, 4)
         actual_monitor.assert_not_called()
         self.assertIs(thread.call_args_list[0].kwargs['target'], daily_digest_runner.run_dividend_portfolio_worker)
         self.assertIs(thread.call_args_list[0].kwargs['args'][0], monitor.return_value)
         self.assertIs(thread.call_args_list[1].kwargs['target'], daily_digest_runner.run_swing_campaign_worker)
         self.assertIs(thread.call_args_list[1].kwargs['args'][0], swing_monitor.return_value)
-        self.assertEqual(thread.return_value.start.call_count, 2)
+        self.assertIs(thread.call_args_list[2].kwargs['target'], daily_digest_runner.run_swing_delivery_worker)
+        self.assertIs(thread.call_args_list[3].kwargs['target'], daily_digest_runner.run_paper_research_catchup_worker)
+        self.assertEqual(thread.return_value.start.call_count, 4)
 
     def test_worker_checks_quietly_at_the_configured_interval(self):
         monitor = Mock()
