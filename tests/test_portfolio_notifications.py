@@ -255,6 +255,14 @@ class TradingDecisionMessageTests(unittest.TestCase):
                 'target_price': 117, 'horizon': 'WEEK', 'confidence': 70,
                 'reason': 'Entry trigger and portfolio risk checks passed.', **changes}
 
+    def test_watch_decision_explains_the_setup_points_in_verified_research(self):
+        research = self.research([candidate(confidence=31, score_components={
+            'base_strength': 27, 'setup_reinforcement_points': 4, 'adjusted_strength': 31})])
+        result = self.execution([{'symbol': 'AAPL', 'action': 'WAIT', 'confidence': 31, 'reason': 'Waiting for a breakout'}])
+        message = format_trading_decision_message(trading(), research, result)
+        self.assertIn('Signal strength 31/100 | shared minimum 30/100 | Base 27 + 4 setup points', message)
+        self.assertIn('WAIT: AAPL', message)
+
     def test_receipt_uses_recorded_fill_levels_and_post_scan_finances(self):
         fill = self.fill()
         execution = self.execution([fill], new_entries=[dict(fill, id=17)])

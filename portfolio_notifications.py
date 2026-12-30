@@ -300,6 +300,13 @@ def format_trading_decision_message(trading_status, research=None, execution=Non
         strength = strength if strength is not None and 0 <= strength <= 100 else None
         score_line = ('Signal strength '+(f'{strength:g}/100' if strength is not None else 'unknown')
                       +(f' | shared minimum {minimum:g}/100' if minimum is not None else ' | shared minimum unknown'))
+        components = fill.get('score_components') if action == 'BUY_RECORDED' else pick.get('score_components')
+        if isinstance(components, dict) and strength is not None:
+            base = _number(components.get('base_strength'))
+            bonus = _number(components.get('setup_reinforcement_points'))
+            if base is not None and 0 <= base < strength and bonus is not None and 0 < bonus <= 4:
+                if math.isclose(min(100, base + bonus), strength):
+                    score_line += f' | Base {base:g} + {bonus:g} setup points'
         if action == 'BUY_RECORDED':
             stop, target = _number(fill.get('stop_loss')), _number(fill.get('target_price'))
             presentation = trade_presentation(price, stop, target,

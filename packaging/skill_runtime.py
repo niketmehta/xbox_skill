@@ -45,7 +45,7 @@ OS_KEYS = {'HOME', 'USERPROFILE', 'SYSTEMROOT', 'WINDIR', 'PATH', 'PYTHONHOME', 
 APP_PREFIXES = ('ALPACA_', 'ALPHA_VANTAGE_', 'OPENCLAW_', 'SWING_', 'DIVIDEND_', 'INTRADAY_',
                 'TOP_RECOMMENDATIONS_', 'SIMULATION_', 'EVENT_', 'MARKET_EVENTS_', 'LIVE_DASHBOARD_',
                 'COUNCIL_', 'BROKER_', 'AUTO_TRADE_', 'FLASK_', 'ENTRY_ALERT_', 'STOOQ_',
-                'YAHOO_', 'MACRO_', 'VIX_', 'TRADING_', 'SMTP_', 'EMAIL_')
+                'YAHOO_', 'MACRO_', 'VIX_', 'TRADING_', 'SMTP_', 'EMAIL_', 'GAP_RETEST_')
 
 
 class RuntimeErrorSafe(Exception):

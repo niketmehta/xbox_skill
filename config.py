@@ -105,6 +105,17 @@ class Config:
     SWING_CAMPAIGN_CANDIDATE_LIMIT = int(os.getenv('SWING_CAMPAIGN_CANDIDATE_LIMIT', '30'))
     SWING_CAMPAIGN_SCAN_SECONDS = int(os.getenv('SWING_CAMPAIGN_SCAN_SECONDS', '60'))
     SWING_CAMPAIGN_RESEARCH_MINUTES = int(os.getenv('SWING_CAMPAIGN_RESEARCH_MINUTES', '60'))
+    # Targeted rescoring and an isolated opening-gap comparison.
+    SWING_MOMENTUM_WATCH_ENABLED = os.getenv('SWING_MOMENTUM_WATCH_ENABLED', 'true').lower() == 'true'
+    SWING_MOMENTUM_WATCH_SECONDS = int(os.getenv('SWING_MOMENTUM_WATCH_SECONDS', '20'))
+    SWING_MOMENTUM_WATCH_LIMIT = int(os.getenv('SWING_MOMENTUM_WATCH_LIMIT', '40'))
+    SWING_MOMENTUM_RESCORE_LIMIT = int(os.getenv('SWING_MOMENTUM_RESCORE_LIMIT', '2'))
+    SWING_MOMENTUM_RESCAN_COOLDOWN_SECONDS = int(os.getenv('SWING_MOMENTUM_RESCAN_COOLDOWN_SECONDS', '120'))
+    SWING_MOMENTUM_FOCUS_SYMBOLS = tuple(symbol.strip().upper() for symbol in
+                                        os.getenv('SWING_MOMENTUM_FOCUS_SYMBOLS', '').split(',') if symbol.strip())
+    SWING_MOMENTUM_PRECURSOR_ENABLED = os.getenv('SWING_MOMENTUM_PRECURSOR_ENABLED', 'true').lower() == 'true'
+    GAP_RETEST_SHADOW_ENABLED = os.getenv('GAP_RETEST_SHADOW_ENABLED', 'true').lower() == 'true'
+    GAP_RETEST_SHADOW_DB_PATH = os.getenv('GAP_RETEST_SHADOW_DB_PATH', 'gap_retest_shadow.db')
     # Conservative opportunity-rotation heuristics for the paper trial.
     SWING_ROTATION_ENABLED = os.getenv('SWING_ROTATION_ENABLED', 'true').lower() == 'true'
     SWING_ROTATION_MIN_SCORE_GAP = float(os.getenv('SWING_ROTATION_MIN_SCORE_GAP', '10'))

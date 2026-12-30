@@ -65,6 +65,9 @@ class TopRecommendationEngine:
         horizon: str = "WEEK",
         limit: int = 5,
         universe_size: int = 50,
+        quote_contexts: Optional[Dict] = None,
+        as_of: Optional[datetime] = None,
+        source: Optional[str] = None,
     ) -> Dict:
         """Analyze a universe and return the strongest challenged BUY candidates."""
         horizon = self._normalize_horizon(horizon)
@@ -79,7 +82,19 @@ class TopRecommendationEngine:
 
         for symbol in universe:
             try:
-                analysis = self.trading_strategy.analyze_stock(symbol, horizon=horizon)
+                if quote_contexts is None and as_of is None:
+                    analysis = self.trading_strategy.analyze_stock(symbol, horizon=horizon)
+                else:
+                    # A targeted batch must use its supplied fresh evidence;
+                    # it may not quietly fall back to the older cached quote.
+                    context = quote_contexts.get(symbol) if isinstance(quote_contexts, dict) else None
+                    if quote_contexts is not None and not isinstance(context, dict):
+                        errors.append({'symbol': symbol, 'error': 'Fresh research quote context unavailable'})
+                        continue
+                    analysis = self.trading_strategy.analyze_stock(
+                        symbol, horizon=horizon, quote_context=context, as_of=as_of)
+                    if not analysis:
+                        errors.append({'symbol': symbol, 'error': 'Fresh quote context or indicator coverage unavailable'})
                 if analysis:
                     analyses[symbol] = analysis
                 candidate = self._build_candidate(analysis)
@@ -106,6 +121,8 @@ class TopRecommendationEngine:
         result = {
             "run_id": run_id,
             "generated_at": datetime.now().astimezone().isoformat(),
+            "source": source or 'general_research',
+            "analysis_as_of": as_of.isoformat() if isinstance(as_of, datetime) else None,
             "horizon": horizon,
             "limit": limit,
             "universe_size": len(universe),
@@ -140,6 +157,10 @@ class TopRecommendationEngine:
                 "placing live orders."
             ),
         }
+        if horizon == 'WEEK':
+            # Even a failed-coverage batch is versioned, preventing repeated
+            # migration refreshes solely because it contains no usable levels.
+            result['momentum_watch_version'] = 1
         result["message_preview"] = format_top_recommendations_message(result)
         self._save_run(result)
         return result
@@ -254,6 +275,13 @@ class TopRecommendationEngine:
             "exit_price": exit_price,
             "stop_loss": stop_loss,
             "confidence": confidence,
+            "score_components": rec.get('score_components') or {
+                'version': 'legacy_six_leg', 'base_strength': confidence,
+                'setup_reinforcement_points': 0.0, 'adjusted_strength': confidence,
+                'calibrated_probability': False,
+            },
+            "momentum_watch": analysis.get('momentum_watch') or {},
+            "quote_context": analysis.get('quote_context') or {},
             "confidence_valid": confidence_valid,
             "confidence_policy": {
                 "minimum": recommendation_confidence_floor(self.config),
@@ -582,6 +610,9 @@ class TopRecommendationEngine:
                     "actionable": candidate.get("actionable"),
                     "council_score": candidate.get("council_score"),
                     "confidence": candidate.get("confidence"),
+                    "score_components": candidate.get('score_components') or {},
+                    "momentum_watch": candidate.get('momentum_watch') or {},
+                    "quote_context": candidate.get('quote_context') or {},
                     "confidence_valid": candidate.get("confidence_valid"),
                     "risk_reward": candidate.get("risk_reward"),
                     "risk_reward_score": candidate.get("risk_reward_score"),
@@ -852,7 +883,9 @@ class TopRecommendationEngine:
             if not analysis:
                 continue
 
-            quote = data_provider.get_real_time_quote(symbol) or {}
+            quote = analysis.get('quote_context')
+            if not isinstance(quote, dict) or not quote:
+                quote = data_provider.get_real_time_quote(symbol) or {}
             change_pct = self._safe_float(quote.get("change_percent"))
             if change_pct < self.config.INTRADAY_BREAKOUT_MIN_CHANGE_PCT:
                 continue

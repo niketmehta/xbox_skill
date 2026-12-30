@@ -11,7 +11,7 @@ paper portfolios and supplies their own data credentials. Your private runtime
 directory is separate from the shareable files.
 
 Build the clean archive with `py -3 scripts/build_shareable_skill.py`. The result
-is `dist/paper-stock-council-v1.0.5.zip`, with a SHA-256 checksum beside it.
+is `dist/paper-stock-council-v1.0.6.zip`, with a SHA-256 checksum beside it.
 Share that archive, then follow the included
 [setup guide](skills/paper-stock-council/references/setup.md). The recipient can
 invoke `$paper-stock-council` in a compatible skill host or use the included

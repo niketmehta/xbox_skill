@@ -192,6 +192,12 @@ class SwingCampaignMonitor:
         self.logger = logging.getLogger(__name__)
         self.research_thread = None
         self.proposal_store = None
+        self._momentum_watch = None
+        self._momentum_lock = threading.RLock()
+        self._momentum_poll_lock = threading.Lock()
+        self._momentum_last_poll = None
+        self._momentum_pending = {}
+        self._momentum_session_cache = None
         with closing(sqlite3.connect(self.campaign.db_path)) as conn, conn:
             conn.execute('CREATE TABLE IF NOT EXISTS campaign_scan_lock (id INTEGER PRIMARY KEY, owner TEXT, expires_at TEXT)')
             conn.execute('CREATE TABLE IF NOT EXISTS campaign_research_lock (id INTEGER PRIMARY KEY, owner TEXT, expires_at TEXT)')
@@ -247,6 +253,9 @@ class SwingCampaignMonitor:
                         or str(payload.get('horizon') or '').upper() != 'WEEK'
                         or not isinstance(run_id, str) or not run_id or payload.get('run_id') != run_id):
                     continue
+                if (getattr(self.config, 'SWING_MOMENTUM_WATCH_ENABLED', False)
+                        and payload.get('momentum_watch_version') != 1):
+                    continue
                 published = pd.Timestamp(payload.get('generated_at'))
                 if pd.isna(published) or published.tzinfo is None or published != stamp:
                     continue
@@ -292,11 +301,12 @@ class SwingCampaignMonitor:
 
     def _refresh_research(self):
         from stock_screener import StockScreener
+        from momentum_watch import focus_symbols
         agent = self._context()
         watched = self._requested_watch_symbols(self.clock())
         held = [position['symbol'] for position in self.campaign.status(now=self.clock()).get('positions', [])]
         smart = StockScreener(agent.data_provider).get_smart_watchlist(size=100)
-        symbols = list(dict.fromkeys(held + watched + list(smart or [])))[:120]
+        symbols = list(dict.fromkeys(focus_symbols(self.config) + held + watched + list(smart or [])))[:120]
         research = agent.recommendation_engine.get_top_recommendations(
             symbols=symbols, horizon='WEEK', limit=10, universe_size=len(symbols))
         if isinstance(research, dict) and research.get('run_id'):
@@ -312,6 +322,214 @@ class SwingCampaignMonitor:
                 activity = {'queued': False, 'reason': 'Paper activity outbox unavailable'}
             return {**execution, 'paper_update': activity}
         return research
+
+    def _momentum_service(self):
+        with self._momentum_lock:
+            if self._momentum_watch is None:
+                from momentum_watch import MomentumWatch
+                self._momentum_watch = MomentumWatch(self.config)
+            return self._momentum_watch
+
+    def momentum_watch_references(self, now=None):
+        """Read shared completed-session levels without downloading daily frames."""
+        try:
+            return self._momentum_service().references(
+                self._context().recommendation_engine.db_path, now or self.clock())
+        except (OSError, sqlite3.Error, ValueError, TypeError):
+            return {}
+
+    def momentum_session_bounds(self, now=None):
+        """Cache confirmed regular bounds/holidays; unavailable coverage retries."""
+        now = pd.Timestamp(now or self.clock())
+        if pd.isna(now) or now.tzinfo is None:
+            return None
+        day = now.tz_convert('America/New_York').date()
+        with self._momentum_lock:
+            cache = self._momentum_session_cache
+            if (cache and cache['day'] == day and
+                    (cache['verified'] or 0 <= (now-cache['checked']).total_seconds() < 60)):
+                return cache['bounds']
+            bounds, verified = None, False
+            try:
+                session = self._context().market_calendar.get_session(day)
+                source = str(session.get('source') or '')
+                if (session.get('is_trading_day') and session.get('open') and session.get('close')
+                        and not source.startswith('fallback')):
+                    values = [pytz.timezone('America/New_York').localize(datetime.combine(
+                        day, pd.Timestamp(str(session[key])).time())).astimezone(timezone.utc)
+                        for key in ('open', 'close')]
+                    if values[0] < values[1]:
+                        bounds, verified = tuple(values), True
+                elif session.get('is_trading_day') is False and session.get('source') == 'alpaca_calendar':
+                    verified = True
+            except Exception:
+                pass
+            self._momentum_session_cache = {'day': day, 'checked': now, 'bounds': bounds, 'verified': verified}
+            return bounds
+
+    def _remember_momentum_retry(self, research, execution):
+        if (not isinstance(execution, dict) or not isinstance(research, dict)
+                or execution.get('research_run_id') not in {None, research.get('run_id')}):
+            return
+        waiting = {row['symbol'] for row in execution.get('paper_decisions') or []
+                   if row.get('action') == 'WAIT' and row.get('symbol')}
+        if not waiting and (execution.get('scan_skipped') or execution.get('paper_decision_error')
+                            or not execution.get('paper_decisions')):
+            # A busy first handoff does not establish any fill, but the real
+            # immutable batch can still be retried promptly after its first bar.
+            try:
+                stored = self._research_payload(research.get('run_id'))
+                floor = recommendation_confidence_floor(self.config)
+                for key in ('recommendations', 'candidate_snapshot'):
+                    for item in stored.get(key) if isinstance(stored.get(key), list) else []:
+                        if (not isinstance(item, dict) or item.get('action') != 'BUY'
+                                or item.get('actionable') is not True or item.get('confidence_valid') is False
+                                or isinstance(item.get('confidence'), bool)):
+                            continue
+                        score = float(item.get('confidence'))
+                        if math.isfinite(score) and floor <= score <= 100 and isinstance(item.get('symbol'), str):
+                            waiting.add(item['symbol'])
+                research = stored
+            except (ValueError, TypeError, sqlite3.Error, OSError):
+                return
+        if not waiting:
+            return
+        generated = pd.Timestamp(research['generated_at'])
+        if generated.tzinfo is None:
+            return
+        bounds = self.momentum_session_bounds(self.clock())
+        expiry = generated+pd.Timedelta(minutes=3)
+        next_at = generated.floor('min')+pd.Timedelta(minutes=1, seconds=3)
+        if bounds:
+            expiry = max(expiry, pd.Timestamp(bounds[0])+pd.Timedelta(minutes=3))
+            next_at = max(next_at, pd.Timestamp(bounds[0])+pd.Timedelta(minutes=1, seconds=3))
+        with self._momentum_lock:
+            for run_id, previous in list(self._momentum_pending.items()):
+                previous['symbols'] -= waiting
+                if not previous['symbols']:
+                    self._momentum_pending.pop(run_id, None)
+            self._momentum_pending[research['run_id']] = {
+                'symbols': waiting, 'expires': expiry, 'next_at': next_at}
+            if len(self._momentum_pending) > 8:
+                oldest = min(self._momentum_pending, key=lambda key: self._momentum_pending[key]['expires'])
+                self._momentum_pending.pop(oldest, None)
+
+    def _retry_momentum_once(self, now, bounds):
+        now = pd.Timestamp(now)
+        if not bounds[0] <= now < bounds[1]:
+            return None
+        with self._momentum_lock:
+            for key, pending in list(self._momentum_pending.items()):
+                if pending['expires'] <= now:
+                    self._momentum_pending.pop(key, None)
+            due = [(key, item) for key, item in self._momentum_pending.items() if item['next_at'] <= now]
+            if not due:
+                return None
+            run_id, pending = min(due, key=lambda item: item[1]['next_at'])
+            pending['next_at'] = now+pd.Timedelta(seconds=max(10, int(getattr(
+                self.config, 'SWING_MOMENTUM_WATCH_SECONDS', 20))))
+        result = self.scan(research_run_id=run_id, deliver=False)
+        if (result.get('research_run_id') != run_id or result.get('scan_skipped')
+                or result.get('paper_decision_error') or not isinstance(result.get('paper_decisions'), list)
+                or not result['paper_decisions']):
+            return result
+        unresolved = {row.get('symbol') for row in result.get('paper_decisions') or []
+                      if row.get('action') == 'WAIT'}
+        with self._momentum_lock:
+            if run_id in self._momentum_pending:
+                self._momentum_pending[run_id]['symbols'] &= unresolved
+                if not self._momentum_pending[run_id]['symbols']:
+                    self._momentum_pending.pop(run_id, None)
+        return result
+
+    def _start_momentum_research(self, triggers):
+        if self.research_thread and self.research_thread.is_alive():
+            return False
+        owner = self._acquire_lease('campaign_research_lock', self.clock(), timedelta(hours=6))
+        if owner is None:
+            return False
+        watch = self._momentum_service()
+        def refresh():
+            try:
+                now = self.clock()
+                fresh = [item for item in triggers if watch.valid_quote(item['quote'], now)]
+                if not fresh:
+                    return
+                watch.mark_started(fresh, now)
+                engine = self._context().recommendation_engine
+                research = engine.get_top_recommendations(
+                    symbols=[item['symbol'] for item in fresh], horizon='WEEK', limit=len(fresh),
+                    universe_size=len(fresh), quote_contexts={item['symbol']: item['quote'] for item in fresh},
+                    as_of=now, source='momentum_watch')
+                if isinstance(research, dict) and research.get('run_id'):
+                    execution = self.scan(research_run_id=research['run_id'], deliver=False)
+                    self._remember_momentum_retry(research, execution)
+                # Recorded fills already have durable campaign signals. Do not
+                # send routine per-ticker research receipts from the watch lane.
+            except Exception as error:
+                self.logger.error('Targeted momentum research failed (%s)', type(error).__name__)
+                self._queue_research_failure()
+            finally:
+                self._release_lease('campaign_research_lock', owner)
+        self.research_thread = threading.Thread(target=refresh, daemon=True)
+        try:
+            self.research_thread.start()
+        except Exception:
+            self._release_lease('campaign_research_lock', owner)
+            raise
+        return True
+
+    def watch_momentum_once(self):
+        """One bounded read-only watch pass; genuine rescoring runs separately."""
+        if (not getattr(self.config, 'SWING_MOMENTUM_WATCH_ENABLED', False)
+                or not self.config.SWING_CAMPAIGN_ENABLED
+                or getattr(self.config, 'PAPER_PROPOSALS_ENABLED', False)):
+            return {'status': 'disabled', 'rescored': 0}
+        if not self._momentum_poll_lock.acquire(blocking=False):
+            return {'status': 'busy', 'rescored': 0}
+        try:
+            now = pd.Timestamp(self.clock())
+            interval = max(10, int(getattr(self.config, 'SWING_MOMENTUM_WATCH_SECONDS', 20)))
+            if self._momentum_last_poll is not None and 0 <= (now-self._momentum_last_poll).total_seconds() < interval:
+                return {'status': 'throttled', 'rescored': 0}
+            self._momentum_last_poll = now
+            state = self.campaign.status(now=now.to_pydatetime())
+            if state.get('status') in {'scheduled', 'paused'}:
+                return {'status': state['status'], 'rescored': 0}
+            bounds = self.momentum_session_bounds(now)
+            if not bounds or not bounds[0]-timedelta(minutes=30) <= now < bounds[1]:
+                return {'status': 'outside_verified_watch_session', 'rescored': 0}
+            self._retry_momentum_once(now, bounds)
+            references = self.momentum_watch_references(now)
+            if not references:
+                if self._research_due(self.clock()):
+                    self._start_research()
+                return {'status': 'awaiting_versioned_broad_research', 'rescored': 0}
+            watch = self._momentum_service()
+            selected = watch.select(references)
+            quotes = self._context().data_provider.get_live_quotes([item['symbol'] for item in selected])
+            observed_now = self.clock()
+            # Never use a previous session's observation as premarket evidence.
+            quotes = {symbol: quote for symbol, quote in (quotes.items() if isinstance(quotes, dict) else [])
+                      if watch.valid_quote(quote, observed_now)
+                      and pd.Timestamp(quote['observed_at']) >= pd.Timestamp(bounds[0]-timedelta(minutes=30))}
+            catalysts = {}
+            store = getattr(self, 'momentum_event_store', None)
+            if store is not None:
+                try:
+                    from catalyst_watch import recent_catalysts
+                    catalysts = recent_catalysts(store, [item['symbol'] for item in selected], observed_now)
+                except Exception as error:
+                    self.logger.warning('Momentum catalyst context unavailable (%s)', type(error).__name__)
+            triggers = watch.observe(selected, quotes, observed_now, catalysts=catalysts)
+            limit = max(1, min(2, int(getattr(self.config, 'SWING_MOMENTUM_RESCORE_LIMIT', 2))))
+            chosen = triggers[:limit]
+            started = self._start_momentum_research(chosen) if chosen else False
+            return {'status': 'rescoring' if started else 'watching', 'watched': len(selected),
+                    'triggered': [item['symbol'] for item in triggers],
+                    'rescored': len(chosen) if started else 0}
+        finally:
+            self._momentum_poll_lock.release()
 
     def _queue_research_failure(self):
         """Report incomplete coverage without putting transport in a scan loop."""

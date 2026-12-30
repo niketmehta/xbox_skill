@@ -5,7 +5,7 @@ import os
 import threading
 import time
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import pytz
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -549,6 +549,61 @@ def run_swing_campaign_worker(monitor, stop):
         stop.wait(max(1, interval - (time.monotonic() - started)))
 
 
+def run_swing_momentum_worker(monitor, stop):
+    """Sample a bounded watch separately from protective scans and delivery."""
+    interval = max(15, int(getattr(monitor.config, 'SWING_MOMENTUM_WATCH_SECONDS', 20)))
+    logger = logging.getLogger('daily_digest_runner')
+    logger.info('Momentum watch started with a %s-second interval', interval)
+    last_status = None
+    while not stop.is_set():
+        started = time.monotonic()
+        try:
+            result = monitor.watch_momentum_once()
+            state = result.get('status') if isinstance(result, dict) else None
+            if state and state != last_status:
+                logger.info('Momentum watch status %s', state)
+                last_status = state
+        except Exception as error:
+            logger.warning('Momentum watch will retry (%s)', type(error).__name__)
+        stop.wait(max(1, interval - (time.monotonic() - started)))
+
+
+def run_gap_retest_shadow_worker(monitor, stop):
+    """Follow entry and exit setups in an isolated comparison store."""
+    from data_provider import MarketDataProvider
+    from gap_retest_shadow import GapRetestShadow
+    from momentum_watch import focus_symbols
+
+    shadow = None
+    calendar = MarketCalendar()
+    focused = set(focus_symbols(monitor.config))
+    logger = logging.getLogger('daily_digest_runner')
+    logger.info('Entry and exit studies started with a 60-second interval')
+    verified_day, previous_session = None, None
+    while not stop.is_set():
+        started = time.monotonic()
+        try:
+            now = monitor.clock()
+            bounds = monitor.momentum_session_bounds(now)
+            if bounds and bounds[0] <= now <= bounds[1]+timedelta(minutes=2):
+                watch = monitor.momentum_watch_references(now) if now < bounds[1] else {}
+                day = now.astimezone(pytz.timezone('America/New_York')).date()
+                if watch and verified_day != day:
+                    sessions = calendar.exchange_sessions(day-timedelta(days=10), day-timedelta(days=1))
+                    previous_session = max((row['date'] for row in sessions if row.get('open') and row.get('close')),
+                                           default=None)
+                    if previous_session:
+                        verified_day = day
+                watch = {symbol: watch[symbol] for symbol in sorted(watch, key=lambda symbol: symbol not in focused)
+                         if verified_day == day and watch[symbol].get('reference_date') == previous_session}
+                if shadow is None:
+                    shadow = GapRetestShadow(monitor.config, MarketDataProvider(), clock=monitor.clock)
+                shadow.scan(watch, *bounds)
+        except Exception as error:
+            logger.warning('Entry and exit studies will retry (%s)', type(error).__name__)
+        stop.wait(max(1, 60 - (time.monotonic() - started)))
+
+
 def run_swing_delivery_worker(monitor, stop):
     """Slow message transport must not hold up protective price scans."""
     from paper_updates import deliver_pending_updates
@@ -638,9 +693,11 @@ def event_watch_context(config):
     import sqlite3
     from live_dashboard import read_paper_books
     from dividend_portfolio import CANDIDATES
+    from momentum_watch import focus_symbols
     books = read_paper_books(config)
     held = {book: [row['symbol'] for row in state['positions']] for book, state in books.items()}
-    watches = {'trading': list(getattr(config, 'LIVE_DASHBOARD_SYMBOLS', ['NVDA', 'AAPL'])),
+    focused = list(focus_symbols(config)) if getattr(config, 'SWING_MOMENTUM_WATCH_ENABLED', False) else []
+    watches = {'trading': focused + list(getattr(config, 'LIVE_DASHBOARD_SYMBOLS', ['NVDA', 'AAPL'])),
                'dividend': list(CANDIDATES)}
     path = Path('trading_data.db')
     if path.is_file():
@@ -651,7 +708,7 @@ def event_watch_context(config):
         except sqlite3.Error:
             pass
     watches = {book: list(dict.fromkeys(held[book]+symbols))[:40] for book, symbols in watches.items()}
-    symbols = list(dict.fromkeys(held['trading']+held['dividend']+watches['dividend']+watches['trading']))[:40]
+    symbols = list(dict.fromkeys(held['trading']+held['dividend']+focused+watches['dividend']+watches['trading']))[:40]
     return held, watches, symbols
 
 
@@ -788,6 +845,7 @@ def run_daemon():
             )
 
     stop = threading.Event()
+    event_store = None
     if getattr(config, 'MARKET_EVENTS_ENABLED', False):
         from market_events import MarketEventProvider, MarketEventStore
         from event_risk import EventRiskService
@@ -819,9 +877,14 @@ def run_daemon():
         threading.Thread(target=run_dividend_portfolio_worker, args=(dividend_monitor, stop), daemon=True).start()
     if config.SWING_CAMPAIGN_ENABLED:
         monitor = SwingCampaignMonitor(config=config)
+        monitor.momentum_event_store = event_store
         threading.Thread(target=run_swing_campaign_worker, args=(monitor, stop), daemon=True).start()
         threading.Thread(target=run_swing_delivery_worker, args=(monitor, stop), daemon=True).start()
         threading.Thread(target=run_paper_research_catchup_worker, args=(config, stop), daemon=True).start()
+        if getattr(config, 'SWING_MOMENTUM_WATCH_ENABLED', False):
+            threading.Thread(target=run_swing_momentum_worker, args=(monitor, stop), daemon=True).start()
+        if getattr(config, 'GAP_RETEST_SHADOW_ENABLED', False):
+            threading.Thread(target=run_gap_retest_shadow_worker, args=(monitor, stop), daemon=True).start()
     if getattr(config, "INTRADAY_PAPER_ENABLED", False):
         scanner = IntradayPaperScanner(config=config)
         threading.Thread(target=run_intraday_paper_worker, args=(scanner, stop), daemon=True).start()

@@ -72,6 +72,8 @@ class DividendDeploymentIntegrationTests(unittest.TestCase):
         self.config.SWING_LEARNING_ENABLED = False
         self.config.INTRADAY_PAPER_ENABLED = False
         self.config.INTRADAY_COUNCIL_ALERTS_ENABLED = False
+        self.config.SWING_MOMENTUM_WATCH_ENABLED = True
+        self.config.GAP_RETEST_SHADOW_ENABLED = True
         with patch.object(daily_digest_runner, 'Config', return_value=self.config), \
              patch.object(daily_digest_runner, 'schedule_weekdays'), \
              patch.object(daily_digest_runner.schedule, 'run_pending', side_effect=KeyboardInterrupt), \
@@ -83,7 +85,7 @@ class DividendDeploymentIntegrationTests(unittest.TestCase):
                 daily_digest_runner.run_daemon()
         monitor.assert_called_once_with(config=self.config)
         swing_monitor.assert_called_once_with(config=self.config)
-        self.assertEqual(thread.call_count, 4)
+        self.assertEqual(thread.call_count, 6)
         actual_monitor.assert_not_called()
         self.assertIs(thread.call_args_list[0].kwargs['target'], daily_digest_runner.run_dividend_portfolio_worker)
         self.assertIs(thread.call_args_list[0].kwargs['args'][0], monitor.return_value)
@@ -91,7 +93,9 @@ class DividendDeploymentIntegrationTests(unittest.TestCase):
         self.assertIs(thread.call_args_list[1].kwargs['args'][0], swing_monitor.return_value)
         self.assertIs(thread.call_args_list[2].kwargs['target'], daily_digest_runner.run_swing_delivery_worker)
         self.assertIs(thread.call_args_list[3].kwargs['target'], daily_digest_runner.run_paper_research_catchup_worker)
-        self.assertEqual(thread.return_value.start.call_count, 4)
+        self.assertIs(thread.call_args_list[4].kwargs['target'], daily_digest_runner.run_swing_momentum_worker)
+        self.assertIs(thread.call_args_list[5].kwargs['target'], daily_digest_runner.run_gap_retest_shadow_worker)
+        self.assertEqual(thread.return_value.start.call_count, 6)
 
     def test_worker_checks_quietly_at_the_configured_interval(self):
         monitor = Mock()

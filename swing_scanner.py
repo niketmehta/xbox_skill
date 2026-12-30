@@ -12,6 +12,10 @@ import pandas as pd
 from config import recommendation_confidence_floor
 
 
+BREAKOUT_EXTENSION = 0.01
+BREAKOUT_HOLD_MINUTES = 2
+
+
 class SwingCampaignScanner:
     """Read council research and market data; never submit orders or messages."""
 
@@ -115,7 +119,10 @@ class SwingCampaignScanner:
         if price <= 0:
             raise ValueError("invalid minute price")
         previous_price = self._number(frame.iloc[-2].get("Close")) if len(frame) >= 2 else None
+        recent = [(start + pd.Timedelta(minutes=1), self._number(value))
+                  for start, value in frame['Close'].tail(BREAKOUT_HOLD_MINUTES + 2).items()]
         return {"price": price, "observed_at": completed_at.isoformat(),
+                "recent_completed_closes": recent,
                 "thesis_exit": False, "reason": "Fresh completed minute close"}, previous_price
 
     def _latest_candidates(self, now, expected_run_id=None):
@@ -199,6 +206,7 @@ class SwingCampaignScanner:
                 if pick.get('actionable') and score >= floor:
                     eligible.append({**pick, 'symbol': symbol, 'confidence': score,
                                      'research_run_id': payload.get('run_id'),
+                                     'research_source': payload.get('source'),
                                      'horizon': str(pick.get('horizon') or payload.get('horizon') or '').upper(),
                                      'confidence_floor': floor,
                                      'generated_at': generated.isoformat()})
@@ -235,6 +243,31 @@ class SwingCampaignScanner:
         research_filter.update(candidate_limit=limit, selected_buy_count=len(selected))
         return selected
 
+    def _breakout_crossing(self, high, observation, previous_price):
+        """Find a recent cross followed by consecutive closes inside the entry band."""
+        latest = observation['price']
+        maximum = high * (1 + BREAKOUT_EXTENSION)
+        if not high < latest <= maximum:
+            return None
+        closes = observation.get('recent_completed_closes')
+        observed_at = self._utc(observation['observed_at'])
+        if closes is None:
+            return observed_at if previous_price is not None and 0 < previous_price <= high else None
+        if not closes or closes[-1] != (observed_at, latest):
+            return None
+        next_time = observed_at
+        for index in range(len(closes) - 2, -1, -1):
+            stamp, price = closes[index]
+            if (next_time - stamp != pd.Timedelta(minutes=1)
+                    or observed_at - next_time > pd.Timedelta(minutes=BREAKOUT_HOLD_MINUTES)):
+                break
+            if 0 < price <= high:
+                return next_time
+            if not high < price <= maximum:
+                break
+            next_time = stamp
+        return None
+
     def _entry(self, pick, daily, benchmark, observation, previous_price):
         last = daily.iloc[-1]
         price = observation["price"]
@@ -252,14 +285,14 @@ class SwingCampaignScanner:
         if (daily["Close"] * daily["Volume"]).tail(20).median() < 5_000_000:
             return None, "median 20-session dollar volume below $5 million"
         high = daily["High"].tail(20).max()
-        breakout = (previous_price is not None and previous_price <= high < price <= high * 1.01)
+        crossing = self._breakout_crossing(high, observation, previous_price)
         pullback = abs(price / last["ema20"] - 1) <= .01 and price > last["Close"]
-        if not (breakout or pullback):
+        if crossing is None and not pullback:
             return None, "no fresh breakout or constructive pullback"
         distance = max(2 * last["atr"], .02 * price)
         if not math.isfinite(distance) or distance <= 0 or distance / price > .08:
             return None, "initial stop exceeds 8% or has invalid distance"
-        strategy = "momentum_breakout" if breakout else "trend_pullback"
+        strategy = "momentum_breakout" if crossing is not None else "trend_pullback"
         return {
             "symbol": pick["symbol"], "sector": str(pick.get("sector") or "Unknown"),
             "entry_price": price, "stop_loss": price - distance,
@@ -267,7 +300,10 @@ class SwingCampaignScanner:
             "generated_at": pick["generated_at"], "observed_at": observation["observed_at"],
             "confidence": self._number(pick.get("confidence")),
             "confidence_floor": pick.get('confidence_floor'),
+            "breakout_confirmed_at": crossing.isoformat() if crossing is not None else None,
+            "score_components": pick.get('score_components'),
             "research_run_id": pick.get('research_run_id'),
+            "research_source": pick.get('research_source'),
             "research_generated_at": pick.get('generated_at'),
             "research_horizon": str(pick.get('horizon') or '').upper(),
             "council_score": self._number(pick.get("council_score")),

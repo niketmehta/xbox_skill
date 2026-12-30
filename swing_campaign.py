@@ -597,6 +597,12 @@ class SwingCampaign:
         price, observed = usable
         if observed < generated:
             return "observation precedes recommendation"
+        crossing = candidate.get('breakout_confirmed_at')
+        if crossing is not None:
+            crossing = _stamp(crossing)
+            if (crossing > observed or (now - crossing).total_seconds() > 180
+                    or (now - observed).total_seconds() > 90):
+                return "breakout confirmation or entry price became stale before the paper fill"
         planned = _number(candidate.get("entry_price"))
         stop = _number(candidate.get("stop_loss"))
         target = _number(candidate.get("target_price"))
@@ -647,6 +653,8 @@ class SwingCampaign:
                 "strategy": strategy, "entry_fee": fee, "entry_time": now.isoformat(),
                 "stop_risk": quantity * stop_unit_risk}
         result.update(trade_presentation(price, stop, target, horizon='WEEK'))
+        if crossing is not None:
+            result.update(breakout_confirmed_at=crossing.isoformat(), entry_observed_at=observed.isoformat())
         # Save the decision inputs with the fill, so later outcome reviews never
         # reconstruct a historical entry from a newer score or research run.
         if candidate.get('research_run_id'):
@@ -659,6 +667,18 @@ class SwingCampaign:
                                   research_generated_at=generated.isoformat(),
                                   confidence=score, confidence_floor=minimum,
                                   calibrated_probability=False)
+                    if candidate.get('research_source') == 'momentum_watch':
+                        result['research_source'] = 'momentum_watch'
+                    components = candidate.get('score_components')
+                    if isinstance(components, dict):
+                        base = _number(components.get('base_strength'))
+                        bonus = _number(components.get('setup_reinforcement_points'))
+                        adjusted = _number(components.get('adjusted_strength'))
+                        if (0 <= base <= 100 and 0 <= bonus <= 4
+                                and math.isclose(min(100, base + bonus), adjusted)
+                                and math.isclose(score, adjusted)):
+                            result['score_components'] = {'base_strength': base,
+                                'setup_reinforcement_points': bonus, 'adjusted_strength': adjusted}
             except (TypeError, ValueError, OverflowError):
                 pass  # A missing audit field cannot undo a committed paper fill.
         self._record_signal(conn, f"BUY:{cursor.lastrowid}", result, now)

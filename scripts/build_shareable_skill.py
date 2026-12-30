@@ -23,13 +23,14 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_NAME = 'paper-stock-council'
-DEFAULT_VERSION = '1.0.5'
+DEFAULT_VERSION = '1.0.6'
 ZIP_DATE = (1980, 1, 1, 0, 0, 0)
 ROOT_MODULES = (
     'app.py', 'broker_integration.py', 'config.py', 'confirmed_holdings.py', 'council_memory.py',
     'daily_digest_runner.py', 'data_provider.py', 'dividend_financial_reference.py',
     'dividend_notifications.py', 'dividend_portfolio.py', 'dividend_reference.py',
     'dividend_runner.py', 'dividend_safety.py', 'event_evaluation.py', 'event_risk.py',
+    'catalyst_watch.py', 'gap_retest_shadow.py', 'momentum_watch.py',
     'intraday_alerts.py', 'intraday_paper.py', 'intraday_strategy.py', 'live_dashboard.py',
     'macro_context.py', 'market_calendar.py', 'market_events.py', 'notifications.py',
     'paper_updates.py', 'portfolio_actions.py', 'portfolio_manager.py', 'portfolio_notifications.py',

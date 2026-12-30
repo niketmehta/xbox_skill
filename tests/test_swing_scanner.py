@@ -87,6 +87,18 @@ class SwingScannerTests(unittest.TestCase):
         self.assertEqual(observations["ABC"]["observed_at"], self.now.isoformat())
         self.assertEqual(kwargs["now"], self.now.to_pydatetime())
 
+    def test_a_large_day_gain_can_still_offer_a_fresh_funded_breakout(self):
+        self._run()
+        self.stock.loc[self.stock.index[-1], 'High'] = 105.4
+        self.provider.get_intraday_data.return_value = self._minutes(105.35, 105.70)
+
+        self.scanner.scan(self.now)
+
+        entries, _, _ = self._scan_arguments()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]['strategy'], 'momentum_breakout')
+        self.assertEqual(entries[0]['entry_price'], 105.70)
+
     def test_current_daily_row_and_future_minute_never_affect_decision(self):
         self._run()
         self.stock = pd.concat([self.stock, pd.DataFrame(
@@ -150,6 +162,34 @@ class SwingScannerTests(unittest.TestCase):
         entries, _, _ = self._scan_arguments()
         self.assertEqual(entries, [])
         self.assertIn("predates", self.scanner.last_scan["entry_rejections"]["ABC"])
+
+    def test_rescore_after_cross_can_use_a_later_close_that_holds_the_breakout(self):
+        self._run('2027-01-04T15:59:20Z')
+        self.provider.get_intraday_data.return_value = pd.DataFrame(
+            {'Close': [100, 101.20, 101.35]}, index=pd.date_range(end=self.now - pd.Timedelta(minutes=1), periods=3, freq='min'))
+        self.scanner.scan(self.now)
+        entries, _, _ = self._scan_arguments()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]['breakout_confirmed_at'], '2027-01-04T15:59:00+00:00')
+        self.assertEqual(entries[0]['entry_price'], 101.35)
+        self.assertEqual(entries[0]['observed_at'], self.now.isoformat())
+
+    def test_follow_through_requires_a_recent_uninterrupted_move_inside_the_entry_band(self):
+        self._run()
+        cases = {
+            'overshoot returned to band': ([100, 102.20, 101.35], [3, 2, 1]),
+            'missing minute': ([100, 101.20, 101.35], [4, 3, 1]),
+            'old crossing': ([100, 101.2, 101.25, 101.28, 101.35], [5, 4, 3, 2, 1]),
+            'lost breakout': ([100, 101.2, 100.95], [3, 2, 1]),
+        }
+        for case, (closes, offsets) in cases.items():
+            with self.subTest(case=case):
+                self.provider.get_intraday_data.return_value = pd.DataFrame(
+                    {'Close': closes}, index=[self.now - pd.Timedelta(minutes=offset) for offset in offsets])
+                self.scanner.scan(self.now)
+                entries, _, _ = self._scan_arguments()
+                self.assertEqual(entries, [])
+                self.assertIn('no fresh breakout', self.scanner.last_scan['entry_rejections']['ABC'])
 
     def test_snapshots_are_deduplicated_and_ranked_with_entry_limit_only(self):
         self._run(picks=[self._pick("ABC", council_score=50)], snapshot=[

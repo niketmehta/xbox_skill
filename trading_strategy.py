@@ -37,7 +37,9 @@ class TradingStrategy:
 
     # ── Public entry points ─────────────────────────────────────────
 
-    def analyze_stock(self, symbol: str, horizon: str = 'WEEK') -> Dict:
+    def analyze_stock(self, symbol: str, horizon: str = 'WEEK',
+                      quote_context: Optional[Dict] = None,
+                      as_of: Optional[datetime] = None) -> Dict:
         """Comprehensive analysis of a stock for a given time horizon.
 
         Args:
@@ -49,9 +51,20 @@ class TradingStrategy:
             if horizon not in ('WEEK', 'MONTH'):
                 horizon = 'WEEK'
 
-            quote = self.data_provider.get_real_time_quote(symbol)
+            if quote_context is None:
+                quote = self.data_provider.get_real_time_quote(symbol)
+            else:
+                # A targeted rescore may bypass the two-minute quote cache,
+                # while retaining its non-price liquidity context. It never
+                # authorizes a fill from an indicative quote or midpoint.
+                cached = getattr(self.data_provider, '_quote_cache', {})
+                cached = cached.get(symbol, {}) if isinstance(cached, dict) else {}
+                quote = self._research_quote_context(symbol, cached, quote_context, as_of)
             if not quote:
                 return {}
+            clock = pd.Timestamp(as_of if as_of is not None else datetime.now(timezone.utc))
+            if pd.isna(clock) or clock.tzinfo is None:
+                raise ValueError('Research requires a timezone-aware analysis clock')
 
             # Fetch horizon-appropriate data
             data = self._get_data_for_horizon(symbol, horizon)
@@ -64,16 +77,19 @@ class TradingStrategy:
             # Run the 6 strategy legs
             momentum_signal = self._momentum_strategy(data, quote, horizon)
             reversal_signal = self._mean_reversion_strategy(data, quote, horizon)
-            breakout_signal = self._breakout_strategy(data, quote, horizon)
+            breakout_signal = self._breakout_strategy(data, quote, horizon, as_of=clock)
             volume_signal = self._volume_obv_strategy(data, quote, horizon)
             fundamental_signal = self._fundamentals_strategy(symbol)
             rs_signal = self._relative_strength_strategy(symbol, horizon)
+            momentum_watch = self._momentum_watch_setup(data, quote, horizon=horizon, as_of=clock)
+            breakout_signal['momentum_watch'] = momentum_watch
 
             # Combine all 6
             combined_score = self._combine_signals(
                 momentum_signal, reversal_signal, breakout_signal,
                 volume_signal, fundamental_signal, rs_signal, horizon
             )
+            momentum_watch['reinforcement_points'] = combined_score.get('setup_reinforcement_points', 0.0)
 
             # Risk assessment (includes earnings awareness)
             risk_score = self._assess_risk(data, quote, symbol, horizon)
@@ -88,10 +104,18 @@ class TradingStrategy:
                 'horizon': horizon,
                 'timestamp': datetime.now(),
                 'current_price': quote.get('current_price', 0),
+                'analysis_as_of': clock.isoformat(),
+                'momentum_watch': momentum_watch,
+                'quote_context': {key: quote.get(key) for key in
+                                  ('current_price', 'previous_close', 'change_percent', 'observed_at',
+                                   'source', 'feed', 'quote_kind', 'research_quote_override',
+                                   'volume_data_status', 'volume_context_observed_at')},
                 'data_quality': {
                     'quote': {key: quote.get(key) for key in
                               ('source', 'feed', 'data_status', 'observed_at', 'fetched_at',
-                               'timestamp_precision', 'is_stale', 'reason', 'volume_coverage')},
+                               'timestamp_precision', 'is_stale', 'reason', 'volume_coverage',
+                               'quote_kind', 'research_quote_override', 'volume_data_status',
+                               'volume_context_observed_at', 'execution_basis')},
                     'fundamentals': {key: fundamental_signal.get(key) for key in
                                      ('data_status', 'source', 'missing_fields', 'reason')},
                 },
@@ -151,6 +175,173 @@ class TradingStrategy:
             return self.data_provider.get_weekly_data(symbol, period='1y')
         else:  # WEEK
             return self.data_provider.get_daily_data(symbol, period='3mo')
+
+    def _research_quote_context(self, symbol, cached, context, as_of=None):
+        """Accept a fresh, dated discovery quote; reject fallback timestamps."""
+        if not isinstance(context, dict) or context.get('symbol') != symbol:
+            return {}
+        try:
+            now = pd.Timestamp(as_of if as_of is not None else datetime.now(timezone.utc))
+            observed = pd.Timestamp(context.get('observed_at') or context.get('timestamp'))
+            price = context.get('current_price')
+            price = float(price) if not isinstance(price, (bool, np.bool_)) else float('nan')
+            feed = str(getattr(self.config, 'ALPACA_DATA_FEED', 'iex') or 'iex')
+            if (pd.isna(now) or now.tzinfo is None or pd.isna(observed) or observed.tzinfo is None
+                    or not np.isfinite(price) or price <= 0
+                    or context.get('source') != 'alpaca_snapshot' or context.get('feed') != feed
+                    or context.get('data_status') != 'available' or context.get('is_stale') is not False
+                    or context.get('timestamp_precision') not in (None, 'instant')
+                    or context.get('quote_kind') not in (None, 'latest_trade', 'bid_ask_midpoint')
+                    or not 0 <= (now - observed).total_seconds() <= 120
+                    or observed.tz_convert('America/New_York').date() != now.tz_convert('America/New_York').date()):
+                return {}
+            quote = dict(cached) if isinstance(cached, dict) else {}
+            old_volume_time = quote.get('volume_observed_at') or quote.get('observed_at') or quote.get('timestamp')
+            volume = None
+            try:
+                volume_time = pd.Timestamp(old_volume_time)
+                candidate_volume = quote.get('volume')
+                candidate_volume = float(candidate_volume) if not isinstance(candidate_volume, (bool, np.bool_)) else float('nan')
+                if (quote.get('source') == 'alpaca_snapshot' and quote.get('feed') == feed
+                        and pd.notna(volume_time) and volume_time.tzinfo is not None
+                        and 0 <= (now-volume_time).total_seconds() <= 120
+                        and volume_time.tz_convert('America/New_York').date() == now.tz_convert('America/New_York').date()
+                        and np.isfinite(candidate_volume) and candidate_volume >= 0):
+                    volume = candidate_volume
+                    old_volume_time = volume_time.isoformat()
+            except (TypeError, ValueError, OverflowError):
+                pass
+            quote.update(context)
+            quote.update(current_price=price, observed_at=observed.isoformat(),
+                         timestamp=observed.floor('us').to_pydatetime(), research_quote_override=True,
+                         execution_basis='Discovery/research quote only; funded entries require a completed trade bar',
+                         volume=volume, volume_context_observed_at=old_volume_time if volume is not None else None,
+                         volume_data_status='available' if volume is not None else 'unavailable',
+                         previous_close=None, change=None, change_percent=None)
+            # A missing prior close or same-session volume is unknown, never
+            # carried across sessions from the older cached research quote.
+            previous = context.get('previous_close')
+            if previous is not None and not isinstance(previous, (bool, np.bool_)):
+                previous = float(previous)
+                if np.isfinite(previous) and previous > 0:
+                    quote.update(previous_close=previous, change=price-previous,
+                                 change_percent=100*(price/previous-1))
+            return quote
+        except (TypeError, ValueError, OverflowError):
+            return {}
+
+    @staticmethod
+    def _completed_reference(data, clock):
+        """Use daily session labels strictly before the analysis New York date."""
+        day = clock.tz_convert('America/New_York').date()
+        positions, labels = [], []
+        for index, value in enumerate(data.index):
+            if isinstance(value, (int, float, bool, np.integer, np.floating, np.bool_)):
+                continue
+            try:
+                stamp = pd.Timestamp(value)
+                if pd.notna(stamp) and stamp.date() < day:
+                    positions.append(index)
+                    labels.append(stamp.date())
+            except (TypeError, ValueError, OverflowError):
+                continue
+        frame = data.iloc[positions].copy()
+        frame.index = pd.Index(labels)
+        return frame[~frame.index.duplicated(keep='last')].sort_index()
+
+    def _momentum_watch_setup(self, data, quote, horizon='WEEK', as_of=None):
+        """Describe a completed-session tightening setup, not a price forecast.
+
+        Existing trend/relative-strength legs are gates, never extra votes.
+        Only the new range-contraction evidence can reinforce an already BUY
+        decision, by at most four provisional strength points. Today's partial
+        daily range/volume and a subsequent large gain cannot supply evidence.
+        """
+        result = {'version': 1, 'eligible': False, 'setup_qualified': False,
+                  'reinforcement_points': 0.0, 'maximum_reinforcement_points': 4.0,
+                  'resistance_20': None, 'resistance_30': None, 'prior_close': None,
+                  'atr': None, 'reference_session_date': None,
+                  'reference_basis': 'completed_daily_sessions',
+                  'calibrated_probability': False,
+                  'reason': 'Completed WEEK setup evidence unavailable'}
+        if horizon != 'WEEK' or data is None or data.empty:
+            return result
+        try:
+            clock = pd.Timestamp(as_of if as_of is not None else datetime.now(timezone.utc))
+            if pd.isna(clock) or clock.tzinfo is None:
+                return result
+            day = clock.tz_convert('America/New_York').date()
+            result['analysis_session_date'] = day.isoformat()
+            frame = self._completed_reference(data, clock)
+            columns = ['High', 'Low', 'Close', 'Volume']
+            frame = frame[columns].apply(pd.to_numeric, errors='coerce')
+            if (len(frame) < 30 or not np.isfinite(frame.to_numpy()).all()
+                    or not (frame[['High', 'Low', 'Close']] > 0).all().all()
+                    or not (frame['High'] >= frame['Close']).all()
+                    or not (frame['Close'] >= frame['Low']).all() or not (frame['Volume'] >= 0).all()):
+                return result
+            close = frame['Close']
+            ranges = pd.concat([frame['High']-frame['Low'],
+                                (frame['High']-close.shift()).abs(),
+                                (frame['Low']-close.shift()).abs()], axis=1).max(axis=1)
+            resistance20 = float(frame['High'].tail(20).max())
+            resistance30 = float(frame['High'].tail(30).max())
+            prior_close, atr = float(close.iloc[-1]), float(ranges.tail(14).mean())
+            result.update(resistance_20=resistance20, resistance_30=resistance30,
+                          prior_close=prior_close, atr=atr,
+                          reference_session_date=frame.index[-1].isoformat())
+            # Keep usable reference levels even for rejected/extended setups.
+            source = self._research_quote_context(str(quote.get('symbol') or ''), {}, quote, clock)
+            if not source or not 0 < (day-frame.index[-1]).days <= 7:
+                result['reason'] = 'Fresh dated quote or recent completed reference unavailable'
+                return result
+            result['eligible'] = True
+            price = source['current_price']
+            rise = price/prior_close-1
+            prior_range = float(ranges.iloc[-20:-5].mean())
+            contraction = float(ranges.tail(5).mean()/prior_range) if prior_range > 0 else None
+            width = float((frame['High'].tail(5).max()-frame['Low'].tail(5).min())/prior_close)
+            ema = close.ewm(span=20, adjust=False).mean()
+            result.update(range_contraction_ratio=contraction, five_session_range_pct=100*width,
+                          change_from_prior_close_pct=100*rise,
+                          volume_basis='Completed sessions only; current partial volume is not a precursor')
+            near_level = .98*resistance20 <= price <= 1.002*resistance20
+            tight = contraction is not None and contraction <= .75 and width <= .06
+            trending = prior_close >= ema.iloc[-1] >= ema.iloc[-6]
+            liquid = float((close*frame['Volume']).tail(20).median()) >= 5_000_000
+            if not (near_level and -.01 <= rise <= .02 and tight and trending and liquid):
+                result['reason'] = 'No qualified pre-breakout contraction; levels remain available for rescoring'
+                return result
+            market = self.data_provider.get_daily_data('SPY', period='1y')
+            if market is None or market.empty:
+                result['reason'] = 'Completed market comparison unavailable'
+                return result
+            market = self._completed_reference(market, clock)
+            market_close = pd.to_numeric(market['Close'], errors='coerce')
+            if (len(market_close) < 200 or market.index[-1] != frame.index[-1]
+                    or not np.isfinite(market_close.to_numpy()).all() or not (market_close > 0).all()):
+                result['reason'] = 'Completed market comparison is incomplete or misaligned'
+                return result
+            matched = pd.concat([close.rename('stock'), market_close.rename('market')], axis=1).dropna()
+            if len(matched) < 21:
+                result['reason'] = 'Insufficient aligned completed relative-strength history'
+                return result
+            returns = matched.iloc[-1]/matched.iloc[-21]-1
+            market_ok = (market_close.iloc[-1] > market_close.tail(200).mean()
+                         and market_close.iloc[-1] >= market_close.iloc[-21])
+            outperforming = returns['stock'] > max(0, returns['market'])
+            result.update(completed_stock_return_pct=100*float(returns['stock']),
+                          completed_market_return_pct=100*float(returns['market']),
+                          relative_strength_sessions=20,
+                          market_reference_session_date=market.index[-1].isoformat(),
+                          market_uptrend=bool(market_ok), completed_outperformance=bool(outperforming))
+            result['setup_qualified'] = bool(market_ok and outperforming)
+            result['reason'] = ('Tight completed-session consolidation near resistance with completed-market support; not a price prediction'
+                                if result['setup_qualified'] else 'Completed market trend or relative strength does not confirm the setup')
+        except Exception:
+            # Optional setup discovery must never erase the six-leg analysis.
+            result['reason'] = 'Setup evidence is incomplete or invalid; no reinforcement'
+        return result
 
     # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
     # STRATEGY 1: Momentum
@@ -362,20 +553,7 @@ class TradingStrategy:
             if pd.isna(clock) or clock.tzinfo is None:
                 raise ValueError('Breakout analysis requires a timezone-aware clock')
             session_day = clock.tz_convert('America/New_York').date()
-            positions, labels = [], []
-            for index, value in enumerate(data.index):
-                if isinstance(value, (int, float, bool, np.integer, np.floating, np.bool_)):
-                    continue
-                try:
-                    stamp = pd.Timestamp(value)
-                    if pd.notna(stamp) and stamp.date() < session_day:
-                        positions.append(index)
-                        labels.append(stamp.date())
-                except (ValueError, TypeError, OverflowError):
-                    continue
-            reference = data.iloc[positions].copy()
-            reference.index = pd.Index(labels)
-            reference = reference[~reference.index.duplicated(keep='last')].sort_index()
+            reference = self._completed_reference(data, clock)
 
         if reference.empty or len(reference) < 20:
             return {'signal': 'HOLD', 'strength': 0, 'score': 0, 'reasons': ['Insufficient data']}
@@ -453,6 +631,10 @@ class TradingStrategy:
             return {'signal': 'HOLD', 'strength': 0, 'score': 0, 'reasons': ['Insufficient data']}
 
         latest = data.iloc[-1]
+        if quote.get('research_quote_override') and (quote.get('volume') is None or quote.get('change_percent') is None):
+            return {'signal': 'HOLD', 'strength': 0, 'score': 0,
+                    'data_status': 'unavailable',
+                    'reasons': ['Fresh same-session volume or prior close unavailable; volume evidence is neutral']}
         current_volume = quote.get('volume', latest['Volume'])
         avg_volume_20 = data['Volume'].tail(20).mean()
         volume_ratio = current_volume / avg_volume_20 if avg_volume_20 > 0 else 1
@@ -754,6 +936,18 @@ class TradingStrategy:
         if final_signal == 'SELL' and sell_count < 2:
             final_signal = 'HOLD'
 
+        base_score = weighted_score
+        reinforcement = 0.0
+        setup = breakout.get('momentum_watch') or {}
+        if (horizon == 'WEEK' and final_signal == 'BUY' and buy_count >= 2
+                and breakout.get('signal') == 'HOLD'
+                and getattr(getattr(self, 'config', None), 'SWING_MOMENTUM_PRECURSOR_ENABLED', False)
+                and setup.get('eligible') is True and setup.get('setup_qualified') is True):
+            # The evidence adds no seventh vote and cannot flip HOLD/SELL.
+            # An actual breakout already receives its existing breakout weight.
+            reinforcement = 4.0
+            weighted_score = min(1.0, weighted_score + reinforcement/100)
+
         if abs(weighted_score) > 0.12:
             self.logger.info(
                 f"Signal ({horizon}): {final_signal} (score: {weighted_score:.3f}, "
@@ -764,6 +958,10 @@ class TradingStrategy:
             'signal': final_signal,
             'score': weighted_score,
             'strength': min(abs(weighted_score) * 100, 100),
+            'base_score': base_score,
+            'base_strength': min(abs(base_score) * 100, 100),
+            'setup_reinforcement_points': reinforcement,
+            'score_version': 'six_leg_setup_v1',
             'individual_signals': signals,
             'buy_agreement': buy_count,
             'sell_agreement': sell_count,
@@ -799,7 +997,7 @@ class TradingStrategy:
         # Low volume / liquidity
         volume = quote.get('volume', 0)
         avg_volume = quote.get('avg_volume', 0)
-        if avg_volume and volume < avg_volume * 0.5:
+        if avg_volume and volume is not None and volume < avg_volume * 0.5:
             risk_score += 1
             risk_factors.append("Low volume — liquidity risk")
 
@@ -921,6 +1119,13 @@ class TradingStrategy:
         return {
             'action': signal,
             'confidence': signal_strength,
+            'score_components': {
+                'version': combined_signal.get('score_version', 'six_leg_v1'),
+                'base_strength': combined_signal.get('base_strength', signal_strength),
+                'setup_reinforcement_points': combined_signal.get('setup_reinforcement_points', 0.0),
+                'adjusted_strength': signal_strength,
+                'calibrated_probability': False,
+            },
             'position_size': recommended_size,
             'stop_loss': stop_loss_price,
             'take_profit': take_profit_price,

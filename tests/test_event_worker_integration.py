@@ -52,6 +52,8 @@ class EventWorkerIntegrationTests(unittest.TestCase):
         books = {'trading': {'positions': [{'symbol': 'TSLA'}, {'symbol': 'AMD'}]},
                  'dividend': {'positions': [{'symbol': 'O'}, {'symbol': 'MAIN'}]}}
         self.config.LIVE_DASHBOARD_SYMBOLS = ['SPY', 'QQQ'] + ['Z' + str(index) for index in range(60)]
+        self.config.SWING_MOMENTUM_WATCH_ENABLED = True
+        self.config.SWING_MOMENTUM_FOCUS_SYMBOLS = ('IBM', 'LNG', 'CRWD', 'PANW')
         with patch('live_dashboard.read_paper_books', return_value=books), \
                 patch.object(runner, 'Path', return_value=research), \
                 patch('data_provider.MarketDataProvider') as prices, \
@@ -59,6 +61,7 @@ class EventWorkerIntegrationTests(unittest.TestCase):
             held, watches, symbols = runner.event_watch_context(self.config)
         self.assertEqual(held, {'trading': ['TSLA', 'AMD'], 'dividend': ['O', 'MAIN']})
         self.assertEqual(symbols[:4], ['TSLA', 'AMD', 'O', 'MAIN'])
+        self.assertEqual(symbols[4:8], ['IBM', 'LNG', 'CRWD', 'PANW'])
         self.assertTrue(set(CANDIDATES).issubset(symbols))
         self.assertEqual(watches['trading'][:2], held['trading'])
         self.assertEqual(watches['dividend'][:2], held['dividend'])

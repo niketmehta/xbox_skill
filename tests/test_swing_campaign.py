@@ -57,6 +57,35 @@ class SwingCampaignTests(unittest.TestCase):
         self.assertAlmostEqual(result["unrealized_pnl"], -.6)
         self.assertAlmostEqual(result["realized_pnl"] + result["unrealized_pnl"], result["total_pnl"])
 
+    def test_breakout_fill_uses_the_post_research_close_before_the_setup_expires(self):
+        engine = self.engine()
+        new_research = NOW - timedelta(seconds=40)
+        crossed_at = NOW - timedelta(minutes=2)
+        fill_at = NOW - timedelta(seconds=15)
+        candidate = self.candidate(now=new_research, breakout_confirmed_at=crossed_at.isoformat(),
+                                   research_source='momentum_watch', research_run_id='fresh-batch',
+                                   research_generated_at=new_research.isoformat(), confidence=31, confidence_floor=30,
+                                   score_components={'base_strength': 27, 'setup_reinforcement_points': 4,
+                                                     'adjusted_strength': 31})
+        result = engine.process_scan([candidate], {'AAA': self.observation(now=fill_at)}, NOW)
+        self.assertEqual(len(result['new_entries']), 1)
+        self.assertEqual(result['new_entries'][0]['breakout_confirmed_at'], crossed_at.isoformat())
+        self.assertEqual(result['new_entries'][0]['entry_observed_at'], fill_at.isoformat())
+        self.assertEqual(result['new_entries'][0]['research_source'], 'momentum_watch')
+        self.assertEqual(result['new_entries'][0]['score_components']['base_strength'], 27)
+
+    def test_older_price_or_confirmation_cannot_fund_a_breakout(self):
+        engine = self.engine()
+        new_research = NOW - timedelta(minutes=3)
+        for crossing_age, price_age in ((120, 95), (181, 10)):
+            with self.subTest(crossing_age=crossing_age, price_age=price_age):
+                crossed_at = NOW - timedelta(seconds=crossing_age)
+                candidate = self.candidate(now=new_research, breakout_confirmed_at=crossed_at.isoformat())
+                fill_at = NOW - timedelta(seconds=price_age)
+                result = engine.process_scan([candidate], {'AAA': self.observation(now=fill_at)}, NOW)
+                self.assertEqual(result['new_entries'], [])
+                self.assertIn('breakout confirmation or entry price became stale', result['rejections'][0]['reason'])
+
     def test_reserve_cash_and_positions_are_transactional_under_concurrent_scans(self):
         options = dict(risk_per_trade_pct=.1, max_open_risk_pct=.99, sector_cap_pct=.99)
         first, second = self.engine(**options), self.engine(**options)
