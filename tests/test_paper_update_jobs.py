@@ -24,6 +24,7 @@ class DailyResearchJobsTests(unittest.TestCase):
         self.config = SimpleNamespace(**{key: getattr(Config, key) for key in dir(Config) if key.isupper()})
         self.config.SWING_CAMPAIGN_DB_PATH = str(Path(self.directory.name)/'funded.db')
         self.config.SWING_CAMPAIGN_ENABLED = True
+        self.config.SWING_CAMPAIGN_START_DATE = '2026-12-28'
         self.config.TOP_RECOMMENDATIONS_ENABLED = True
         self.config.PAPER_RESEARCH_UPDATES_ENABLED = True
         self.config.TOP_RECOMMENDATIONS_TIME = '05:35'
@@ -51,11 +52,32 @@ class DailyResearchJobsTests(unittest.TestCase):
         owner = self.claim()
         research = {'run_id': 'daily-proof', 'generated_at': NOW.isoformat(), 'recommendations': [],
                     'candidate_snapshot': [], 'candidate_count': 99, 'confidence_policy': {'minimum': 30}}
-        execution = {**self.book.status(NOW), 'research_run_id': 'daily-proof', 'paper_decisions': []}
+        candidate = {'symbol': 'IBM', 'generated_at': NOW.isoformat(), 'entry_price': 100,
+                     'stop_loss': 95, 'target_price': 112.5, 'sector': 'Technology', 'confidence': 35,
+                     'research_run_id': 'daily-proof', 'research_generated_at': NOW.isoformat(),
+                     'confidence_floor': 30}
+        state = self.book.process_scan([candidate], {'IBM': {'price': 100, 'observed_at': NOW.isoformat()}}, now=NOW)
+        fill, = state['new_entries']
+        execution = {**state, 'research_run_id': 'daily-proof', 'paper_decisions': [{**fill, 'action': 'BUY_RECORDED'}]}
         self.assertTrue(queue_research(research, execution, self.config, NOW)['queued'])
         finish_daily_research(owner, self.config, NOW)
         self.assertIsNone(self.claim(NOW+timedelta(minutes=10)))
         self.assertEqual(PaperUpdateOutbox(self.config).status()[0]['status'], 'PENDING')
+
+    def test_suppressed_no_action_run_completes_the_job(self):
+        owner = self.claim()
+        research = {'run_id': 'daily-wait', 'generated_at': NOW.isoformat(), 'recommendations': [],
+                    'candidate_snapshot': [], 'candidate_count': 99, 'confidence_policy': {'minimum': 30}}
+        execution = {**self.book.status(NOW), 'research_run_id': 'daily-wait', 'paper_decisions': [
+            {'symbol': 'IBM', 'action': 'WAIT', 'reason': 'No fresh entry'}]}
+
+        result = queue_research(research, execution, self.config, NOW)
+        finish_daily_research(owner, self.config, NOW)
+
+        self.assertFalse(result['queued'])
+        self.assertEqual(result['status'], 'SUPPRESSED')
+        self.assertIsNone(self.claim(NOW+timedelta(minutes=20)))
+        self.assertEqual(PaperUpdateOutbox(self.config).status()[0]['status'], 'SUPPRESSED')
 
     def test_research_outage_can_retry_after_backoff_even_if_health_notice_was_queued(self):
         owner = self.claim()

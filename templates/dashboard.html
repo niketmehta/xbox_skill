@@ -2498,6 +2498,8 @@ async function sendTopRecommendations() {
         if (d.error) {
             alert('Error: ' + d.error);
             status.textContent = 'Send failed';
+        } else if (d.delivery?.skipped) {
+            status.textContent = d.delivery.message;
         } else {
             alert('OpenClaw WhatsApp sent');
             status.textContent = 'WhatsApp sent';

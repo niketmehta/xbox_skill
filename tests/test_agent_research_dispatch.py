@@ -255,13 +255,26 @@ class AgentResearchDispatchTests(unittest.TestCase):
         scan.assert_not_called()
         self.assertEqual(result['error'], 'No usable analysis')
 
-    def test_send_top_uses_verified_unified_preview_once_without_old_buy_formatter(self):
+    def test_send_top_whatsapp_uses_a_verified_paper_buy_once(self):
         with patch('trading_agent.format_top_recommendations_message', side_effect=AssertionError('No old research BUY preview')):
             result = self.agent.send_top_recommendations_whatsapp()
-        self.agent.notifications.send_openclaw_whatsapp.assert_called_once_with(result['message_preview'], target=None)
-        self.assertEqual(result['delivery']['message'], result['message_preview'])
+        body = result['delivery']['message']
+        self.agent.notifications.send_openclaw_whatsapp.assert_called_once_with(body, target=None)
+        self.assertNotIn('WAIT:', body)
         self.assertIn('BUY RECORDED: ABC', result['delivery']['message'])
         self.assertEqual(self.trade_count(), 1)
+
+    def test_send_top_whatsapp_skips_wait_but_preserves_the_research_preview(self):
+        self.agent.data_provider.get_intraday_data.return_value = pd.DataFrame(
+            {'Close': [100, 100.1]}, index=pd.date_range(end=NOW-timedelta(minutes=1), periods=2, freq='min'))
+
+        result = self.agent.send_top_recommendations_whatsapp()
+
+        self.assertTrue(result['delivery']['skipped'])
+        self.assertFalse(result['delivery']['sent'])
+        self.assertIn('WAIT: ABC', result['message_preview'])
+        self.agent.notifications.send_openclaw_whatsapp.assert_not_called()
+        self.assertEqual(self.trade_count(), 0)
 
     def test_raw_stock_analysis_never_dispatches_a_funded_paper_entry(self):
         self.agent.trading_strategy.analyze_stock.return_value = {'symbol': 'ABC', 'recommendation': {'action': 'BUY'}}

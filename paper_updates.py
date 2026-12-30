@@ -85,6 +85,11 @@ class PaperUpdateOutbox:
                      "WHERE status='SENDING' AND lease_until<=?", (now.isoformat(),))
         conn.execute("UPDATE paper_research_outbox SET status='EXPIRED' WHERE status='UNCERTAIN' "
                      'AND (session_date<>? OR expires_at<=?)', (day, now.isoformat()))
+        # Earlier receipts can mix WAIT with fills. Each recorded fill has its
+        # own campaign signal, so retire these message bodies without editing
+        # already delivered or in-flight records.
+        conn.execute("UPDATE paper_research_outbox SET status='SUPPRESSED' "
+                     "WHERE kind='RESEARCH' AND status IN ('PENDING','UNCERTAIN')")
 
     def _enqueue(self, run_id, kind, generated, body, now):
         day, hour = now.astimezone(ET).date().isoformat(), now.astimezone(ET).strftime('%Y-%m-%dT%H')
@@ -99,22 +104,17 @@ class PaperUpdateOutbox:
             if existing:
                 return {'queued': False, 'reason': 'Research receipt already recorded', 'run_id': run_id,
                         'status': existing['status']}
-            if kind == 'RESEARCH':
-                newer = [row for row in conn.execute("SELECT run_id,research_at FROM paper_research_outbox "
-                         "WHERE kind='RESEARCH' AND session_date=? AND status IN ('PENDING','SENDING','DELIVERED','UNCERTAIN')", (day,))
-                         if _when(row['research_at']) > generated]
-                if newer:
-                    return {'queued': False, 'reason': 'A newer research receipt already exists', 'run_id': run_id}
-                conn.execute("UPDATE paper_research_outbox SET status='SUPERSEDED' "
-                             "WHERE kind='RESEARCH' AND session_date=? AND status IN ('PENDING','UNCERTAIN')", (day,))
+            state = 'SUPPRESSED' if body is None else 'PENDING'
             conn.execute('INSERT INTO paper_research_outbox '
                          '(run_id,kind,session_date,hour_slot,research_at,body,created_at,expires_at,status,next_attempt_at) '
-                         "VALUES(?,?,?,?,?,?,?,?,'PENDING',?)",
-                         (run_id, kind, day, hour, generated.isoformat(), body, now.isoformat(), expires.isoformat(), now.isoformat()))
-            if kind == 'RESEARCH':
-                conn.execute("UPDATE paper_research_daily_jobs SET status='QUEUED',run_id=?,updated_at=? "
-                             'WHERE session_date=?', (run_id, now.isoformat(), day))
-            return {'queued': True, 'run_id': run_id, 'status': 'PENDING'}
+                         'VALUES(?,?,?,?,?,?,?,?,?,?)',
+                         (run_id, kind, day, hour, generated.isoformat(), body or '', now.isoformat(),
+                          expires.isoformat(), state, now.isoformat()))
+            if kind == 'TRADE_RECEIPT':
+                job_status = 'QUEUED' if body is not None else state
+                conn.execute('UPDATE paper_research_daily_jobs SET status=?,run_id=?,updated_at=? '
+                             'WHERE session_date=?', (job_status, run_id, now.isoformat(), day))
+            return {'queued': body is not None, 'run_id': run_id, 'status': state}
 
     def deliver_pending(self, notifications=None, now=None, limit=1):
         explicit_now = now
@@ -134,6 +134,7 @@ class PaperUpdateOutbox:
                 if getattr(self.config, 'OPENCLAW_RETRY_AMBIGUOUS_SENDS', False):
                     statuses += " OR status='UNCERTAIN'"
                 row = conn.execute('SELECT * FROM paper_research_outbox WHERE ('+statuses+') '
+                                   "AND kind IN ('TRADE_RECEIPT','HEALTH') "
                                    'AND next_attempt_at<=? ORDER BY created_at DESC LIMIT 1', (now.isoformat(),)).fetchone()
                 if row is None:
                     break
@@ -259,35 +260,14 @@ def queue_research(research, execution, config=None, now=None):
             verified = _verified_execution(conn, research, execution, now)
         from portfolio_notifications import format_trading_decision_message
         from config import recommendation_confidence_floor
-        minimum = _number((research.get('confidence_policy') or {}).get('minimum'))
-        if minimum is None:
-            minimum = recommendation_confidence_floor(config)
-        visible = {row['symbol'] for row in verified['paper_decisions']
-                   if row.get('action') in {'BUY_RECORDED','HOLD'} and row.get('symbol')}
-        for key in ('recommendations','candidate_snapshot'):
-            for pick in research.get(key) or []:
-                if (isinstance(pick, dict) and pick.get('action') == 'BUY'
-                        and pick.get('actionable') is not False and pick.get('confidence_valid') is not False
-                        and _number(pick.get('confidence')) is not None and _number(pick.get('confidence')) >= minimum):
-                    visible.add(pick.get('symbol'))
-        presentation = {**research, **{key: [row for row in research.get(key) or []
-                                if isinstance(row, dict) and row.get('symbol') in visible]
-                                for key in ('recommendations','candidate_snapshot')}}
-        receipt = {**verified, 'paper_decisions': [row for row in verified['paper_decisions'] if row.get('symbol') in visible]}
-        body = format_trading_decision_message(receipt, research=presentation, execution=receipt, as_of=now.isoformat())
-        diagnostics = execution.get('scan_diagnostics') or {}
-        research_filter = diagnostics.get('research_filter') or {}
-        screened = research.get('candidate_count')
-        qualified = research_filter.get('eligible_buy_count', research_filter.get('selected_buy_count'))
-        if not isinstance(qualified, (int, float)):
-            qualified = sum(1 for pick in research.get('recommendations') or [] if isinstance(pick, dict) and pick.get('action') == 'BUY')
-        fills = sum(row.get('action') == 'BUY_RECORDED' for row in verified['paper_decisions'])
-        screened = research.get('universe_size', screened)
-        activity = 'Activity: '+(str(screened) if isinstance(screened, int) else 'Unknown')+' stocks screened | '+str(qualified)+' score-qualified | '+str(fills)+' paper buys recorded.'
-        body = body.replace('\n', '\n'+activity+'\n', 1)
-        body += ('\nOnly score-qualified ideas and verified holdings/fills are shown.'
-                 '\nResearch run: '+run_id+'\nDated paper receipt; retries do not execute another trade.')
-        return store._enqueue(run_id, 'RESEARCH', generated, body, now)
+        presentation = research
+        if _number((research.get('confidence_policy') or {}).get('minimum')) is None:
+            presentation = {**research, 'confidence_policy': {'minimum': recommendation_confidence_floor(config)}}
+        body = format_trading_decision_message(verified, research=presentation, execution=verified,
+                                               as_of=now.isoformat(), actions_only=True)
+        if body is not None:
+            body += ('\nResearch run: '+run_id+'\nDated paper receipt; retries do not execute another trade.')
+        return store._enqueue(run_id, 'TRADE_RECEIPT', generated, body, now)
     except (OSError, ValueError, TypeError, sqlite3.Error, KeyError):
         return {'queued': False, 'reason': 'Funded research receipt could not be verified or persisted', 'run_id': run_id}
 
@@ -347,8 +327,11 @@ def claim_daily_research(config=None, now=None, calendar=None):
     try:
         with store.connection() as conn:
             store._expire(conn, now)
-            completed = conn.execute("SELECT run_id FROM paper_research_outbox WHERE kind='RESEARCH' AND session_date=? "
-                                    "AND status IN ('PENDING','SENDING','UNCERTAIN','DELIVERED') LIMIT 1", (day.isoformat(),)).fetchone()
+            # A receipt row records completed research regardless of whether
+            # delivery was needed, acknowledged, or subsequently expired.
+            completed = conn.execute("SELECT run_id FROM paper_research_outbox "
+                                    "WHERE kind IN ('RESEARCH','TRADE_RECEIPT') AND session_date=? LIMIT 1",
+                                    (day.isoformat(),)).fetchone()
             if completed:
                 return None
             prior = conn.execute('SELECT * FROM paper_research_daily_jobs WHERE session_date=?', (day.isoformat(),)).fetchone()

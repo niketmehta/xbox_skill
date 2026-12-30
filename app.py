@@ -698,7 +698,7 @@ def send_top_recommendations_whatsapp():
             target=target,
         )
         result = convert_numpy_types(result)
-        if result.get('delivery', {}).get('sent'):
+        if result.get('delivery', {}).get('sent') or result.get('delivery', {}).get('skipped'):
             return jsonify(result)
         detail = trading_agent.notifications.get_last_error()
         return jsonify({

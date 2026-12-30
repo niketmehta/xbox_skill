@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 from config import Config
 from dividend_portfolio import CANDIDATES, DividendPortfolio
+from paper_updates import PaperUpdateOutbox
 from swing_campaign import SwingCampaign
 import daily_digest_runner as runner
 
@@ -27,6 +28,7 @@ class PortfolioNotificationDeliveryTests(unittest.TestCase):
         self.config.DIVIDEND_PORTFOLIO_DB_PATH = str(Path(self.temp.name) / 'income.db')
         self.config.SWING_CAMPAIGN_DB_PATH = str(Path(self.temp.name) / 'trading.db')
         self.config.OPENCLAW_ENABLED = True
+        self.config.PAPER_RESEARCH_UPDATES_ENABLED = True
         SwingCampaign(self.config.SWING_CAMPAIGN_DB_PATH, config=self.config, clock=lambda: NOW)
         self.config.DIVIDEND_PORTFOLIO_ENABLED = True
         self.config.CONFIRMED_HOLDINGS_DB_PATH = str(Path(self.temp.name) / 'confirmed.db')
@@ -110,7 +112,7 @@ class PortfolioNotificationDeliveryTests(unittest.TestCase):
         provider.assert_not_called()
         notifications.assert_not_called()
 
-    def test_daily_research_dispatches_same_batch_to_funded_paper_decision(self):
+    def test_daily_research_dispatches_funded_decision_without_messaging_for_wait(self):
         self.trading['positions'] = [{'symbol': 'HELD', 'quantity': 2, 'last_price': 100}]
         result = {'candidate_count': 2, 'recommendations': [], 'errors': [],
                   'generated_at': datetime.now(timezone.utc).isoformat(), 'run_id': 'daily-batch'}
@@ -129,18 +131,16 @@ class PortfolioNotificationDeliveryTests(unittest.TestCase):
             screener.return_value.get_smart_watchlist.return_value = ['NVDA', 'AAPL', 'TSLA']
             engine.return_value.get_top_recommendations.return_value = result
             monitor.return_value.scan.return_value = outcome
-            notifications.return_value.send_openclaw_whatsapp.return_value = True
             self.assertTrue(runner.send_trading_research_once())
         engine.return_value.get_top_recommendations.assert_called_once_with(
             symbols=['HELD', 'NVDA', 'AAPL', 'TSLA'], horizon='WEEK', limit=5, universe_size=4)
-        body = notifications.return_value.send_openclaw_whatsapp.call_args.args[0]
-        self.assertIn('GENERAL TRADING', body)
-        self.assertNotIn('DIVIDEND PAPER BUY', body)
+        notifications.assert_not_called()
         broker.assert_not_called()
         monitor.return_value.scan.assert_called_once_with(research_run_id='daily-batch', deliver=False)
         self.assertEqual(monitor.call_args.kwargs['agent'].recommendation_engine, engine.return_value)
-        self.assertIn('AUTOMATIC PAPER DECISIONS', body)
-        self.assertIn('WAIT', body)
+        receipt, = PaperUpdateOutbox(self.config).status()
+        self.assertEqual(receipt['run_id'], 'daily-batch')
+        self.assertEqual(receipt['status'], 'SUPPRESSED')
         allocate.assert_not_called()
 
     def test_research_preview_never_dispatches_or_sends(self):

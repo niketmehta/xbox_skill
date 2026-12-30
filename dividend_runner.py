@@ -425,6 +425,10 @@ class DividendPortfolioMonitor:
                                    'THEN 0 ELSE 1 END,created_at,event_key LIMIT 5').fetchall()
         selected, messages = [], []
         for key, body in pending:
+            if key.startswith(('week:', 'month:', 'quarter:')):
+                # Old queued summaries can contain watchlist decisions as well.
+                body = '\n'.join(line for line in body.splitlines()
+                                 if not line.startswith(('WAIT:', 'REJECTED:', 'ROTATION WAIT:')))
             if messages and sum(map(len, messages)) + len(body) + 2 * len(messages) > 2400:
                 break
             selected.append(key)

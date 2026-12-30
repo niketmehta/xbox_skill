@@ -179,7 +179,10 @@ class EventRiskTests(unittest.TestCase):
         self.assertFalse(check['eligible'])
         self.assertIn('rate direction is not inferred', check['reasons'][0])
         self.assertEqual(format_event_row(self.store.news[0], NOW)['paper_action'], 'PAUSE / REVIEW')
-        self.assertEqual(self.service.scan({}, {'trading': ['ABC', 'XYZ']})['queued'], 1)
+        result = self.service.scan({}, {'trading': ['ABC', 'XYZ']})
+        self.assertEqual((result['queued'], result['delivered']), (0, 0))
+        self.assertFalse(self.service.entry_check('XYZ', 'trading')['eligible'])
+        self.notifications.send_openclaw_whatsapp.assert_not_called()
         self.now = NOW+timedelta(minutes=81)
         self.assertTrue(self.service.entry_check('ABC', 'trading')['eligible'])
         self.store.news = [news(source='fed', symbols=[], verification='official', headline='Federal Reserve releases FOMC minutes')]
@@ -237,19 +240,26 @@ class EventRiskTests(unittest.TestCase):
         self.now = NOW+timedelta(hours=3)
         self.assertEqual(self.service.scan({'trading': ['ABC']})['delivered'], 0)
 
-    def test_held_sell_reviews_precede_wait_backlog_and_message_size_is_bounded(self):
+    def test_legacy_wait_backlog_is_skipped_and_sell_review_message_size_is_bounded(self):
         with closing(sqlite3.connect(self.path)) as conn, conn:
-            for key, body in [('old:WAIT', 'WAIT '+('x'*1495)),
-                              ('first:SELL REVIEW', 'SELL REVIEW FIRST '+('x'*1185)),
-                              ('second:SELL REVIEW', 'SELL REVIEW SECOND '+('x'*1185))]:
+            old = [(f'{index}:WAIT / EVENT REVIEW', 'WAIT / EVENT REVIEW: MARKET') for index in range(12)]
+            reviews = [('first:SELL REVIEW', 'SELL REVIEW FIRST '+('x'*1185)),
+                       ('second:SELL REVIEW', 'SELL REVIEW SECOND '+('x'*1185))]
+            for key, body in old+reviews:
                 conn.execute('INSERT INTO event_risk_outbox(event_key,body,created_at,expires_at) VALUES(?,?,?,?)',
                              (key, body, (NOW-timedelta(minutes=1)).isoformat(), (NOW+timedelta(hours=1)).isoformat()))
         self.assertEqual(self.service._deliver(NOW), 1)
         message = self.notifications.send_openclaw_whatsapp.call_args.args[0]
         self.assertTrue(message.startswith('SELL REVIEW'))
         self.assertLessEqual(len(message), 2400)
+        result = self.service.scan({})
+        self.assertEqual((result['delivered'], result['pending']), (1, 0))
+        self.assertEqual(self.service._deliver(NOW), 0)
+        self.assertTrue(all('WAIT' not in call.args[0] for call in self.notifications.send_openclaw_whatsapp.call_args_list))
         with closing(sqlite3.connect(self.path)) as conn:
-            self.assertIsNone(conn.execute("SELECT delivered_at FROM event_risk_outbox WHERE event_key='old:WAIT'").fetchone()[0])
+            untouched = conn.execute("SELECT COUNT(*) FROM event_risk_outbox WHERE event_key LIKE '%:WAIT / EVENT REVIEW' "
+                                     'AND attempts=0 AND delivered_at IS NULL').fetchone()[0]
+            self.assertEqual(untouched, len(old))
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM event_risk_outbox WHERE lease_owner IS NOT NULL').fetchone()[0], 0)
 
     def test_update_only_issuer_item_is_information_without_a_new_trading_pause(self):
@@ -261,32 +271,38 @@ class EventRiskTests(unittest.TestCase):
         self.assertFalse(shown['entry_blocked'])
         self.assertIn('publication time is unconfirmed', shown['risk_reason'])
 
-    def test_watchlist_articles_do_not_spam_but_upcoming_calendar_can_send_wait(self):
+    def test_watchlist_articles_and_calendar_pauses_are_recorded_without_messages(self):
         self.store.news = [news()]
         self.assertEqual(self.service.scan({}, ['ABC'])['queued'], 0)
         self.store.schedule = [calendar()]
-        self.assertEqual(self.service.scan({}, ['ABC'])['queued'], 1)
-        body = self.notifications.send_openclaw_whatsapp.call_args.args[0]
-        self.assertIn('WAIT / EVENT REVIEW', body)
-        self.assertNotIn('SELL REVIEW', body)
+        result = self.service.scan({}, ['ABC'])
+        self.assertEqual((result['queued'], result['delivered'], result['pending']), (0, 0, 0))
+        self.notifications.send_openclaw_whatsapp.assert_not_called()
+        with closing(sqlite3.connect(self.path)) as conn:
+            eligible, evidence = conn.execute('SELECT eligible,evidence_json FROM event_risk_evaluations '
+                                              'ORDER BY id DESC LIMIT 1').fetchone()
+        self.assertEqual(eligible, 0)
+        self.assertIn('news-1', evidence)
+        self.assertIn('calendar-1', evidence)
 
-    def test_global_macro_is_batched_once_per_book_across_fifty_watch_symbols(self):
+    def test_global_macro_pauses_both_books_without_queued_messages(self):
         self.store.schedule = [calendar()]
         watches = {'trading': ['STK'+str(index) for index in range(50)], 'dividend': ['O', 'ADC']}
         result = self.service.scan({}, watches)
-        self.assertEqual((result['queued'], result['delivered']), (2, 2))
-        self.assertEqual(self.notifications.send_openclaw_whatsapp.call_count, 1)
-        body = self.notifications.send_openclaw_whatsapp.call_args.args[0]
-        self.assertEqual(body.count('WAIT / EVENT REVIEW: MARKET'), 2)
-        self.assertNotIn('STK49', body)
+        self.assertEqual(len(result['coverage']), 52)
+        self.assertEqual((result['queued'], result['delivered']), (0, 0))
+        self.notifications.send_openclaw_whatsapp.assert_not_called()
+        with closing(sqlite3.connect(self.path)) as conn:
+            blocked = dict(conn.execute('SELECT book,COUNT(*) FROM event_risk_evaluations WHERE eligible=0 GROUP BY book'))
+        self.assertEqual(blocked, {'trading': 50, 'dividend': 2})
 
-    def test_earnings_watch_is_only_labeled_for_its_own_book(self):
+    def test_earnings_pause_applies_only_to_the_named_stock_and_stays_internal(self):
         self.store.schedule = [calendar(event_type='earnings', source='earnings', symbols=['ABC'])]
         result = self.service.scan({}, {'trading': ['ABC'], 'dividend': ['O']})
-        self.assertEqual(result['queued'], 1)
-        body = self.notifications.send_openclaw_whatsapp.call_args.args[0]
-        self.assertIn('GENERAL TRADING | PAPER', body)
-        self.assertNotIn('DIVIDEND INCOME', body)
+        self.assertEqual(result['queued'], 0)
+        self.notifications.send_openclaw_whatsapp.assert_not_called()
+        self.assertFalse(self.service.entry_check('ABC', 'trading')['eligible'])
+        self.assertTrue(self.service.entry_check('O', 'dividend')['eligible'])
 
     def test_decision_evidence_is_recorded_for_later_comparison_not_claimed_as_return(self):
         self.store.news = [news()]
@@ -326,7 +342,7 @@ class EventRiskTests(unittest.TestCase):
             scan = service.scan({'trading': ['ABC']}, deliver=False)
         self.assertFalse(result['eligible'])
         self.assertEqual(len(result['events']), 2)
-        self.assertEqual(scan['queued'], 2)
+        self.assertEqual((scan['queued'], scan['pending']), (1, 1))
 
     def test_source_failures_warn_and_only_required_calendar_policy_blocks(self):
         self.store.events = Mock(side_effect=RuntimeError('offline'))

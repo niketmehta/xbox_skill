@@ -454,10 +454,11 @@ class TradingAgent:
             limit=5,
             universe_size=self.config.TOP_RECOMMENDATIONS_UNIVERSE_SIZE,
         )
-        if not result.get('delivery', {}).get('sent'):
+        delivery = result.get('delivery') or {}
+        if not (delivery.get('sent') or delivery.get('skipped')):
             self.logger.warning(
                 "Scheduled trading council digest was not delivered: %s",
-                result.get("delivery", {}).get("error"),
+                delivery.get("error"),
             )
 
     def _capture_scheduled_open_simulation(self):
@@ -841,8 +842,17 @@ class TradingAgent:
             limit=limit,
             universe_size=universe_size,
         )
-        body = (result['message_preview'] if 'paper_execution' in result
-                else format_top_recommendations_message(result))
+        if 'paper_execution' in result:
+            from portfolio_notifications import format_trading_decision_message
+
+            body = format_trading_decision_message(result.get('paper_state'), research=result,
+                                                  execution=result['paper_execution'], actions_only=True)
+            if body is None:
+                result['delivery'] = {'channel': 'openclaw_whatsapp', 'sent': False, 'skipped': True,
+                                      'message': 'No new paper trade to send.'}
+                return result
+        else:
+            body = format_top_recommendations_message(result)
         sent = self.notifications.send_openclaw_whatsapp(body, target=target)
         result['delivery'] = {
             'channel': 'openclaw_whatsapp',

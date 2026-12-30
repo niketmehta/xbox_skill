@@ -247,6 +247,28 @@ class DividendRunnerTests(unittest.TestCase):
         self.assertIn('Cash credited for 2026-12 declared pay dates: $0.00', body)
         self.assertIn('Since-inception portfolio snapshot follows:', body)
 
+    def test_queued_dividend_summary_excludes_watchlist_decisions_at_delivery(self):
+        self.config.OPENCLAW_ENABLED = True
+        self.monitor._queue('week:2026-12-21', '\n'.join([
+            'WEEKLY DIVIDEND PAPER UPDATE', 'Holdings: 1 | Equity $25,000.00',
+            'WAIT: ADC | Valuation review is missing', 'REJECTED: MAIN | Coverage review failed',
+            'WAIT: New dividend buys need passing financial reviews: ADC, MAIN',
+            'ROTATION WAIT: Both linked dividend paper fills could not be verified.',
+            'HOLD: PG | 10 shares recorded', 'BUY RECORDED: O | 10 shares @ $50.00 | trade #1',
+        ]), self.now)
+        self.monitor._queue('financial-exit-review:PG:1', 'SELL REVIEW: PG | DIVIDEND PAPER HOLDING', self.now)
+        self.monitor._deliver(self.now)
+
+        self.notifications.send_openclaw_whatsapp.assert_called_once()
+        body = self.notifications.send_openclaw_whatsapp.call_args.args[0]
+        self.assertNotIn('WAIT:', body)
+        self.assertNotIn('REJECTED:', body)
+        self.assertIn('Holdings: 1 | Equity $25,000.00', body)
+        self.assertIn('HOLD: PG', body)
+        self.assertIn('BUY RECORDED: O', body)
+        self.assertIn('SELL REVIEW: PG', body)
+        self.assertTrue(all(delivered is not None for _, _, delivered in self.outbox()))
+
     def test_late_dividend_cash_is_in_the_month_actually_credited(self):
         self.monitor.scan(deliver=False)
         self.portfolio.record_dividend(

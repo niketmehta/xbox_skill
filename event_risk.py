@@ -20,6 +20,7 @@ import pytz
 UTC = timezone.utc
 ET = pytz.timezone('America/New_York')
 BOOKS = {'trading': 'GENERAL TRADING', 'dividend': 'DIVIDEND INCOME'}
+SELL_REVIEW = 'SELL REVIEW'
 SYMBOL = re.compile(r'^[A-Z0-9][A-Z0-9.\-]{0,9}$')
 AMBIGUOUS = re.compile(r'\b(no|not|denies?|denied|avoids?|could|may|might|rumou?rs?|speculation|fears?|expected|analysts?)\b', re.I)
 ADVERSE = re.compile(
@@ -298,18 +299,15 @@ class EventRiskService:
                              (now.isoformat(), symbol, book, int(result['eligible']), json.dumps(result, sort_keys=True)))
         return result
 
-    def _queue(self, book, symbol, event, now, held):
-        action = 'SELL REVIEW' if held and event['kind'] == 'adverse_news' else 'WAIT / EVENT REVIEW'
-        scope = 'MARKET' if event.get('scope') == 'market' else symbol
-        key = ':'.join((book, scope, event['id'], action))
-        body = '\n'.join((BOOKS[book] + ' | PAPER', action + ': ' + scope,
+    def _queue_sell_review(self, book, symbol, event, now):
+        key = ':'.join((book, symbol, event['id'], SELL_REVIEW))
+        body = '\n'.join((BOOKS[book] + ' | PAPER', SELL_REVIEW + ': ' + symbol,
                           event['reason'], _text(event['headline'], 220),
                           'Published: ' + str(event.get('published_at') or 'not supplied')
                           + ' | Event: ' + str(event.get('event_at') or 'not separately established'),
                           'Source: ' + event['source'] + ' | ' + event['source_url'],
                           'New entries paused until ' + event['blocked_until'] + '.',
                           event.get('window_basis', ''),
-                          'Applies to this paper portfolio\'s new entries.' if scope == 'MARKET' else '',
                           'Review only; no simulated exit recorded. No reply or brokerage order.'))
         with self._connection() as conn, conn:
             changed = conn.execute('INSERT OR IGNORE INTO event_risk_outbox(event_key,body,created_at,expires_at) VALUES(?,?,?,?)',
@@ -323,10 +321,11 @@ class EventRiskService:
         owner, delivered = uuid4().hex, 0
         with self._connection() as conn, conn:
             conn.execute('BEGIN IMMEDIATE')
+            # Existing watch-only events stay in the audit store and are skipped before the batch limit.
             rows = conn.execute('SELECT event_key,body FROM event_risk_outbox WHERE delivered_at IS NULL '
-                                'AND expires_at>? AND (lease_until IS NULL OR lease_until<=?) '
-                                "ORDER BY CASE WHEN event_key LIKE '%:SELL REVIEW' THEN 0 ELSE 1 END,created_at LIMIT 10",
-                                (now.isoformat(), now.isoformat())).fetchall()
+                                'AND expires_at>? AND (lease_until IS NULL OR lease_until<=?) AND event_key LIKE ? '
+                                'ORDER BY created_at LIMIT 10',
+                                (now.isoformat(), now.isoformat(), '%:'+SELL_REVIEW)).fetchall()
             selected, length = [], 0
             for row in rows:
                 extra = len(row[1]) + (2 if selected else 0)
@@ -369,17 +368,16 @@ class EventRiskService:
                     check = self.entry_check(symbol, book, now)
                     result['coverage'][book + ':' + symbol] = check['coverage']
                     for event in check['events']:
-                        # No article-by-article watchlist broadcasts. Calendar windows
-                        # matter for watched entries; adverse news alerts only holdings.
-                        if symbol in held or event['kind'] != 'adverse_news':
-                            result['queued'] += self._queue(book, symbol, event, now, symbol in held)
+                        if symbol in held and event['kind'] == 'adverse_news':
+                            result['queued'] += self._queue_sell_review(book, symbol, event, now)
                 except Exception as error:
                     result['errors'].append(book + ':' + symbol + ': ' + type(error).__name__)
         if deliver:
             result['delivered'] = self._deliver(now)
         with self._connection() as conn:
-            result['pending'] = conn.execute('SELECT COUNT(*) FROM event_risk_outbox WHERE delivered_at IS NULL AND expires_at>?',
-                                             (now.isoformat(),)).fetchone()[0]
+            result['pending'] = conn.execute(
+                'SELECT COUNT(*) FROM event_risk_outbox WHERE delivered_at IS NULL AND expires_at>? AND event_key LIKE ?',
+                (now.isoformat(), '%:'+SELL_REVIEW)).fetchone()[0]
         return result
 
 

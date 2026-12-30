@@ -165,7 +165,7 @@ def _execution_reason(execution):
     return 'No recorded paper entry decision was returned for this check.'
 
 
-def _trading_rotation_lines(execution):
+def _trading_rotation_lines(execution, actions_only=False):
     """Describe a switch only when both sides match this scan's fill proofs."""
     rotations = execution.get('rotations')
     if not isinstance(rotations, (list, tuple)):
@@ -193,7 +193,8 @@ def _trading_rotation_lines(execution):
                 or any(_number(row.get(key)) is None or _number(row.get(key)) <= 0
                        for row, key in ((sold, 'quantity'), (sold, 'fill_price'),
                                         (bought, 'quantity'), (bought, 'entry_price')))):
-            lines.append('ROTATION WAIT: Both linked paper fills could not be verified in this scan.')
+            if not actions_only:
+                lines.append('ROTATION WAIT: Both linked paper fills could not be verified in this scan.')
             continue
         lines.extend(['PAPER ROTATION RECORDED: '+old+' -> '+new,
                       f"SELL {old}: {_number(sold['quantity']):g} shares @ {_money(sold['fill_price'])} | trade {sell_id}",
@@ -212,12 +213,13 @@ def _trading_rotation_lines(execution):
 
 
 def format_trading_decision_message(trading_status, research=None, execution=None,
-                                    research_error=False, as_of=None):
+                                    research_error=False, as_of=None, actions_only=False):
     """Render one research batch's automatic paper execution receipt.
 
     The monitor supplies ledger-verified decisions. A score or research BUY
     cannot establish a fill. Supplied new_entries are checked for agreement;
-    HOLD is checked against the post-scan holdings. This formatter never trades.
+    HOLD is checked against the post-scan holdings. For WhatsApp, actions_only
+    returns no message unless the batch verifies a purchase or linked rotation.
     """
     lines = ['GENERAL TRADING | AUTOMATIC PAPER DECISIONS']
     status_valid = isinstance(trading_status, dict) and not trading_status.get('error')
@@ -248,11 +250,13 @@ def format_trading_decision_message(trading_status, research=None, execution=Non
     run_id = research.get('run_id') if isinstance(research, dict) else None
     if (not isinstance(execution, dict) or not isinstance(run_id, str) or not run_id
             or execution.get('research_run_id') != run_id):
+        if actions_only:
+            return None
         lines.append('WAIT: Research batch and paper execution could not be matched; this receipt verifies no new fill.')
         return '\n'.join(lines+footer)
     if research_error:
         lines.append('Research coverage is incomplete; only verified ledger outcomes are reported.')
-    rotation_lines = _trading_rotation_lines(execution)
+    rotation_lines = _trading_rotation_lines(execution, actions_only=actions_only)
     if rotation_lines:
         lines.extend(['', *rotation_lines])
     picks = {}
@@ -295,6 +299,8 @@ def format_trading_decision_message(trading_status, research=None, execution=Non
                 quantity = held_quantity
         elif action not in {'WAIT', 'REJECTED'}:
             action, reason = 'WAIT', 'No recorded paper fill or supported holding decision was supplied.'
+        if actions_only and action != 'BUY_RECORDED':
+            continue
         pick = picks.get(symbol) or {}
         strength = _number(row.get('confidence', pick.get('confidence')))
         strength = strength if strength is not None and 0 <= strength <= 100 else None
@@ -323,16 +329,19 @@ def format_trading_decision_message(trading_status, research=None, execution=Non
             block = ['WAIT: '+symbol+' | '+('Entry rejected: ' if action == 'REJECTED' else '')
                      +(reason or _execution_reason(execution)), score_line]
         rows.append((action, block))
-    # A missing symbol decision must never fall back to the research BUY label.
-    for symbol in picks:
-        if symbol not in seen and _SYMBOL.fullmatch(symbol):
-            rows.append(('WAIT', ['WAIT: '+symbol+' | '+_execution_reason(execution)]))
-            seen.add(symbol)
-    counts = {action: sum(row[0] == action for row in rows) for action in ('BUY_RECORDED', 'HOLD')}
-    lines.append(f"This check: {counts['BUY_RECORDED']} buys recorded | {counts['HOLD']} holds | "
-                 f"{len(rows)-sum(counts.values())} waiting.")
-    if not rows:
-        lines.append('WAIT: '+_execution_reason(execution))
+    if actions_only:
+        if not rows and not rotation_lines:
+            return None
+    else:
+        # A missing symbol decision must never fall back to the research BUY label.
+        for symbol in picks:
+            if symbol not in seen and _SYMBOL.fullmatch(symbol):
+                rows.append(('WAIT', ['WAIT: '+symbol+' | '+_execution_reason(execution)]))
+        counts = {action: sum(row[0] == action for row in rows) for action in ('BUY_RECORDED', 'HOLD')}
+        lines.append(f"This check: {counts['BUY_RECORDED']} buys recorded | {counts['HOLD']} holds | "
+                     f"{len(rows)-sum(counts.values())} waiting.")
+        if not rows:
+            lines.append('WAIT: '+_execution_reason(execution))
     rows.sort(key=lambda row: {'BUY_RECORDED': 0, 'HOLD': 1}.get(row[0], 2))
     rendered = 0
     for _, block in rows[:10]:

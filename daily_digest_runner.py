@@ -100,6 +100,9 @@ def send_digest_once() -> bool:
         limit=5,
         universe_size=config.TOP_RECOMMENDATIONS_UNIVERSE_SIZE,
     )
+    if result.get("delivery", {}).get("skipped"):
+        logger.info("Digest completed without a paper trade to report")
+        return True
     sent = bool(result.get("delivery", {}).get("sent"))
     symbols = [pick.get("symbol") for pick in result.get("recommendations", [])]
     logger.info("Digest sent=%s symbols=%s", sent, symbols)
@@ -164,19 +167,19 @@ def send_trading_research_once(dry_run=False):
         if ledger_path.is_file():
             status = campaign_status(config=config)
     status = enrich_trading_status(status, config=config)
-    body = format_trading_research_message(status, research=research,
-                                          research_error=research_error,
-                                          as_of=datetime.now(timezone.utc), execution=execution)
     if dry_run:
+        body = format_trading_research_message(status, research=research,
+                                              research_error=research_error,
+                                              as_of=datetime.now(timezone.utc), execution=execution)
         print(body)
         return True
     from paper_updates import queue_research, queue_health, deliver_pending_updates
-    if research and execution.get('research_run_id') == research.get('run_id'):
+    if not research_error and research and execution.get('research_run_id') == research.get('run_id'):
         queued = queue_research(research, {**execution, **status}, config=config)
     else:
         queued = queue_health('Current stock research is unavailable. The research worker will retry; '
                               'no new paper purchase is claimed.', config=config)
-    if not queued.get('queued') and queued.get('status') == 'DELIVERED':
+    if not queued.get('queued') and queued.get('status') in {'DELIVERED', 'SUPPRESSED'}:
         return True
     if not queued.get('queued') and not queued.get('status'):
         logger.error('General trading update was not queued: %s', queued.get('reason'))
