@@ -164,6 +164,7 @@ class Config:
 
     # Separate dividend-only paper ledger; enable its worker explicitly after review.
     DIVIDEND_PORTFOLIO_ENABLED = os.getenv('DIVIDEND_PORTFOLIO_ENABLED', 'false').lower() == 'true'
+    DIVIDEND_ALLOCATION_PROFILE = os.getenv('DIVIDEND_ALLOCATION_PROFILE', 'stocks').strip().lower()
     DIVIDEND_PORTFOLIO_START_DATE = os.getenv('DIVIDEND_PORTFOLIO_START_DATE', '2026-12-21')
     DIVIDEND_PORTFOLIO_AUTO_ALLOCATE = os.getenv('DIVIDEND_PORTFOLIO_AUTO_ALLOCATE', 'true').lower() == 'true'
     DIVIDEND_PORTFOLIO_SCAN_SECONDS = int(os.getenv('DIVIDEND_PORTFOLIO_SCAN_SECONDS', '300'))

@@ -149,10 +149,18 @@ def format_dividend_plan_message(status, start_date='2026-12-21', test=False):
             lines.append('Monthly payers: ' + ', '.join(monthly) + '; other candidates pay quarterly.')
     stock_limit = _number(limits.get('max_position_pct'))
     sector_limit = _number(limits.get('max_sector_pct'))
+    if status.get('allocation_profile') == 'etf_60_40':
+        allocations = (f"{item['symbol']} {_percent(item.get('weight_pct'))} ({_money(item.get('budget'))})"
+                       for item in plan)
+        allocation_line = 'Dividend ETF targets: ' + ' | '.join(allocations)
+        review_line = 'Review weights, fund expenses and distributions quarterly.'
+    else:
+        allocation_line = (f"Entry caps: {_percent(None if stock_limit is None else stock_limit * 100)} per stock; "
+                           f"{_percent(None if sector_limit is None else sector_limit * 100)} per sector.")
+        review_line = 'Hold for months/years; review quarterly or when payout coverage deteriorates.'
     lines.extend([
-        f"Entry caps: {_percent(None if stock_limit is None else stock_limit * 100)} per stock; "
-        f"{_percent(None if sector_limit is None else sector_limit * 100)} per sector.",
-        'Hold for months/years; review quarterly or when payout coverage deteriorates.',
+        allocation_line,
+        review_line,
         'Cash requires ex-date eligibility and the payment date. Supplemental cash and return of capital stay separate.',
         'Dividend capture is not free profit: the share price can adjust for the payout.',
         'Preview only; no simulated trades recorded by this message.' if test else

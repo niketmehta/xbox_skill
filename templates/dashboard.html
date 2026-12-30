@@ -457,11 +457,15 @@
         <div style="overflow-x:auto;">
             <table><thead><tr><th>Annual yield scenario</th><th>Monthly average on {{ paper_capital.dividend }}</th><th>Capital for {{ paper_capital.monthly_goal }}/month</th></tr></thead>
                 <tbody id="dividend-scenarios"></tbody></table>
-            <table id="dividend-candidates-table"><thead><tr><th>Dividend candidate</th><th>Sector</th><th>Target weight</th><th>Budget including costs</th><th>Quality check</th><th>New paper entry</th><th>Why / what is missing</th></tr></thead>
+            <table id="dividend-candidates-table"><thead><tr><th>{% if dividend_fund_profile %}Dividend fund{% else %}Dividend candidate{% endif %}</th><th>{% if dividend_fund_profile %}Asset type{% else %}Sector{% endif %}</th><th>Target weight</th><th>Budget including costs</th><th>{% if dividend_fund_profile %}Fund review{% else %}Quality check{% endif %}</th><th>New paper entry</th><th>Why / what is missing</th></tr></thead>
                 <tbody id="dividend-candidate-rows"></tbody></table>
         </div>
-        <p class="metric-label">Target weights: 10% per stock, subject to current quality and risk checks. Missing payout-coverage, debt or dividend-review evidence keeps new entries in cash. Eligible allocations become automatic PAPER purchases only when fresh session prices and all entry checks qualify. No reply or broker confirmation is needed. SELL REVIEW alerts call for review; they do not record a sale.</p>
-        <p id="dividend-safety-status" class="metric-label" aria-live="polite">Loading dividend quality checks...</p>
+        {% if dividend_fund_profile %}
+        <p class="metric-label">The paper portfolio targets 60% SCHD and 40% DGRO. The monitor buys when fund reviews and fresh session prices pass its checks. Cash payouts appear after their scheduled payment dates. Sell reviews appear separately from recorded paper sales.</p>
+        {% else %}
+        <p class="metric-label">Each stock has a 10% target weight. Eligible allocations become automatic PAPER purchases when fresh session prices and all entry checks qualify. Missing payout-coverage, debt or dividend-review evidence keeps allocations in cash. Sell reviews appear separately from recorded paper sales.</p>
+        {% endif %}
+        <p id="dividend-safety-status" class="metric-label" aria-live="polite">Loading dividend checks...</p>
         <div style="overflow-x:auto;">
             <table><thead><tr><th>Declared dividend</th><th>Ex-date</th><th>Pay date</th><th>Per share</th><th>Eligible shares</th><th>Cash if eligible</th><th>Status</th></tr></thead>
                 <tbody id="dividend-calendar"></tbody></table>
@@ -1431,7 +1435,7 @@ async function refreshPaperProposals(force = false) {
     }
 }
 
-const dividendCandidateView = {plan: [], checks: {}, universe: [], holdings: [], checksUnavailable: false,
+const dividendCandidateView = {plan: [], checks: {}, universe: [], holdings: [], decisions: {}, checksUnavailable: false,
     requested: 0, applied: 0, portfolioRequested: 0, portfolioApplied: 0};
 
 function renderDividendCandidates() {
@@ -1448,11 +1452,14 @@ function renderDividendCandidates() {
     for (const item of dividendCandidateView.holdings) if (item && typeof item === 'object') add(item.symbol, {held: item});
     for (const [symbol, item] of [...candidates].sort(([a], [b]) => a.localeCompare(b))) {
         const check = item.check || {};
-        const reasons = Array.isArray(check.reasons) ? check.reasons.map(reason => typeof reason === 'string' ? reason : JSON.stringify(reason)) : [];
+        const decision = dividendCandidateView.decisions[symbol];
+        const reasons = [...new Set([check.reasons, decision?.reasons].flatMap(values => Array.isArray(values) ?
+            values.map(reason => typeof reason === 'string' ? reason : JSON.stringify(reason)) : []))];
         const weight = paperNumber(item.weight_pct), budget = paperNumber(item.budget);
         const replacement = item.allocation_role === 'replacement';
         let entry = check.eligible === true ? 'Eligible for entry checks' : 'Wait / review required';
         if (item.held) entry = 'HOLD · ' + String(item.held.quantity ?? 'Unknown') + ' paper shares';
+        else if (decision?.action === 'WAIT' || decision?.action === 'REJECTED') entry = 'Wait / review required';
         else if (replacement && check.eligible === true) entry = 'Eligible for replacement checks';
         if (dividendCandidateView.checksUnavailable) entry += ' · quality update unavailable';
         paperTableRow(rows, [symbol, item.sector || 'Not provided',
@@ -1461,7 +1468,7 @@ function renderDividendCandidates() {
             (check.status || 'UNKNOWN') + (dividendCandidateView.checksUnavailable ? ' (last saved)' : ''),
             entry, reasons.join('; ') || 'Current reviewed evidence is required before a new paper entry.']);
     }
-    if (!candidates.size) paperTableRow(rows, ['All candidates', 'Not provided', 'Unknown', 'Unknown', 'UNKNOWN', 'Wait in cash', 'No current candidate data available.']);
+    if (!candidates.size) paperTableRow(rows, ['All candidates', 'Not provided', 'Unknown', 'Unknown', 'UNKNOWN', 'Wait in cash', 'Candidate data is unavailable.']);
 }
 
 async function refreshDividendSafety() {
@@ -1473,8 +1480,11 @@ async function refreshDividendSafety() {
         if (revision < dividendCandidateView.applied) return;
         dividendCandidateView.applied = revision;
         dividendCandidateView.checks = data.checks;
+        dividendCandidateView.decisions = Object.fromEntries((data.paper_decisions || []).map(decision => [decision.symbol, decision]));
         dividendCandidateView.checksUnavailable = false;
-        status.textContent = 'One candidate list combines allocation and quality checks. Replacement-only names do not add to the initial allocation. Quality checked ' + new Date().toLocaleTimeString() + '.';
+        status.textContent = data.allocation_profile === 'etf_60_40'
+            ? 'Fund reviews and entry decisions from the paper monitor.'
+            : 'Replacement candidates use the proceeds of an existing position. Quality checked ' + new Date().toLocaleTimeString() + '.';
         renderDividendCandidates();
     } catch (error) {
         if (revision < dividendCandidateView.applied) return;
@@ -1614,6 +1624,7 @@ async function refreshDividendPortfolio() {
         metrics.replaceChildren();
         for (const [label, value] of [
             ['Cash', data.cash], ['Equity including receivables', data.equity],
+            ...(data.allocation_profile === 'etf_60_40' ? [['Total paper gain including distributions', data.total_pnl]] : []),
             ['Cash distributions received', data.cash_distributions_received],
             ['Classified dividend income', data.classified_dividend_income],
             ['Declared receivables', data.dividend_receivable],
@@ -1634,6 +1645,7 @@ async function refreshDividendPortfolio() {
         if (qualityRevision >= dividendCandidateView.applied && data.safety_checks && typeof data.safety_checks === 'object' && !Array.isArray(data.safety_checks)) {
             dividendCandidateView.applied = qualityRevision;
             dividendCandidateView.checks = data.safety_checks;
+            dividendCandidateView.decisions = Object.fromEntries((data.paper_decisions || []).map(decision => [decision.symbol, decision]));
             dividendCandidateView.checksUnavailable = false;
         }
         renderDividendCandidates();

@@ -12,8 +12,7 @@ import pytz
 
 from config import Config
 from dividend_notifications import format_dividend_plan_message
-from dividend_portfolio import (CANDIDATES as INITIAL_CANDIDATES,
-                                REVIEWED_CANDIDATES as CANDIDATES, DividendPortfolio)
+from dividend_portfolio import DividendPortfolio
 from dividend_safety import DividendSafetyStore
 from trade_proposals import PaperProposalStore, format_buy_proposal
 
@@ -37,7 +36,11 @@ class DividendPortfolioMonitor:
             config=self.config, clock=self.clock)
         self.provider, self.calendar, self.notifications = provider, calendar, notifications
         self.logger = logging.getLogger(__name__)
-        self.safety = DividendSafetyStore(self.portfolio.db_path, config=self.config)
+        self.fund_profile = self.portfolio.is_fund_profile
+        self.candidates = self.portfolio.reviewed_candidates
+        self.weights = self.portfolio.target_weights
+        self.safety = None if self.fund_profile else DividendSafetyStore(self.portfolio.db_path, config=self.config)
+        self.fund_checks = {}
         self.event_risk = None
         with self._connection() as conn:
             conn.executescript('''
@@ -80,24 +83,27 @@ class DividendPortfolioMonitor:
                       'scheduled' if now.astimezone(EASTERN).date().isoformat() < start else 'active',
                       enabled=enabled, automatic_purchases=enabled and not proposal_mode and bool(getattr(
                           self.config, 'DIVIDEND_PORTFOLIO_AUTO_ALLOCATE', True)), start_date=start,
-                      proposals_enabled=enabled and proposal_mode,
-                      entry_research_enabled=enabled and bool(getattr(self.config, 'DIVIDEND_PORTFOLIO_AUTO_ALLOCATE', True)),
+                      proposals_enabled=enabled and proposal_mode and not self.fund_profile,
+                      entry_research_enabled=enabled and not (self.fund_profile and proposal_mode) and bool(
+                          getattr(self.config, 'DIVIDEND_PORTFOLIO_AUTO_ALLOCATE', True)),
                       update_frequency={'weekly': 'First trading session each week, after 10:00 Eastern',
                                         'monthly': 'Final trading session of the month, after close',
                                         'quarterly': 'Quarter-end review reminder',
                                         'events': 'Paper fills, due sourced cash, and verified reference payout cuts'},
-                      reference_basis='Dated verified reference snapshot; not a live news or coverage feed')
+                      reference_basis=('Sponsor-reviewed funds with verified cash distributions' if self.fund_profile else
+                                       'Dated verified reference snapshot; not a live news or coverage feed'))
         result['rotation_policy'] = {
-            'enabled': bool(getattr(self.config, 'DIVIDEND_ROTATION_ENABLED', True)),
+            'enabled': not self.fund_profile and bool(getattr(self.config, 'DIVIDEND_ROTATION_ENABLED', True)),
             'minimum_hold_days': max(30, int(getattr(self.config, 'DIVIDEND_ROTATION_MIN_HOLD_DAYS', 30))),
-            'maximum_per_calendar_month': 1, 'alternatives': sorted(set(CANDIDATES)-set(INITIAL_CANDIDATES)),
-            'basis': 'Current comparable payout coverage, leverage, approved valuation and regular dividend income after costs',
+            'maximum_per_calendar_month': 1, 'alternatives': sorted(set(self.candidates)-set(self.weights)),
+            'basis': ('Fixed dividend fund allocation' if self.fund_profile else
+                      'Current comparable payout coverage, leverage, approved valuation and regular dividend income after costs'),
             'provisional': True}
         result['entry_pause_reason'] = self.portfolio.entry_pause(now)
         with self._connection() as conn:
             saved = {row[0]: json.loads(row[1]) for row in conn.execute(
                 'SELECT symbol,payload_json FROM dividend_scan_decisions')}
-        decisions = [saved[symbol] for symbol in CANDIDATES if symbol in saved]
+        decisions = [saved[symbol] for symbol in self.candidates if symbol in saved]
         inactive = not enabled or result['status'] == 'scheduled'
         if not decisions or inactive:
             held = {row['symbol']: row for row in result['positions']}
@@ -108,14 +114,20 @@ class DividendPortfolioMonitor:
                 'holding' if symbol in held else 'session' if inactive else 'research',
                 ['Already held in the dividend paper ledger; ' + reason] if symbol in held else [reason],
                 **({'quantity': held[symbol]['quantity'], 'price': held[symbol]['last_price']} if symbol in held else {}))
-                for symbol in CANDIDATES]
+                for symbol in self.candidates]
         if decisions:
             result.update(paper_decisions=decisions, decisions=decisions,
                           decision_as_of=max((row['decided_at'] for row in decisions if row.get('decided_at')), default=None),
                           decision_counts={action: sum(row['action'] == action for row in decisions)
                                            for action in ('BUY_RECORDED', 'SELL_RECORDED', 'HOLD', 'WAIT', 'REJECTED')})
-        if getattr(self.config, 'DIVIDEND_SAFETY_REQUIRED', False):
-            result['safety_checks'] = {symbol: self.safety.evaluate(symbol, now=now) for symbol in CANDIDATES}
+        if self.fund_profile:
+            result['safety_checks'] = self.fund_checks or {
+                decision['symbol']: decision.get('fund_check', {'status': 'UNKNOWN', 'eligible': False,
+                                                                'reasons': decision['reasons']})
+                for decision in decisions}
+        elif getattr(self.config, 'DIVIDEND_SAFETY_REQUIRED', False):
+            result['safety_checks'] = {symbol: self.safety.evaluate(symbol, now=now) for symbol in self.candidates}
+        if 'safety_checks' in result:
             result['cash_waiting_reasons'] = {symbol: check['reasons'] for symbol, check in result['safety_checks'].items()
                                               if not check['eligible']}
         return result
@@ -149,10 +161,12 @@ class DividendPortfolioMonitor:
                          (key, body, now.isoformat()))
 
     def _import_reference(self, now, errors):
+        if self.fund_profile:
+            return self._import_fund_reference(now, errors)
         self.reference_checks = {
             symbol: {'eligible': False, 'action': 'WAIT', 'gate': 'reference',
                      'reasons': ['No verified regular-payout reference is available for this candidate']}
-            for symbol in CANDIDATES}
+            for symbol in self.candidates}
         reference = self._reference()
         age = (now.astimezone(EASTERN).date() - date.fromisoformat(reference['as_of'])).days
         if age < 0:
@@ -161,7 +175,7 @@ class DividendPortfolioMonitor:
         self.reference_as_of = reference['as_of']
         self.missing_verified_events = []
         for symbol, item in reference.get('stocks', {}).items():
-            if symbol not in CANDIDATES:
+            if symbol not in self.candidates:
                 continue
             try:
                 amount = float(item['regular_amount'])
@@ -235,13 +249,60 @@ class DividendPortfolioMonitor:
                                                  'reasons': ['Verified payout reference could not be used: ' + str(error)]}
         return qualified, reference['as_of'], age
 
+    def _import_fund_reference(self, now, errors):
+        from dividend_fund_reference import fund_reference
+
+        reference = fund_reference(now, config=self.config)
+        day = now.astimezone(EASTERN).date()
+        as_of = reference.get('as_of')
+        age = (day - date.fromisoformat(as_of)).days if as_of else None
+        self.reference_as_of = as_of
+        self.reference_checks = {}
+        self.fund_checks = {}
+        self.missing_verified_events = []
+        qualified = set()
+        market_data = reference.get('market_data') or {}
+        if market_data.get('status') in {'unavailable', 'partial'}:
+            errors.append({'fund_distributions': market_data.get('message', 'Distribution data unavailable')})
+        for symbol in self.weights:
+            item = reference['funds'].get(symbol, {})
+            events = item.get('events') or []
+            if not any(event['ex_date'] > day.isoformat() for event in events):
+                self.missing_verified_events.append(symbol)
+            reasons = []
+            if not item or age is None or age < 0:
+                reasons.append('Fund sponsor review is unavailable')
+            for event in events:
+                try:
+                    self.portfolio.record_dividend(symbol=symbol, now=now, **event)
+                except (ValueError, KeyError, TypeError) as error:
+                    errors.append({'symbol': symbol, 'fund_distribution': str(error)})
+                    reasons.append('A sourced fund distribution could not be reconciled')
+            latest = item.get('latest_distribution') or {}
+            latest_day = max((event['ex_date'] for event in [latest, *events]
+                              if event.get('ex_date') and event['ex_date'] <= day.isoformat()), default=None)
+            if not latest_day or not 0 <= (day - date.fromisoformat(latest_day)).days <= 120:
+                reasons.append('No recent verified fund distribution is available')
+            if float(item.get('last_four_income_per_share') or 0) <= 0:
+                reasons.append('Verified fund distributions do not establish recurring income')
+            checked = {'status': 'PASS' if not reasons else 'UNKNOWN', 'eligible': not reasons,
+                       'reasons': reasons or ['Approved dividend fund and recent sourced cash distributions verified'],
+                       'source_url': item.get('source_url'), 'expense_ratio': item.get('expense_ratio')}
+            self.fund_checks[symbol] = checked
+            self.reference_checks[symbol] = {**checked, 'action': 'WAIT', 'gate': 'fund_review'}
+            if not reasons:
+                qualified.add(symbol)
+        return qualified, as_of, age
+
     def _qualify_persisted_research(self, qualified, now):
         """Reviewed API-supplied evidence can qualify names outside the snapshot.
 
         This never manufactures declarations, dates or financial reviews. It
         also permits a fresh sourced update to supersede an old bundled file.
         """
-        for symbol in CANDIDATES:
+        if self.fund_profile:
+            return
+        for symbol in self.candidates:
             check = self.safety.evaluate(symbol, now)
             if not check['eligible']:
                 continue
@@ -317,9 +378,10 @@ class DividendPortfolioMonitor:
             key, symbol, side, quantity, price, fee, traded_at = trade
             if key in paired:
                 continue
-            budget = self.portfolio.policy['capital'] / 10
+            weight = self.weights.get(symbol, .10)
+            budget = self.portfolio.policy['capital'] * weight
             action_label = 'PAPER BUY RECORDED - HOLD' if side == 'BUY' else 'PAPER SELL RECORDED'
-            next_action = (f'Recorded initial allocation within the 10% (${budget:,.2f}) cap. Hold for income; risk checks continue.'
+            next_action = (f'Recorded initial allocation within the {weight:.0%} (${budget:,.2f}) cap. Hold for income; risk checks continue.'
                            if side == 'BUY' else 'This quantity was sold in the paper ledger. Review any remaining holding separately.')
             self._queue('trade:' + str(key), f'{action_label}\nDIVIDEND PAPER {side}: {symbol}\n{quantity} shares @ ${price:.2f}'
                         f' | modeled cost ${fee:.2f}\nRecorded {traded_at}\n' + next_action + ' No brokerage order.', now)
@@ -342,10 +404,11 @@ class DividendPortfolioMonitor:
         status = status if status is not None else self.status(now)
         body = format_dividend_plan_message(status, start_date=status['start_date'])
         body += '\nVerified reference as of: ' + str(getattr(self, 'reference_as_of', 'unavailable'))
-        missing = getattr(self, 'missing_verified_events', list(CANDIDATES))
+        missing = getattr(self, 'missing_verified_events', list(self.candidates))
         body += '\nUpcoming ex/pay dates still unverified: ' + (', '.join(missing) if missing else 'none')
         body += '\nScan/data errors: ' + str(len(getattr(self, 'scan_errors', [])))
-        body += '. Payout-cut checks use updated verified references, not a live news feed.'
+        if not self.fund_profile:
+            body += '. Payout-cut checks use updated verified references, not a live news feed.'
         checks = status.get('safety_checks') or {}
         missing_safety = [symbol for symbol, check in checks.items() if not check['eligible']]
         if missing_safety:
@@ -366,10 +429,10 @@ class DividendPortfolioMonitor:
                         f'Cash credited for {month} declared pay dates: ${paid:,.2f}\n'
                         'Since-inception portfolio snapshot follows:\n' + body, now)
             if day.month in {3, 6, 9, 12}:
+                review = ('Review fund distributions, costs, concentration, overlap and weights.' if self.fund_profile else
+                          'Review issuer results, payout coverage, debt, credit quality, dividend changes and weights.')
                 self._queue('quarter:' + day.strftime('%Y-%m'),
-                            'QUARTERLY DIVIDEND PAPER REVIEW\nReview issuer results, payout coverage, debt, '
-                            'credit quality, dividend changes and weights. Missing coverage data requires '
-                            'research; this is a review reminder, not an automatic rebalance.\n' + body, now)
+                            'QUARTERLY DIVIDEND PAPER REVIEW\n' + review + '\n' + body, now)
 
     def _risk_events(self, now):
         state = self.portfolio.status(now)
@@ -379,8 +442,8 @@ class DividendPortfolioMonitor:
         book_limit = float(getattr(self.config, 'DIVIDEND_PORTFOLIO_DRAWDOWN_PCT', .05))
         for position in positions:
             symbol = position['symbol']
-            check = self.safety.evaluate(symbol, now=now)
-            if check['status'] == 'BLOCKED':
+            check = self.fund_checks.get(symbol, {}) if self.fund_profile else self.safety.evaluate(symbol, now=now)
+            if check.get('status') == 'BLOCKED':
                 self._queue('financial-exit-review:' + symbol + ':' + str(check.get('review_id')),
                             f"SELL REVIEW: {symbol} | DIVIDEND PAPER HOLDING\n"
                             + '; '.join(check['reasons'][:2])
@@ -460,7 +523,7 @@ class DividendPortfolioMonitor:
 
     def _try_rotation(self, qualified, decisions, bounds, event_checks):
         """One fully funded, checked income replacement, never a naked sale."""
-        if (not getattr(self.config, 'DIVIDEND_ROTATION_ENABLED', True)
+        if (self.fund_profile or not getattr(self.config, 'DIVIDEND_ROTATION_ENABLED', True)
                 or not getattr(self.config, 'DIVIDEND_PORTFOLIO_AUTO_ALLOCATE', True)
                 or getattr(self.config, 'PAPER_PROPOSALS_ENABLED', False)):
             return
@@ -540,7 +603,11 @@ class DividendPortfolioMonitor:
 
     def _persist_decisions(self, decisions, now, scan_id):
         records = [{**decisions[symbol], 'decided_at': now.isoformat(), 'scan_id': scan_id}
-                   for symbol in CANDIDATES]
+                   for symbol in self.candidates]
+        if self.fund_profile:
+            for item in records:
+                if item['symbol'] in self.fund_checks:
+                    item['fund_check'] = self.fund_checks[item['symbol']]
         with self._connection() as conn:
             conn.execute('BEGIN IMMEDIATE')
             for item in records:
@@ -570,10 +637,11 @@ class DividendPortfolioMonitor:
             except Exception as error:
                 errors.append({'reference': str(error)})
                 qualified, reference_date, reference_age = set(), None, None
+                self.fund_checks = {}
                 self.reference_as_of = 'unavailable'
-                self.missing_verified_events = list(CANDIDATES)
+                self.missing_verified_events = list(self.candidates)
                 self.reference_checks = {symbol: {'eligible': False, 'action': 'WAIT', 'gate': 'reference',
-                    'reasons': ['Verified dividend research is unavailable: ' + str(error)]} for symbol in CANDIDATES}
+                    'reasons': ['Verified dividend research is unavailable: ' + str(error)]} for symbol in self.candidates}
             self._qualify_persisted_research(qualified, self._now())
             self.portfolio.process_payments(now=self._now())
             try:
@@ -584,7 +652,7 @@ class DividendPortfolioMonitor:
             current = self.portfolio.status(self._now())
             held_positions = {row['symbol']: row for row in current['positions']}
             decisions = {}
-            for symbol in CANDIDATES:
+            for symbol in self.candidates:
                 if symbol in held_positions:
                     position = held_positions[symbol]
                     decisions[symbol] = self._decision(symbol, 'HOLD', 'holding',
@@ -622,8 +690,9 @@ class DividendPortfolioMonitor:
                         actual_cash = actual['cash'] if actual['cash'] is not None else 0
                         actual_positions = actual['positions']
                         actual_held = {row['symbol'] for row in actual['positions']}
-                for symbol in CANDIDATES:
-                    if symbol not in held and symbol not in INITIAL_CANDIDATES:
+                scan_symbols = sorted(self.candidates, key=lambda symbol: symbol not in held) if self.fund_profile else self.candidates
+                for symbol in scan_symbols:
+                    if symbol not in held and symbol not in self.weights:
                         # Alternatives have no extra initial 10% allocation.
                         if symbol in qualified:
                             decisions[symbol] = self._decision(symbol, 'WAIT', 'rotation_only',
@@ -638,8 +707,9 @@ class DividendPortfolioMonitor:
                                                 or symbol in last_sells and (self._now()-last_sells[symbol]).total_seconds() <
                                                    max(30, int(getattr(self.config, 'DIVIDEND_ROTATION_COOLDOWN_DAYS', 30)))*86400):
                         if symbol in last_sells:
+                            description = 'fund' if self.fund_profile else 'stock'
                             decisions[symbol] = self._decision(symbol, 'WAIT', 'prior_entry',
-                                ['Previously sold dividend stock remains in its 30-day minimum re-entry cooldown'])
+                                [f'Previously sold dividend {description} remains in its 30-day minimum re-entry cooldown'])
                         continue
                     gate = 'quote'
                     try:
@@ -654,14 +724,14 @@ class DividendPortfolioMonitor:
                             if pause:
                                 decisions[symbol] = self._decision(symbol, 'WAIT', 'drawdown_or_marks', [pause])
                                 continue
-                            if symbol in last_sells:
+                            if symbol in last_sells and not self.fund_profile:
                                 refreshed = self.safety.evaluate(symbol, now=committed)
                                 if (not refreshed['eligible'] or not refreshed.get('recorded_at')
                                         or pd.Timestamp(refreshed['recorded_at']) <= last_sells[symbol]):
                                     decisions[symbol] = self._decision(symbol, 'WAIT', 'reentry_review',
                                         ['Re-entry needs a new passing financial review recorded after the last sale'])
                                     continue
-                            if getattr(self.config, 'DIVIDEND_SAFETY_REQUIRED', False):
+                            if not self.fund_profile and getattr(self.config, 'DIVIDEND_SAFETY_REQUIRED', False):
                                 gate = 'financial_review'
                                 safety = self.safety.evaluate(symbol, now=committed)
                                 if not safety['eligible']:
@@ -689,20 +759,23 @@ class DividendPortfolioMonitor:
                             gate = 'cash'
                             cash = self.portfolio.status(committed)['cash']
                             available = min(cash, actual_cash) if actual_cash is not None else cash
-                            budget = min(self.portfolio.policy['capital'] / 10, max(0, available-reserved_cash))
+                            budget = min(self.portfolio.policy['capital'] * self.weights[symbol],
+                                         max(0, available-reserved_cash))
                             maximum = quote['price'] * (1 + float(getattr(self.config, 'PAPER_PROPOSAL_PRICE_BUFFER_PCT', .0025))) if proposal_mode else quote['price']
-                            quantity = math.floor(budget / (maximum * 1.0005))
+                            cost_factor = 1 + self.portfolio.policy['cost_bps']/10000
+                            quantity = math.floor(budget / (maximum * cost_factor))
                             if quantity > 0:
                                 gate = 'allocation'
-                                exposure = self.safety.allocation_check(symbol, self.portfolio.status(committed)['positions'],
-                                                                        quantity*maximum*1.0005, self.portfolio.policy['capital'])
-                                if not exposure['eligible']:
-                                    raise ValueError('; '.join(exposure['reasons']))
+                                if not self.fund_profile:
+                                    exposure = self.safety.allocation_check(symbol, self.portfolio.status(committed)['positions'],
+                                                                            quantity*maximum*cost_factor, self.portfolio.policy['capital'])
+                                    if not exposure['eligible']:
+                                        raise ValueError('; '.join(exposure['reasons']))
                                 if actual_positions:
                                     real_exposure = self.safety.allocation_check(symbol, actual_positions,
                                                                                 quantity*maximum*1.0005, self.portfolio.policy['capital'])
                                     real_sector = sum(max(row['cost_basis'], row['market_value']) for row in actual_positions
-                                                      if CANDIDATES.get(row['symbol']) == CANDIDATES[symbol])
+                                                      if self.candidates.get(row['symbol']) == self.candidates[symbol])
                                     if not real_exposure['eligible'] or real_sector+quantity*maximum*1.0005 > self.portfolio.policy['capital']*.25+1e-8:
                                         raise ValueError('Confirmed actual holdings leave insufficient sector or REIT/BDC capacity')
                                 if proposal_mode:

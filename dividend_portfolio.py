@@ -1,4 +1,4 @@
-"""Separate dividend-stock paper ledger. No network, broker, or delivery calls.
+"""Separate dividend paper ledger. No network, broker, or delivery calls.
 
 Cash dividends require a supplied issuer declaration, ex-date eligibility, and a
 payment date that has arrived. Annualized regular dividends are planning rates,
@@ -11,7 +11,8 @@ import json
 import math
 from pathlib import Path
 import sqlite3
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
+from uuid import UUID
 
 import pytz
 
@@ -43,6 +44,10 @@ ISSUER_DOMAINS = {
     'KO': 'coca-colacompany.com',
     'PEP': 'pepsico.com', 'ABBV': 'abbvie.com',
 }
+FUND_ALLOCATION_PROFILE = 'etf_60_40'
+FUND_TARGET_WEIGHTS = {'SCHD': .60, 'DGRO': .40}
+FUND_CANDIDATES = {symbol: 'Dividend Equity ETF' for symbol in FUND_TARGET_WEIGHTS}
+FUND_ISSUER_DOMAINS = {'SCHD': 'schwabassetmanagement.com', 'DGRO': 'ishares.com'}
 
 
 def _number(value):
@@ -74,8 +79,20 @@ class DividendPortfolio:
         self.db_path = Path(db_path)
         self.config = config if config is not None else Config()
         self.clock = clock or (lambda: datetime.now(UTC))
+        self.allocation_profile = getattr(self.config, 'DIVIDEND_ALLOCATION_PROFILE', 'stocks')
+        if self.allocation_profile not in {'stocks', FUND_ALLOCATION_PROFILE}:
+            raise ValueError('Unknown dividend allocation profile')
+        self.is_fund_profile = self.allocation_profile == FUND_ALLOCATION_PROFILE
+        self.candidates = dict(FUND_CANDIDATES if self.is_fund_profile else CANDIDATES)
+        self.target_weights = dict(FUND_TARGET_WEIGHTS if self.is_fund_profile else TARGET_WEIGHTS)
+        self.reviewed_candidates = dict(FUND_CANDIDATES if self.is_fund_profile else REVIEWED_CANDIDATES)
+        self.issuer_domains = dict(FUND_ISSUER_DOMAINS if self.is_fund_profile else ISSUER_DOMAINS)
         self.policy = {'capital': _number(getattr(self.config, 'DIVIDEND_PORTFOLIO_CAPITAL', 25000)),
                        'cost_bps': 5.0, 'max_position_pct': .10, 'max_sector_pct': .25}
+        if self.is_fund_profile:
+            self.policy = {'capital': self.policy['capital'], 'cost_bps': self.policy['cost_bps'],
+                           'allocation_profile': self.allocation_profile,
+                           'target_weights': dict(self.target_weights)}
         self.goal_monthly = _number(getattr(self.config, 'DIVIDEND_PORTFOLIO_GOAL_MONTHLY', 1000))
         if self.policy['capital'] <= 0 or self.goal_monthly <= 0:
             raise ValueError('Capital and monthly goal must be positive')
@@ -145,10 +162,11 @@ class DividendPortfolio:
     def _now(self, now):
         return _stamp(now if now is not None else self.clock())
 
-    @staticmethod
-    def _symbol(symbol):
+    def _symbol(self, symbol):
         value = str(symbol or '').strip().upper()
-        if value not in REVIEWED_CANDIDATES:
+        if value not in self.reviewed_candidates:
+            if self.is_fund_profile:
+                raise ValueError('Symbol is outside the approved SCHD/DGRO allocation')
             raise ValueError('Symbol is outside the reviewed dividend-stock candidate list')
         return value
 
@@ -204,18 +222,25 @@ class DividendPortfolio:
                 raise ValueError('Insufficient cash including modeled costs')
             old_basis = position['cost_basis'] if position else 0
             current_exposure = max(old_basis, position['quantity'] * price) if position else 0
-            if current_exposure + value + fee > self.policy['capital'] * self.policy['max_position_pct'] + 1e-8:
-                raise ValueError('Stock allocation exceeds 10% of initial capital')
-            sector = sum(max(row['cost_basis'], row['quantity'] * row['last_price'])
-                         for row in held if REVIEWED_CANDIDATES[row['symbol']] == REVIEWED_CANDIDATES[symbol])
-            if sector + value + fee > self.policy['capital'] * self.policy['max_sector_pct'] + 1e-8:
-                raise ValueError('Sector allocation exceeds 25% of initial capital')
-            if REVIEWED_CANDIDATES[symbol] in {'REIT', 'BDC'}:
-                combined = sum(max(row['cost_basis'], row['quantity'] * row['last_price'])
-                               for row in held if REVIEWED_CANDIDATES[row['symbol']] in {'REIT', 'BDC'})
-                cap = float(getattr(self.config, 'DIVIDEND_COMBINED_REIT_BDC_CAP_PCT', .40))
-                if combined + value + fee > self.policy['capital'] * cap + 1e-8:
-                    raise ValueError('Combined REIT/BDC allocation exceeds its portfolio cap')
+            if self.is_fund_profile:
+                pause = self._entry_pause(conn, now)
+                if pause:
+                    raise ValueError(pause)
+                if current_exposure + value + fee > self.policy['capital'] * self.target_weights[symbol] + 1e-8:
+                    raise ValueError(f'{symbol} allocation exceeds its target weight of initial capital')
+            else:
+                if current_exposure + value + fee > self.policy['capital'] * self.policy['max_position_pct'] + 1e-8:
+                    raise ValueError('Stock allocation exceeds 10% of initial capital')
+                sector = sum(max(row['cost_basis'], row['quantity'] * row['last_price'])
+                             for row in held if self.reviewed_candidates[row['symbol']] == self.reviewed_candidates[symbol])
+                if sector + value + fee > self.policy['capital'] * self.policy['max_sector_pct'] + 1e-8:
+                    raise ValueError('Sector allocation exceeds 25% of initial capital')
+                if self.reviewed_candidates[symbol] in {'REIT', 'BDC'}:
+                    combined = sum(max(row['cost_basis'], row['quantity'] * row['last_price'])
+                                   for row in held if self.reviewed_candidates[row['symbol']] in {'REIT', 'BDC'})
+                    cap = float(getattr(self.config, 'DIVIDEND_COMBINED_REIT_BDC_CAP_PCT', .40))
+                    if combined + value + fee > self.policy['capital'] * cap + 1e-8:
+                        raise ValueError('Combined REIT/BDC allocation exceeds its portfolio cap')
             if not position and conn.execute("SELECT 1 FROM sqlite_master WHERE name='dividend_price_risk'").fetchone():
                 conn.execute('DELETE FROM dividend_price_risk WHERE symbol=?', (symbol,))
             conn.execute('INSERT OR REPLACE INTO dividend_positions VALUES(?,?,?,?,?)',
@@ -294,6 +319,8 @@ class DividendPortfolio:
 
     def record_rotation(self, rotation_id, from_symbol, to_symbol, sell_quote, buy_quote, now=None):
         """Commit an audited opportunity SELL and BUY in one transaction or neither."""
+        if self.is_fund_profile:
+            raise ValueError('Dividend stock rotation is disabled for the fixed ETF allocation')
         from dividend_safety import DividendSafetyStore
         now = self._now(now)
         old, new = self._symbol(from_symbol), self._symbol(to_symbol)
@@ -403,16 +430,35 @@ class DividendPortfolio:
 
     def record_dividend(self, symbol, amount_per_share, ex_date, pay_date, declared_at, source_url,
                         kind='regular', currency='USD', payments_per_year=None, now=None,
-                        tax_character='unclassified'):
+                        tax_character='unclassified', source_kind=None):
         now, symbol = self._now(now), self._symbol(symbol)
         amount = _number(amount_per_share)
         ex_day, pay_day = date.fromisoformat(str(ex_date)), date.fromisoformat(str(pay_date))
         declared = _stamp(declared_at)
-        if amount <= 0 or declared.astimezone(EASTERN).date() >= ex_day or pay_day < ex_day:
-            raise ValueError('Dividend requires positive amount and declaration before ex-date, then payment date')
+        parsed = urlparse(str(source_url))
+        action_source = source_kind == 'alpaca_corporate_action'
+        sponsor_history = source_kind == 'sponsor_distribution_history'
+        verified_receipt = self.is_fund_profile and (action_source or sponsor_history)
+        if source_kind is not None and not verified_receipt:
+            raise ValueError('Unsupported dividend event source')
+        if action_source:
+            try:
+                ids = parse_qs(parsed.query, strict_parsing=True)
+                if set(ids) != {'ids'} or len(ids['ids']) != 1 or str(UUID(ids['ids'][0])) != ids['ids'][0]:
+                    raise ValueError
+            except (TypeError, ValueError) as exc:
+                raise ValueError('Alpaca dividend event requires one verified corporate action ID') from exc
+            if (parsed.scheme != 'https' or parsed.netloc != 'data.alpaca.markets'
+                    or parsed.path != '/v1/corporate-actions' or parsed.fragment):
+                raise ValueError('Alpaca dividend event requires the reviewed HTTPS corporate actions endpoint')
+        elif self.is_fund_profile:
+            self._validate_issuer_source(symbol, parsed)
+        if amount <= 0 or pay_day < ex_day:
+            raise ValueError('Dividend requires a positive amount and payment on or after the ex-date')
+        if not verified_receipt and declared.astimezone(EASTERN).date() >= ex_day:
+            raise ValueError('Dividend requires a declaration before the ex-date')
         if declared > now:
             raise ValueError('Future declarations are not verified information')
-        parsed = urlparse(str(source_url))
         if parsed.scheme != 'https' or not parsed.netloc:
             raise ValueError('An HTTPS issuer source URL is required')
         if currency != 'USD':
@@ -436,11 +482,28 @@ class DividendPortfolio:
             if prior:
                 fields = ('symbol', 'amount_per_share', 'ex_date', 'pay_date', 'declared_at',
                           'source_url', 'kind', 'currency', 'payments_per_year', 'tax_character')
-                if tuple(prior[field] for field in fields) != data:
+                previous_data = tuple(prior[field] for field in fields)
+                # A repeated lookup observes the same payment at a later time.
+                # Keep the first verification time and the original cash terms.
+                same_payment = (previous_data[:4] == data[:4] and previous_data[6:8] == data[6:8]
+                                and (payments_per_year is None or prior['payments_per_year'] in {None, payments_per_year}))
+                same_evidence = (verified_receipt and same_payment and
+                                 (tax_character == 'unclassified' or prior['tax_character'] == tax_character))
+                if sponsor_history and same_payment and prior['tax_character'] == 'unclassified' and tax_character != 'unclassified':
+                    conn.execute('UPDATE dividend_declarations SET tax_character=?,source_url=?,payments_per_year=? WHERE id=?',
+                                 (tax_character, str(source_url), payments_per_year or prior['payments_per_year'], prior['id']))
+                elif previous_data != data and not same_evidence:
                     raise ValueError('Existing dividend declaration cannot be silently rewritten')
             else:
                 conn.execute('INSERT INTO dividend_declarations(symbol,amount_per_share,ex_date,pay_date,declared_at,source_url,kind,currency,payments_per_year,tax_character) VALUES(?,?,?,?,?,?,?,?,?,?)', data)
             return self._status(conn, now)
+
+    def _validate_issuer_source(self, symbol, parsed):
+        hostname = (parsed.hostname or '').lower()
+        domains = (self.issuer_domains[symbol], 'sec.gov')
+        if (parsed.scheme != 'https' or parsed.username or parsed.password
+                or not any(hostname == domain or hostname.endswith('.' + domain) for domain in domains)):
+            raise ValueError('An HTTPS source on the reviewed issuer domain or SEC is required')
 
     def record_regular_rate(self, symbol, amount_per_share, payments_per_year, declared_at, source_url,
                             now=None, tax_character='unclassified', currency='USD'):
@@ -458,12 +521,7 @@ class DividendPortfolio:
             raise ValueError('Future regular rates are not verified information')
         if currency != 'USD':
             raise ValueError('Only verified USD rates are supported')
-        parsed = urlparse(str(source_url))
-        hostname = (parsed.hostname or '').lower()
-        domains = (ISSUER_DOMAINS[symbol], 'sec.gov')
-        if (parsed.scheme != 'https' or parsed.username or parsed.password
-                or not any(hostname == domain or hostname.endswith('.' + domain) for domain in domains)):
-            raise ValueError('An HTTPS source on the reviewed issuer domain or SEC is required')
+        self._validate_issuer_source(symbol, urlparse(str(source_url)))
         if tax_character not in {'unclassified', 'dividend', 'return_of_capital', 'capital_gain'}:
             raise ValueError('Unsupported distribution tax character')
         data = (symbol, amount, int(frequency), declared.isoformat(), str(source_url), tax_character)
@@ -508,20 +566,34 @@ class DividendPortfolio:
                                      'kind': declaration['kind'], 'pay_date': declaration['pay_date']})
             return {**self._status(conn, now), 'new_payments': payments}
 
+    @staticmethod
+    def _fund_income_rate(conn, symbol, now):
+        day = now.astimezone(EASTERN).date()
+        rows = conn.execute('''SELECT amount_per_share,source_url,tax_character FROM dividend_declarations
+            WHERE symbol=? AND kind='regular' AND declared_at<=? AND pay_date BETWEEN ? AND ?
+            AND tax_character IN ('dividend', 'unclassified') ORDER BY pay_date DESC,id DESC LIMIT 4''',
+            (symbol, now.isoformat(), (day-timedelta(days=400)).isoformat(), day.isoformat())).fetchall()
+        if len(rows) != 4:
+            return None
+        return {'amount_per_share': sum(row['amount_per_share'] for row in rows)/4,
+                'payments_per_year': 4, 'source_url': rows[0]['source_url'],
+                'tax_character': 'dividend' if all(row['tax_character'] == 'dividend' for row in rows) else 'unclassified'}
+
     def _status(self, conn, now):
         meta = dict(conn.execute('SELECT * FROM dividend_meta WHERE id=1').fetchone())
         positions, missing, unclassified, excluded = [], [], [], []
         known_annual, classified_annual = 0.0, 0.0
         for row in conn.execute('SELECT * FROM dividend_positions ORDER BY symbol'):
             position = dict(row)
-            position.update(sector=REVIEWED_CANDIDATES[position['symbol']],
+            position.update(sector=self.reviewed_candidates[position['symbol']],
                             market_value=position['quantity'] * position['last_price'],
                             average_cost=position['cost_basis'] / position['quantity'],
                             mark_stale=not 0 <= (now - _stamp(position['observed_at'])).total_seconds() <= 300)
             position['unrealized_pnl'] = position['market_value'] - position['cost_basis']
             # Explicit declarations and researched regular rates share a
             # forecast basis; only declarations can create cash entitlements.
-            rate = conn.execute('''SELECT amount_per_share,payments_per_year,declared_at,source_url,tax_character
+            rate = self._fund_income_rate(conn, position['symbol'], now) if self.is_fund_profile else conn.execute(
+                '''SELECT amount_per_share,payments_per_year,declared_at,source_url,tax_character
                 FROM (
                     SELECT amount_per_share,payments_per_year,declared_at,source_url,tax_character,
                            ex_date AS rate_order,1 AS priority
@@ -571,14 +643,15 @@ class DividendPortfolio:
                                            "JOIN dividend_declarations d ON d.id=p.declaration_id WHERE d.tax_character='dividend'").fetchone()[0]
         return {
             'status': 'ready_for_review', 'paper_only': True, 'automatic_purchases': False,
+            'allocation_profile': self.allocation_profile,
             'rotation_policy': {
-                'enabled': bool(getattr(self.config, 'DIVIDEND_ROTATION_ENABLED', True)),
+                'enabled': not self.is_fund_profile and bool(getattr(self.config, 'DIVIDEND_ROTATION_ENABLED', True)),
                 'minimum_hold_days': max(30, int(getattr(self.config, 'DIVIDEND_ROTATION_MIN_HOLD_DAYS', 30))),
                 'cooldown_days': max(30, int(getattr(self.config, 'DIVIDEND_ROTATION_COOLDOWN_DAYS', 30))),
                 'maximum_per_calendar_month': 1,
                 'minimum_coverage_improvement': float(getattr(self.config, 'DIVIDEND_ROTATION_MIN_COVERAGE_IMPROVEMENT', .25)),
                 'minimum_annual_income_improvement_pct': float(getattr(self.config, 'DIVIDEND_ROTATION_MIN_ANNUAL_INCOME_IMPROVEMENT_PCT', .05)),
-                'alternatives': list(ROTATION_CANDIDATES), 'provisional': True},
+                'alternatives': [] if self.is_fund_profile else list(ROTATION_CANDIDATES), 'provisional': True},
             'rotation_history': [{**dict(row), 'evidence': json.loads(row['evidence_json'])}
                                  for row in conn.execute('SELECT * FROM dividend_rotations ORDER BY rotated_at DESC LIMIT 20')],
             'as_of': now.isoformat(), 'initial_capital': self.policy['capital'],
@@ -597,17 +670,21 @@ class DividendPortfolio:
             'known_annual_dividends': known_annual, 'missing_rate_symbols': missing,
             'missing_classification_symbols': unclassified, 'excluded_income_symbols': excluded,
             'projection_complete': not missing and not excluded,
-            'projection_basis': 'Last declared regular USD cash distribution annualized; gross before taxes, not guaranteed receipts or final tax-classified dividend income; known return of capital and capital gains excluded',
+            'projection_basis': ('Last four regular quarterly fund distributions; gross before tax, with known return of capital and capital gains excluded'
+                                 if self.is_fund_profile else
+                                 'Last declared regular USD cash distribution annualized; gross before taxes, not guaranteed receipts or final tax-classified dividend income; known return of capital and capital gains excluded'),
             'uncertain_projected_months': ['Undeclared future payments and eligibility are not confirmed'],
             'payment_calendar': calendar,
-            'allocation_weights': dict(TARGET_WEIGHTS),
+            'allocation_weights': dict(self.target_weights),
             'candidate_universe': [{'symbol': symbol, 'sector': sector,
-                                    'allocation_role': 'initial' if symbol in TARGET_WEIGHTS else 'replacement'}
-                                   for symbol, sector in REVIEWED_CANDIDATES.items()],
-            'allocation_plan': [{'symbol': symbol, 'sector': sector, 'weight_pct': TARGET_WEIGHTS[symbol] * 100,
-                                 'budget': self.policy['capital'] * TARGET_WEIGHTS[symbol],
-                                 'next_step': 'Review issuer coverage and verify price, regular dividend and payment dates before paper purchase'}
-                                for symbol, sector in CANDIDATES.items()],
+                                    'allocation_role': 'initial' if symbol in self.target_weights else 'replacement'}
+                                   for symbol, sector in self.reviewed_candidates.items()],
+            'allocation_plan': [{'symbol': symbol, 'sector': sector, 'weight_pct': self.target_weights[symbol] * 100,
+                                 'budget': self.policy['capital'] * self.target_weights[symbol],
+                                 'next_step': ('Verify fund listing, expense ratio, regular distributions and current price'
+                                               if self.is_fund_profile else
+                                               'Review issuer coverage and verify price, regular dividend and payment dates before paper purchase')}
+                                for symbol, sector in self.candidates.items()],
             'yield_scenarios': [{'annual_yield_pct': rate, 'annual_income': self.policy['capital'] * rate / 100,
                                  'monthly_average': self.policy['capital'] * rate / 1200,
                                  'capital_needed_for_goal': self.goal_monthly * 1200 / rate, 'illustrative': True}

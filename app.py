@@ -11,6 +11,7 @@ import threading
 import time as _time
 import logging
 from pathlib import Path
+import sqlite3
 from urllib.parse import urlsplit
 
 from config import Config
@@ -18,7 +19,8 @@ from intraday_paper import paper_status
 from trading_agent import TradingAgent
 from swing_runner import campaign_status, SwingCampaignMonitor
 from trade_presentation import trade_presentation
-from dividend_portfolio import DividendPortfolio
+from dividend_portfolio import DividendPortfolio, FUND_ALLOCATION_PROFILE, FUND_TARGET_WEIGHTS
+from portfolio_actions import dividend_fund_enabled, enrich_dividend_status, read_dividend_fund_state
 from swing_learning import SwingLearningJob
 from macro_context import MacroContextProvider
 
@@ -222,7 +224,8 @@ def dashboard():
                      'combined': money(trading + dividend) if trading is not None and dividend is not None else 'Unknown',
                      'monthly_goal': money(goal),
                      'required_yield': f'{required_yield:g}%' if required_yield is not None and math.isfinite(required_yield) else 'Unknown'}
-    return render_template('dashboard.html', paper_capital=paper_capital)
+    return render_template('dashboard.html', paper_capital=paper_capital,
+                           dividend_fund_profile=dividend_fund_enabled(config))
 
 # ── Agent status & control ──────────────────────────────────────
 
@@ -954,8 +957,10 @@ def _dividend_portfolio():
 def _dividend_public_status(state):
     config = Config()
     enabled = config.DIVIDEND_PORTFOLIO_ENABLED
-    proposal_mode = bool(getattr(config, 'PAPER_PROPOSALS_ENABLED', False))
-    automatic = enabled and config.DIVIDEND_PORTFOLIO_AUTO_ALLOCATE and not proposal_mode
+    fund_profile = dividend_fund_enabled(config)
+    confirmation_required = bool(getattr(config, 'PAPER_PROPOSALS_ENABLED', False))
+    proposal_mode = not fund_profile and confirmation_required
+    automatic = enabled and config.DIVIDEND_PORTFOLIO_AUTO_ALLOCATE and not confirmation_required
     today = datetime.now(timezone.utc).astimezone(pytz.timezone('America/New_York')).date().isoformat()
     state = dict(state)
     state['start_date'] = config.DIVIDEND_PORTFOLIO_START_DATE
@@ -970,13 +975,15 @@ def _dividend_public_status(state):
         'quarterly_review': 'Final trading session of each calendar quarter',
         'event_alerts': ('Time-limited buy proposals, ' if proposal_mode else 'Automatic simulated buys, ')
                         + 'recorded paper fills, SELL risk signals and verified payout reviews',
-        'research_coverage': 'Verified declaration reference; not a comprehensive live corporate-news feed',
+        'research_coverage': ('Saved fund reviews and verified cash distribution declarations' if fund_profile else
+                              'Verified declaration reference; not a comprehensive live corporate-news feed'),
     }
     if automatic:
         held = {position['symbol'] for position in state['positions']}
         state['allocation_plan'] = [
-            {**item, 'next_step': 'Held; review quarterly' if item['symbol'] in held
-             else 'Scheduled paper allocation when fresh regular-session prices and sourced rates qualify'}
+            {**item, 'next_step': 'Held; review quarterly' if item['symbol'] in held else
+             'Scheduled paper allocation after fund and session checks' if fund_profile else
+             'Scheduled paper allocation when fresh regular-session prices and sourced rates qualify'}
             for item in state['allocation_plan']]
     return state
 
@@ -1046,6 +1053,11 @@ def get_dividend_safety():
     path = Path(config.DIVIDEND_PORTFOLIO_DB_PATH)
     if not path.is_file():
         return jsonify({'error': 'Dividend ledger unavailable'}), 400
+    if dividend_fund_enabled(config):
+        checks, decisions = read_dividend_fund_state(path)
+        return jsonify({'allocation_profile': FUND_ALLOCATION_PROFILE, 'checks': checks,
+                        'paper_decisions': decisions, 'initial_allocation_symbols': list(FUND_TARGET_WEIGHTS),
+                        'rotation_only_symbols': [], 'basis': 'Saved fund reviews from the dividend paper monitor'})
     store = DividendSafetyStore(path, config=config)
     return jsonify({'checks': {symbol: store.evaluate(symbol) for symbol in REVIEWED_CANDIDATES}, 'policy': store.policy,
                     'initial_allocation_symbols': list(CANDIDATES),
@@ -1059,6 +1071,8 @@ def record_dividend_safety_review():
     try:
         data = _action_json()
         config = Config()
+        if dividend_fund_enabled(config):
+            raise ValueError('ETF reviews are recorded by the dividend paper monitor')
         if not Path(config.DIVIDEND_PORTFOLIO_DB_PATH).is_file():
             raise ValueError('Dividend ledger unavailable')
         result = DividendSafetyStore(config.DIVIDEND_PORTFOLIO_DB_PATH, config=config).record_review(
@@ -1123,7 +1137,6 @@ def record_confirmed_actual_sell():
 @app.route('/api/dividends')
 def get_dividend_portfolio():
     try:
-        from portfolio_actions import enrich_dividend_status
         config = Config()
         state = enrich_dividend_status(_dividend_portfolio().status(), config=config)
         return jsonify(convert_numpy_types(_dividend_public_status(state)))
@@ -1140,8 +1153,12 @@ def record_dividend_paper_trade():
     if side not in {'BUY', 'SELL'}:
         return jsonify({'error': 'side must be BUY or SELL'}), 400
     try:
-        if side == 'BUY' and getattr(Config(), 'PAPER_PROPOSALS_ENABLED', False):
-            raise ValueError('Use an unexpired buy proposal and explicit paper approval; this endpoint cannot bypass entry checks')
+        config = Config()
+        if side == 'BUY':
+            if dividend_fund_enabled(config):
+                raise ValueError('ETF paper entries require the fund and session checks performed by the dividend monitor')
+            if getattr(config, 'PAPER_PROPOSALS_ENABLED', False):
+                raise ValueError('Use an unexpired buy proposal and explicit paper approval; this endpoint cannot bypass entry checks')
         portfolio = _dividend_portfolio()
         method = portfolio.record_paper_buy if side == 'BUY' else portfolio.record_paper_sell
         result = method(symbol=data.get('symbol'), quantity=data.get('quantity'), price=data.get('price'),

@@ -8,12 +8,13 @@ entry or financial-safety check.
 from contextlib import closing
 from copy import deepcopy
 from datetime import date, datetime, timezone
+import json
 from pathlib import Path
 import sqlite3
 from zoneinfo import ZoneInfo
 
 from config import Config
-from dividend_portfolio import CANDIDATES, REVIEWED_CANDIDATES
+from dividend_portfolio import CANDIDATES, FUND_ALLOCATION_PROFILE, FUND_TARGET_WEIGHTS, REVIEWED_CANDIDATES
 from dividend_reference import load_reference
 from dividend_safety import DividendSafetyStore, _source
 from scan_health import read_scan_health
@@ -224,11 +225,71 @@ def _future_event_status(now, config, symbols=None, path=None):
             'verified_event_sources': verified}
 
 
+def dividend_fund_enabled(config):
+    return getattr(config, 'DIVIDEND_ALLOCATION_PROFILE', 'stocks') == FUND_ALLOCATION_PROFILE
+
+
+def read_dividend_fund_state(path):
+    checks = {symbol: {'status': 'UNKNOWN', 'eligible': False,
+                       'reasons': ['Waiting for a saved fund review from the paper monitor.']}
+              for symbol in FUND_TARGET_WEIGHTS}
+    decisions = []
+    if path is None:
+        return checks, decisions
+    try:
+        with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=3)) as db:
+            rows = db.execute('SELECT symbol,payload_json,decided_at FROM dividend_scan_decisions').fetchall()
+    except sqlite3.Error:
+        return checks, decisions
+    for symbol, payload, decided_at in rows:
+        if symbol not in checks:
+            continue
+        try:
+            decision = json.loads(payload)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(decision, dict):
+            continue
+        decisions.append({**decision, 'symbol': symbol, 'decided_at': decided_at})
+        review = decision.get('fund_check')
+        if isinstance(review, dict) and isinstance(review.get('status'), str):
+            checks[symbol] = {**review, 'eligible': review.get('eligible') is True, 'checked_at': decided_at}
+        elif isinstance(decision.get('reasons'), list) and decision['reasons']:
+            checks[symbol]['reasons'] = decision['reasons']
+    return checks, decisions
+
+
+def _enrich_dividend_funds(result, config, now, path):
+    checks, decisions = read_dividend_fund_state(path)
+    held = [row['symbol'] for row in _positions(result) or [] if isinstance(row, dict) and row.get('symbol')]
+    pending = [symbol for symbol, check in checks.items() if not check['eligible']]
+    details = {'held_symbols': held, 'fund_reviews_pending': pending, 'report_time': now.isoformat()}
+    result.update(safety_checks=checks, paper_decisions=decisions)
+    scheduled, start = _scheduled(result, config, 'DIVIDEND_PORTFOLIO_START_DATE', now)
+    if scheduled:
+        return _set_action(result, 'WAIT', f'Dividend ETF investing starts {start}.', details)
+    if (result.get('status') == 'disabled' or result.get('enabled') is False or
+            not getattr(config, 'DIVIDEND_PORTFOLIO_ENABLED', False)):
+        return _set_action(result, 'WAIT', 'Dividend ETF monitoring is disabled.', details)
+    if path is None:
+        return _set_action(result, 'REVIEW' if held else 'WAIT', 'Dividend ETF ledger unavailable.', details)
+    unknown_held = [symbol for symbol in held if symbol in pending]
+    if unknown_held:
+        return _set_action(result, 'REVIEW', 'Check the latest saved fund review for ' + ', '.join(unknown_held) + '.', details)
+    if held:
+        return _set_action(result, 'HOLD', 'Hold recorded ETF positions and review fund distributions and risk quarterly.', details)
+    if pending:
+        return _set_action(result, 'WAIT', 'Waiting for a passing fund review for ' + ', '.join(pending) + '.', details)
+    return _set_action(result, 'WAIT', 'Fund reviews pass. Paper purchases require a qualifying session price and risk checks.', details)
+
+
 def enrich_dividend_status(status, config=None, now=None):
     """Add source-aware income guidance. Unknown coverage never means SELL."""
     config, now = config or Config(), _now(now)
     result = deepcopy(status)
     path = _ledger(config, 'DIVIDEND_PORTFOLIO_DB_PATH', 'dividend_meta')
+    if dividend_fund_enabled(config):
+        return _enrich_dividend_funds(result, config, now, path)
     proposals = _proposal_state(path, 'dividend', config, now)
     positions = _positions(status)
     held = [position.get('symbol') for position in positions or [] if isinstance(position, dict) and position.get('symbol')]
