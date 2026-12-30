@@ -235,7 +235,8 @@ class MarketDataProvider:
     def get_research_bars(self, symbols, timeframe, start, end, adjustment="raw"):
         """Read timestamped bars in bounded batches from a single market-data feed."""
         results = {}
-        symbols = sorted(set(symbols))
+        aliases = {symbol: self._alpaca_symbol(symbol) for symbol in sorted(set(symbols))}
+        symbols = sorted(set(aliases.values()))
         for offset in range(0, len(symbols), 500):
             params = {
                 "symbols": ",".join(symbols[offset:offset + 500]),
@@ -252,7 +253,7 @@ class MarketDataProvider:
                 params = {**params, "page_token": token}
             else:
                 raise RuntimeError("Alpaca research bars exceeded the pagination limit")
-        return results
+        return {symbol: results[alias] for symbol, alias in aliases.items() if alias in results}
 
     def get_research_quotes(self, symbols):
         """Batch latest bid/ask quotes with exchange timestamps."""
@@ -604,9 +605,10 @@ class MarketDataProvider:
         if (not symbols or not self.config.USE_ALPACA_MARKET_DATA
                 or not self.config.ALPACA_API_KEY or not self.config.ALPACA_SECRET_KEY):
             return {}
+        aliases = {symbol: self._alpaca_symbol(symbol) for symbol in symbols}
         try:
             response = self._http.get('https://data.alpaca.markets/v2/stocks/snapshots',
-                params={'symbols': ','.join(symbols), 'feed': self.config.ALPACA_DATA_FEED or 'iex'},
+                params={'symbols': ','.join(dict.fromkeys(aliases.values())), 'feed': self.config.ALPACA_DATA_FEED or 'iex'},
                 headers={'APCA-API-KEY-ID': self.config.ALPACA_API_KEY,
                          'APCA-API-SECRET-KEY': self.config.ALPACA_SECRET_KEY},
                 timeout=(3, 5), allow_redirects=False)
@@ -616,7 +618,7 @@ class MarketDataProvider:
                 return {}
             quotes = {}
             for symbol in symbols:
-                item = data.get(symbol)
+                item = data.get(aliases[symbol])
                 if not isinstance(item, dict):
                     continue
                 def positive(value):

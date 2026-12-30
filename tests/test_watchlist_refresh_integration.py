@@ -73,6 +73,26 @@ class WatchlistPriceSourceIntegrationTests(unittest.TestCase):
         self.assertEqual(quotes['OLD']['data_status'], 'stale')
         self.assertTrue(quotes['OLD']['is_stale'])
 
+    def test_class_share_alias_preserves_watch_symbol_in_both_market_data_calls(self):
+        provider = self.provider({'BRK.B': {'latestTrade': {'p': 500, 't': NOW.isoformat()}},
+                                  'AAPL': {'latestTrade': {'p': 101, 't': NOW.isoformat()}}})
+
+        quotes = provider.get_live_quotes(['BRK-B', 'AAPL'])
+
+        self.assertEqual(provider._http.get.call_args.kwargs['params']['symbols'], 'BRK.B,AAPL')
+        self.assertEqual(quotes['BRK-B']['symbol'], 'BRK-B')
+        self.assertEqual(quotes['BRK-B']['current_price'], 500)
+        self.assertEqual(quotes['AAPL']['current_price'], 101)
+
+        berkshire = {'t': NOW.isoformat(), 'c': 500}
+        apple = {'t': NOW.isoformat(), 'c': 101}
+        provider._research_data = Mock(return_value={'bars': {'BRK.B': [berkshire], 'AAPL': [apple]}})
+
+        bars = provider.get_research_bars(['BRK-B', 'BRK.B', 'AAPL'], '1Min', NOW, NOW+timedelta(minutes=1))
+
+        self.assertEqual(provider._research_data.call_args.args[1]['symbols'], 'AAPL,BRK.B')
+        self.assertEqual(bars, {'BRK-B': [berkshire], 'BRK.B': [berkshire], 'AAPL': [apple]})
+
 
 class WatchlistRefreshBookIsolationTests(unittest.TestCase):
     def setUp(self):
