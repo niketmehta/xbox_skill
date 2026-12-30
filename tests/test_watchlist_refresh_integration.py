@@ -62,6 +62,12 @@ class WatchlistPriceSourceIntegrationTests(unittest.TestCase):
         self.assertEqual(set(quotes), {'MID', 'OLD'})
         self.assertEqual(quotes['MID']['current_price'], 101)
         self.assertEqual(quotes['MID']['quote_kind'], 'bid_ask_midpoint')
+        reported_trade = quotes['MID']['latest_trade_quote']
+        self.assertEqual(reported_trade['observed_at'], old.isoformat())
+        self.assertEqual(reported_trade['current_price'], 99)
+        self.assertEqual(reported_trade['quote_kind'], 'latest_trade')
+        self.assertEqual(reported_trade['feed'], 'iex')
+        self.assertTrue(reported_trade['is_stale'])
         self.assertEqual(quotes['OLD']['quote_kind'], 'latest_trade')
         self.assertEqual(quotes['OLD']['observed_at'], old.isoformat())
         self.assertEqual(quotes['OLD']['data_status'], 'stale')

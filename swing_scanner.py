@@ -152,7 +152,7 @@ class SwingCampaignScanner:
                 if generated > now or generated.tz_convert("America/New_York").date() != day:
                     continue
                 payload = json.loads(raw_payload)
-                if not isinstance(payload, dict):
+                if not isinstance(payload, dict) or payload.get('source') == 'early_entry_watch':
                     continue
                 current_runs.append((generated, payload))
                 if expected_run_id is not None and payload.get('run_id') != expected_run_id:
@@ -332,7 +332,7 @@ class SwingCampaignScanner:
                 if generated > now or generated.tz_convert('America/New_York').date() != day:
                     continue
                 payload = json.loads(raw)
-                if not isinstance(payload, dict):
+                if not isinstance(payload, dict) or payload.get('source') == 'early_entry_watch':
                     continue
                 picks = [pick for key in ('recommendations', 'candidate_snapshot')
                          for pick in (payload.get(key) if isinstance(payload.get(key), list) else [])]

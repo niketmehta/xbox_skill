@@ -9,7 +9,7 @@ from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 import json
 import logging
-from math import isfinite
+from math import isclose, isfinite
 from pathlib import Path
 import re
 import sqlite3
@@ -86,6 +86,60 @@ def _reward_risk(row, price, stop):
     if 0 < stop < price and 0 < risk <= buy_cost * MAX_MODELED_RISK:
         return reward / risk
     return 0
+
+
+def validate_reclaim_quote(quote, reference, now, *, feed, cost_bps):
+    """Confirm a saved reclaim and recheck its terms against a fresh trade."""
+    if not isinstance(quote, dict):
+        return None
+    setup = quote.get('early_entry_setup')
+    if (not isinstance(setup, dict) or setup.get('version') != PREBREAKOUT
+            or setup.get('stage') != 'triggered' or setup.get('symbol') != quote.get('symbol')
+            or setup.get('feed') != feed or quote.get('feed') != feed
+            or quote.get('source') != 'alpaca_snapshot' or quote.get('quote_kind') != 'latest_trade'
+            or quote.get('data_status') != 'available' or quote.get('is_stale') is not False
+            or quote.get('timestamp_precision') not in (None, 'instant')
+            or not _positive(quote.get('current_price'))):
+        return None
+    try:
+        clock = timestamp(now)
+        quoted = timestamp(quote['observed_at'])
+        ref = _reference(setup['symbol'], reference, clock.astimezone(EASTERN).date())
+        price_fields = ('prior_close', 'resistance20', 'trigger_price', 'support', 'reclaim_level',
+                        'initial_stop', 'trigger_reward_risk')
+        time_fields = ('candidate_at', 'trigger_bar_at', 'trigger_at', 'expected_entry_at')
+        if (not ref or setup['reference_date'] != ref['reference_date']
+                or not all(_positive(setup.get(key)) for key in (*price_fields, *time_fields))
+                or cost_bps != setup.get('cost_bps_per_side') or not 0 <= cost_bps < 10000
+                or not all(isclose(setup[key], ref[key], rel_tol=1e-8)
+                           for key in ('prior_close', 'resistance20'))):
+            return None
+        start, published = setup['trigger_bar_at'], setup['trigger_at']
+        completed = start + MINUTE
+        if (start % MINUTE or setup['candidate_at'] >= start - 2 * MINUTE
+                or not completed <= published <= clock.timestamp() <= completed + MAX_TRIGGER_AGE
+                or setup['expected_entry_at'] != _next_open(published)
+                or utc_time(setup['candidate_at']).astimezone(EASTERN).date() != clock.astimezone(EASTERN).date()
+                or quoted.timestamp() < start or not 0 <= (clock - quoted).total_seconds() <= 30):
+            return None
+        price, trigger = quote['current_price'], setup['trigger_price']
+        support, level, stop = setup['support'], setup['reclaim_level'], setup['initial_stop']
+        if (not ref['prior_close'] < support <= level < trigger < ref['resistance20']
+                or not isclose(stop, support * (1 - STOP_BUFFER), rel_tol=1e-9)
+                or not level < price <= trigger * (1 + PREBREAKOUT_MAX_CHASE)
+                or (quoted.timestamp() < completed and not isclose(price, trigger, rel_tol=1e-9))):
+            return None
+        terms = {**ref, 'cost_bps_per_side': cost_bps}
+        trigger_rr = _reward_risk(terms, trigger, stop)
+        live_rr = _reward_risk(terms, price, stop)
+        if (min(trigger_rr, live_rr) < MIN_MODELED_REWARD_RISK
+                or not isclose(trigger_rr, setup['trigger_reward_risk'], rel_tol=1e-6)):
+            return None
+    except (KeyError, OSError, OverflowError, TypeError, ValueError):
+        return None
+    return {**terms, 'version': PREBREAKOUT, 'stage': 'triggered', 'symbol': setup['symbol'], 'feed': feed,
+            **{key: setup[key] for key in (*price_fields, *time_fields)},
+            'live_price': price, 'live_reward_risk': live_rr, 'quote_observed_at': quoted.isoformat()}
 
 
 class GapRetestShadow:
@@ -487,6 +541,7 @@ class GapRetestShadow:
             for symbol in symbols
         }
         counts = {version: Counter() for version in VERSIONS}
+        early_entry_setups = []
         with closing(sqlite3.connect(self.path, timeout=3)) as conn, conn:
             conn.execute('BEGIN IMMEDIATE')
             current = self._load(conn, day)
@@ -514,8 +569,11 @@ class GapRetestShadow:
                     if row is not None and row != saved:
                         self._save(conn, day, version, symbol, row)
                         counts[version][row['stage']] += 1
+                        if version == PREBREAKOUT and row['stage'] == 'triggered':
+                            early_entry_setups.append(row)
         changed = {version: dict(totals) for version, totals in counts.items() if totals}
         if changed:
             self.logger.info('Entry and exit shadow studies %s stages %s', day.isoformat(), changed)
         return {'status': 'recorded' if any(completed.values()) else 'no_completed_data', 'session_date': day.isoformat(),
-                'symbols': len(symbols), 'changes': dict(sum(counts.values(), Counter())), 'changes_by_version': changed}
+                'symbols': len(symbols), 'changes': dict(sum(counts.values(), Counter())), 'changes_by_version': changed,
+                'early_entry_setups': early_entry_setups}

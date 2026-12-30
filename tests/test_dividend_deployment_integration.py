@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -106,6 +107,30 @@ class DividendDeploymentIntegrationTests(unittest.TestCase):
             daily_digest_runner.run_dividend_portfolio_worker(monitor, stop)
         monitor.scan.assert_called_once_with()
         stop.wait.assert_called_once_with(299)
+
+    def test_shadow_worker_forwards_committed_setup_to_research(self):
+        from gap_retest_shadow import PREBREAKOUT
+
+        opened = datetime(2026, 12, 30, 14, 30, tzinfo=timezone.utc)
+        bounds = (opened, opened+timedelta(hours=6, minutes=30))
+        evidence = [{'version': PREBREAKOUT, 'symbol': 'IBM', 'stage': 'triggered'}]
+        monitor = Mock(config=SimpleNamespace(SWING_MOMENTUM_WATCH_ENABLED=True))
+        monitor.clock.return_value = opened+timedelta(minutes=22)
+        monitor.momentum_session_bounds.return_value = bounds
+        monitor.momentum_watch_references.return_value = {'IBM': {'reference_date': '2026-12-29'}}
+        stop = Mock()
+        stop.is_set.side_effect = [False, True]
+        with patch.object(daily_digest_runner, 'MarketCalendar') as calendar, \
+             patch('data_provider.MarketDataProvider'), \
+             patch('gap_retest_shadow.GapRetestShadow') as study:
+            calendar.return_value.exchange_sessions.return_value = [
+                {'date': '2026-12-29', 'open': '09:30', 'close': '16:00'}]
+            study.return_value.scan.return_value = {'early_entry_setups': evidence}
+            daily_digest_runner.run_gap_retest_shadow_worker(monitor, stop)
+
+        study.return_value.scan.assert_called_once_with({'IBM': {'reference_date': '2026-12-29'}}, *bounds)
+        monitor.record_early_entry_setups.assert_called_once_with(evidence)
+        monitor.scan.assert_not_called()
 
 
 if __name__ == '__main__':

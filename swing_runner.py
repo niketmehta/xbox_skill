@@ -330,6 +330,13 @@ class SwingCampaignMonitor:
                 self._momentum_watch = MomentumWatch(self.config)
             return self._momentum_watch
 
+    def record_early_entry_setups(self, setups):
+        """Offer newly saved shadow signals to the existing quote watch."""
+        if (not setups or not getattr(self.config, 'SWING_MOMENTUM_WATCH_ENABLED', False)
+                or not getattr(self.config, 'SWING_MOMENTUM_PRECURSOR_ENABLED', True)):
+            return 0
+        return self._momentum_service().record_early_entry_setups(setups, self.clock())
+
     def momentum_watch_references(self, now=None):
         """Read shared completed-session levels without downloading daily frames."""
         try:
@@ -449,10 +456,13 @@ class SwingCampaignMonitor:
         if owner is None:
             return False
         watch = self._momentum_service()
+        early_only = triggers[0]['phase'] == 'reclaim'
+        source = 'early_entry_watch' if early_only else 'momentum_watch'
+
         def refresh():
             try:
                 now = self.clock()
-                fresh = [item for item in triggers if watch.valid_quote(item['quote'], now)]
+                fresh = [item for item in triggers if watch.valid_trigger(item, now)]
                 if not fresh:
                     return
                 watch.mark_started(fresh, now)
@@ -460,15 +470,16 @@ class SwingCampaignMonitor:
                 research = engine.get_top_recommendations(
                     symbols=[item['symbol'] for item in fresh], horizon='WEEK', limit=len(fresh),
                     universe_size=len(fresh), quote_contexts={item['symbol']: item['quote'] for item in fresh},
-                    as_of=now, source='momentum_watch')
-                if isinstance(research, dict) and research.get('run_id'):
+                    as_of=now, source=source)
+                if not early_only and isinstance(research, dict) and research.get('run_id'):
                     execution = self.scan(research_run_id=research['run_id'], deliver=False)
                     self._remember_momentum_retry(research, execution)
                 # Recorded fills already have durable campaign signals. Do not
                 # send routine per-ticker research receipts from the watch lane.
             except Exception as error:
                 self.logger.error('Targeted momentum research failed (%s)', type(error).__name__)
-                self._queue_research_failure()
+                if not early_only:
+                    self._queue_research_failure()
             finally:
                 self._release_lease('campaign_research_lock', owner)
         self.research_thread = threading.Thread(target=refresh, daemon=True)
@@ -506,7 +517,7 @@ class SwingCampaignMonitor:
                     self._start_research()
                 return {'status': 'awaiting_versioned_broad_research', 'rescored': 0}
             watch = self._momentum_service()
-            selected = watch.select(references)
+            selected = watch.select(references, now=now)
             quotes = self._context().data_provider.get_live_quotes([item['symbol'] for item in selected])
             observed_now = self.clock()
             # Never use a previous session's observation as premarket evidence.
@@ -523,7 +534,8 @@ class SwingCampaignMonitor:
                     self.logger.warning('Momentum catalyst context unavailable (%s)', type(error).__name__)
             triggers = watch.observe(selected, quotes, observed_now, catalysts=catalysts)
             limit = max(1, min(2, int(getattr(self.config, 'SWING_MOMENTUM_RESCORE_LIMIT', 2))))
-            chosen = triggers[:limit]
+            early_only = bool(triggers and triggers[0]['phase'] == 'reclaim')
+            chosen = [item for item in triggers if (item['phase'] == 'reclaim') == early_only][:limit]
             started = self._start_momentum_research(chosen) if chosen else False
             return {'status': 'rescoring' if started else 'watching', 'watched': len(selected),
                     'triggered': [item['symbol'] for item in triggers],

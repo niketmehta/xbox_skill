@@ -45,9 +45,9 @@ class SwingLearningTests(unittest.TestCase):
                          '(run_id TEXT PRIMARY KEY,generated_at TEXT,payload_json TEXT)')
         self.run_history('morning', stamp(21, 14, 15), recommendations=[])
 
-    def run_history(self, run_id, generated, recommendations=None, candidates=None, universe=None):
+    def run_history(self, run_id, generated, recommendations=None, candidates=None, universe=None, **metadata):
         payload = {'recommendations': recommendations or [], 'candidate_snapshot': candidates or [],
-                   'universe': universe or []}
+                   'universe': universe or [], **metadata}
         with closing(sqlite3.connect(self.memory)) as conn, conn:
             conn.execute('INSERT OR REPLACE INTO recommendation_runs VALUES (?,?,?)',
                          (run_id, generated.isoformat(), json.dumps(payload)))
@@ -147,6 +147,8 @@ class SwingLearningTests(unittest.TestCase):
         self.run_history('midday', stamp(21, 17), recommendations=[{'symbol': 'BBB'}],
                          candidates=[{'symbol': 'DDD', 'action': 'WAIT', 'objections': ['trend weak'],
                                       'sector': 'Technology'}], universe=['AAA', 'BBB', 'DDD'])
+        self.run_history('study', stamp(21, 18), recommendations=[{'symbol': 'DDD'}],
+                         source='early_entry_watch')
         self.run_history('late', stamp(21, 22), recommendations=[{'symbol': 'DDD'}])
         self.trade(symbol='HELD', exit_price=None, exit_fee=None, exit_time=None, realized_pnl=None)
         self.provider.get_market_movers.return_value = [

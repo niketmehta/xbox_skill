@@ -55,9 +55,9 @@ class SwingScannerTests(unittest.TestCase):
         self.assertEqual(period, "1y")
         return self.market if symbol == "SPY" else self.stock
 
-    def _run(self, generated_at="2027-01-04T15:30:00Z", picks=None, snapshot=None):
+    def _run(self, generated_at="2027-01-04T15:30:00Z", picks=None, snapshot=None, **metadata):
         payload = {"recommendations": picks if picks is not None else [self._pick()],
-                   "candidate_snapshot": snapshot or []}
+                   "candidate_snapshot": snapshot or [], **metadata}
         with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("INSERT INTO recommendation_runs VALUES (?, ?)",
                          (generated_at, json.dumps(payload)))
@@ -154,6 +154,18 @@ class SwingScannerTests(unittest.TestCase):
         self.scanner.scan(self.now)
         entries, _, _ = self._scan_arguments()
         self.assertEqual([entry["symbol"] for entry in entries], ["LATEST"])
+
+    def test_experimental_score_cannot_fund_or_supersede_regular_research(self):
+        self._run(picks=[self._pick('ABC'), self._pick('OTHER')], run_id='broad')
+        self._run('2027-01-04T15:48:00Z', picks=[self._pick('ABC')], run_id='momentum',
+                  source='momentum_watch')
+        self._run('2027-01-04T15:56:00Z', picks=[self._pick('NEW'), self._pick('OTHER'), self._pick('ABC')],
+                  run_id='study', source='early_entry_watch')
+
+        self.assertEqual([row['symbol'] for row in self.scanner._latest_candidates(self.now)], ['ABC'])
+        self.assertEqual([row['symbol'] for row in self.scanner._latest_candidates(self.now, 'momentum')], ['ABC'])
+        self.assertEqual(self.scanner._latest_candidates(self.now, 'study'), [])
+        self.assertEqual(self.scanner._held_rotation_research(['OTHER'], self.now)['OTHER']['research_run_id'], 'broad')
 
     def test_fresh_price_cannot_predate_recommendation(self):
         self._run("2027-01-04T15:59:30Z")

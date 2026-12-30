@@ -641,12 +641,18 @@ class MarketDataProvider:
                 _, _, price, kind, metadata = max(choices, key=lambda row: (row[0], row[1]))
                 previous_bar = item.get('prevDailyBar') if isinstance(item.get('prevDailyBar'), dict) else {}
                 previous = positive(previous_bar.get('c'))
-                quotes[symbol] = {'symbol': symbol, 'current_price': price,
-                    'previous_close': previous,
+                identity = {'symbol': symbol, 'previous_close': previous, 'source': 'alpaca_snapshot',
+                            'feed': self.config.ALPACA_DATA_FEED or 'iex'}
+                quotes[symbol] = {**identity, 'current_price': price,
                     'change_percent': (price/previous-1)*100 if previous is not None else None,
-                    'quote_kind': kind,
-                    'source': 'alpaca_snapshot', 'feed': self.config.ALPACA_DATA_FEED or 'iex',
-                    **metadata}
+                    'quote_kind': kind, **metadata}
+                # Keep the reported trade available for research rules that need it.
+                # The ticker may still display the more recent indicative midpoint.
+                if kind == 'bid_ask_midpoint' and traded is not None and trade_meta['data_status'] != 'unavailable':
+                    quotes[symbol]['latest_trade_quote'] = {
+                        **identity, 'current_price': traded, 'quote_kind': 'latest_trade',
+                        'change_percent': (traded/previous-1)*100 if previous is not None else None,
+                        **trade_meta}
             return quotes
         except (requests.RequestException, ValueError, TypeError, OverflowError) as error:
             self.logger.warning('Dashboard snapshot unavailable (%s)', type(error).__name__)

@@ -598,7 +598,9 @@ def run_gap_retest_shadow_worker(monitor, stop):
                          if verified_day == day and watch[symbol].get('reference_date') == previous_session}
                 if shadow is None:
                     shadow = GapRetestShadow(monitor.config, MarketDataProvider(), clock=monitor.clock)
-                shadow.scan(watch, *bounds)
+                result = shadow.scan(watch, *bounds)
+                if getattr(monitor.config, 'SWING_MOMENTUM_WATCH_ENABLED', False) and result.get('early_entry_setups'):
+                    monitor.record_early_entry_setups(result['early_entry_setups'])
         except Exception as error:
             logger.warning('Entry and exit studies will retry (%s)', type(error).__name__)
         stop.wait(max(1, 60 - (time.monotonic() - started)))

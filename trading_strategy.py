@@ -82,6 +82,17 @@ class TradingStrategy:
             fundamental_signal = self._fundamentals_strategy(symbol)
             rs_signal = self._relative_strength_strategy(symbol, horizon)
             momentum_watch = self._momentum_watch_setup(data, quote, horizon=horizon, as_of=clock)
+            if (quote_context is not None and momentum_watch.get('eligible')
+                    and 'early_entry_setup' in quote):
+                from gap_retest_shadow import validate_reclaim_quote
+
+                reclaim = validate_reclaim_quote(
+                    quote, {'reference_date': momentum_watch['reference_session_date'],
+                            'prior_close': momentum_watch['prior_close'],
+                            'resistance20': momentum_watch['resistance_20']}, clock,
+                    feed=quote['feed'], cost_bps=getattr(self.config, 'SWING_CAMPAIGN_COST_BPS', 5))
+                if reclaim:
+                    momentum_watch['early_entry_setup'] = reclaim
             breakout_signal['momentum_watch'] = momentum_watch
 
             # Combine all 6
@@ -211,6 +222,7 @@ class TradingStrategy:
                     old_volume_time = volume_time.isoformat()
             except (TypeError, ValueError, OverflowError):
                 pass
+            quote.pop('early_entry_setup', None)
             quote.update(context)
             quote.update(current_price=price, observed_at=observed.isoformat(),
                          timestamp=observed.floor('us').to_pydatetime(), research_quote_override=True,
@@ -938,15 +950,21 @@ class TradingStrategy:
 
         base_score = weighted_score
         reinforcement = 0.0
+        reinforcement_source = None
         setup = breakout.get('momentum_watch') or {}
         if (horizon == 'WEEK' and final_signal == 'BUY' and buy_count >= 2
                 and breakout.get('signal') == 'HOLD'
                 and getattr(getattr(self, 'config', None), 'SWING_MOMENTUM_PRECURSOR_ENABLED', False)
-                and setup.get('eligible') is True and setup.get('setup_qualified') is True):
+                and setup.get('eligible') is True):
             # The evidence adds no seventh vote and cannot flip HOLD/SELL.
-            # An actual breakout already receives its existing breakout weight.
-            reinforcement = 4.0
-            weighted_score = min(1.0, weighted_score + reinforcement/100)
+            # One overlay covers either setup; an actual breakout has its own leg.
+            if setup.get('early_entry_setup'):
+                reinforcement_source = 'prebreakout_reclaim'
+            elif setup.get('setup_qualified') is True:
+                reinforcement_source = 'completed_session_contraction'
+            if reinforcement_source:
+                reinforcement = 4.0
+                weighted_score = min(1.0, weighted_score + reinforcement/100)
 
         if abs(weighted_score) > 0.12:
             self.logger.info(
@@ -961,7 +979,8 @@ class TradingStrategy:
             'base_score': base_score,
             'base_strength': min(abs(base_score) * 100, 100),
             'setup_reinforcement_points': reinforcement,
-            'score_version': 'six_leg_setup_v1',
+            'setup_reinforcement_source': reinforcement_source,
+            'score_version': 'six_leg_setup_v2',
             'individual_signals': signals,
             'buy_agreement': buy_count,
             'sell_agreement': sell_count,
@@ -1123,6 +1142,7 @@ class TradingStrategy:
                 'version': combined_signal.get('score_version', 'six_leg_v1'),
                 'base_strength': combined_signal.get('base_strength', signal_strength),
                 'setup_reinforcement_points': combined_signal.get('setup_reinforcement_points', 0.0),
+                'setup_reinforcement_source': combined_signal.get('setup_reinforcement_source'),
                 'adjusted_strength': signal_strength,
                 'calibrated_probability': False,
             },

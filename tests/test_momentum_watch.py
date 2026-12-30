@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from gap_retest_shadow import PREBREAKOUT, STOP_BUFFER, _next_open, _reward_risk
 from momentum_watch import MomentumWatch
 import test_research_paper_flow as flow
 
@@ -26,6 +27,21 @@ def quote(price, now=NOW, **changes):
     return {'current_price': price, 'observed_at': now.isoformat(), 'source': 'alpaca_snapshot',
             'feed': 'iex', 'data_status': 'available', 'is_stale': False,
             'quote_kind': 'latest_trade', **changes}
+
+
+def prebreakout(ref=None, now=NOW):
+    ref = ref or reference()
+    prior_close = ref['prior_close']
+    support, level, trigger = (round(prior_close+offset, 2) for offset in (.06, .07, .08))
+    completed = now.replace(second=0, microsecond=0)
+    stop = support*(1-STOP_BUFFER)
+    terms = {**ref, 'cost_bps_per_side': 5}
+    return {**terms, 'version': PREBREAKOUT, 'stage': 'triggered', 'feed': 'iex',
+            'candidate_at': (completed-timedelta(minutes=5)).timestamp(),
+            'trigger_bar_at': (completed-timedelta(minutes=1)).timestamp(),
+            'trigger_at': now.timestamp(), 'expected_entry_at': _next_open(now.timestamp()),
+            'trigger_price': trigger, 'support': support, 'reclaim_level': level, 'initial_stop': stop,
+            'trigger_reward_risk': _reward_risk(terms, trigger, stop)}
 
 
 class MomentumWatchTests(unittest.TestCase):
@@ -103,6 +119,31 @@ class MomentumWatchTests(unittest.TestCase):
         result = self.watch.observe(refs, rows, NOW, catalysts=news)
         self.assertEqual([item['symbol'] for item in result], ['CROSS', 'NEWS', 'NEAR'])
 
+    def test_reclaim_is_prioritized_and_uses_reported_trade_without_requeueing(self):
+        refs = {str(index): reference('S'+str(index), current_price=100.9) for index in range(65)}
+        refs['ABC'] = reference(current_price=99.09)
+        setup = prebreakout(refs['ABC'])
+        self.assertEqual(self.watch.record_early_entry_setups([setup], NOW), 1)
+        self.assertEqual(self.watch.select(refs, now=NOW)[0]['symbol'], 'ABC')
+        indicative = quote(102.5, quote_kind='bid_ask_midpoint',
+                           latest_trade_quote=quote(99.09, NOW-timedelta(seconds=10), symbol='ABC'))
+        triggers = self.watch.observe([refs['ABC']], {'ABC': indicative}, NOW)
+        self.assertEqual([row['phase'] for row in triggers], ['reclaim'])
+        self.assertEqual(triggers[0]['quote']['current_price'], 99.09)
+        self.assertEqual(triggers[0]['quote']['early_entry_setup']['trigger_bar_at'], setup['trigger_bar_at'])
+        self.watch.mark_started(triggers, NOW)
+        later = NOW+timedelta(seconds=20)
+        self.assertEqual(self.watch.observe([refs['ABC']], {'ABC': quote(99.09, later, symbol='ABC')}, later), [])
+
+    def test_reclaim_fails_with_only_midpoint_or_fading_trade_and_expires(self):
+        ref = reference(current_price=99.09)
+        self.watch.record_early_entry_setups([prebreakout(ref)], NOW)
+        self.assertEqual(self.watch.observe([ref], {'ABC': quote(99.09, quote_kind='bid_ask_midpoint')}, NOW), [])
+        later = NOW+timedelta(seconds=20)
+        self.assertEqual(self.watch.observe([ref], {'ABC': quote(99.05, later, symbol='ABC')}, later), [])
+        stale = NOW+timedelta(seconds=51)
+        self.assertEqual(self.watch.observe([ref], {'ABC': quote(99.09, stale, symbol='ABC')}, stale), [])
+
 
 class MomentumMonitorFlowTests(unittest.TestCase):
     def setUp(self):
@@ -164,6 +205,30 @@ class MomentumMonitorFlowTests(unittest.TestCase):
         with patch.object(self.monitor, 'scan', return_value={'scan_skipped': 'another monitor is running'}):
             self.monitor._retry_momentum_once(NOW, self.monitor.momentum_session_bounds(NOW))
         self.assertIn('targeted', self.monitor._momentum_pending)
+
+    def test_shadow_reclaim_gets_saved_week_research_without_funding(self):
+        ref = reference(prior_close=100)
+        self.fixture.provider.get_live_quotes.return_value = {'ABC': quote(100.09, symbol='ABC')}
+        engine = self.fixture.agent.recommendation_engine
+
+        def rescore(**options):
+            self.assertEqual(options['symbols'], ['ABC'])
+            self.assertEqual(options['source'], 'early_entry_watch')
+            self.assertEqual(options['horizon'], 'WEEK')
+            self.assertEqual(options['quote_contexts']['ABC']['early_entry_setup']['live_price'], 100.09)
+            return self.fixture.save('early-only', generated_at=self.fixture.now)
+
+        engine.get_top_recommendations = Mock(side_effect=rescore)
+        self.assertEqual(self.monitor.record_early_entry_setups([prebreakout(ref)]), 1)
+        with patch.object(self.monitor, 'scan', wraps=self.monitor.scan) as scan:
+            self.assertEqual(self.monitor.watch_momentum_once()['rescored'], 1)
+            self.monitor.research_thread.join(timeout=5)
+            scan.assert_not_called()
+        self.assertEqual(engine.get_top_recommendations.call_count, 1)
+        self.assertIsNotNone(self.monitor._research_payload('early-only'))
+        self.assertEqual(self.fixture.campaign.status(NOW)['positions'], [])
+        self.fixture.provider.get_live_quotes.assert_called_once_with(['ABC'])
+        self.fixture.notifications.send_openclaw_whatsapp.assert_not_called()
 
     def test_busy_initial_handoff_remembers_only_eligible_symbols_from_the_saved_batch(self):
         payload = self.fixture.save('fast-busy', picks=[self.fixture.pick('ABC')], generated_at=NOW)

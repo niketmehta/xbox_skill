@@ -11,6 +11,8 @@ import threading
 
 import pandas as pd
 
+from gap_retest_shadow import MAX_TRIGGER_AGE, MINUTE, PREBREAKOUT, validate_reclaim_quote
+
 
 SYMBOL = re.compile(r'^[A-Z][A-Z0-9.\-]{0,11}$')
 
@@ -52,6 +54,45 @@ class MomentumWatch:
         self._lock = threading.RLock()
         self._states = {}
         self._pending = {}
+        self._early_setups = {}
+
+    @staticmethod
+    def _early_age_valid(setup, now):
+        try:
+            bar_start = _number(setup.get('trigger_bar_at'))
+            trigger = _number(setup.get('trigger_at'))
+            current = _stamp(now).timestamp()
+            return (bar_start is not None and trigger is not None
+                    and bar_start + MINUTE <= trigger <= current
+                    and current - (bar_start + MINUTE) <= MAX_TRIGGER_AGE)
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return False
+
+    def record_early_entry_setups(self, setups, now):
+        """Accept new shadow-study triggers without retaining stale observations."""
+        if not isinstance(setups, (list, tuple)):
+            return 0
+        feed = str(getattr(self.config, 'ALPACA_DATA_FEED', '') or 'iex').lower()
+        accepted = 0
+        with self._lock:
+            self._early_setups = {symbol: setup for symbol, setup in self._early_setups.items()
+                                  if self._early_age_valid(setup, now)}
+            for setup in setups:
+                if not isinstance(setup, dict):
+                    continue
+                symbol = setup.get('symbol')
+                if not (isinstance(symbol, str) and SYMBOL.fullmatch(symbol)
+                        and setup.get('version') == PREBREAKOUT and setup.get('stage') == 'triggered'
+                        and setup.get('feed') == feed and self._early_age_valid(setup, now)):
+                    continue
+                existing = self._early_setups.get(symbol)
+                if existing and float(existing['trigger_bar_at']) >= float(setup['trigger_bar_at']):
+                    continue
+                self._early_setups[symbol] = dict(setup)
+                accepted += 1
+            self._early_setups = dict(sorted(self._early_setups.items(),
+                                      key=lambda item: float(item[1]['trigger_bar_at']), reverse=True)[:50])
+        return accepted
 
     def references(self, db_path, now):
         """Current-session completed reference levels; SELECT only, no fabrication."""
@@ -120,13 +161,18 @@ class MomentumWatch:
                 'source_run_id': run_id, 'generated_at': generated.isoformat()}
         return result
 
-    def select(self, references):
+    def select(self, references, now=None):
         focused = set(focus_symbols(self.config))
         limit = max(1, min(50, int(getattr(self.config, 'SWING_MOMENTUM_WATCH_LIMIT', 40))))
+        with self._lock:
+            early = {symbol for symbol, setup in self._early_setups.items() if now is not None
+                     and self._early_age_valid(setup, now) and symbol in references
+                     and setup.get('reference_date') == references[symbol].get('reference_date')}
         def rank(item):
             price, level = item.get('current_price'), item['resistance20']
             distance = abs(price/level-1) if price else float('inf')
-            return (item['symbol'] not in focused, distance, not item.get('setup_qualified'), item['symbol'])
+            return (item['symbol'] not in focused, item['symbol'] not in early,
+                    distance, not item.get('setup_qualified'), item['symbol'])
         return sorted(references.values(), key=rank)[:limit]
 
     def valid_quote(self, quote, now):
@@ -151,6 +197,28 @@ class MomentumWatch:
             return event if 0 <= age <= 1800 else None
         except (ValueError, TypeError, OverflowError):
             return None
+
+    def _verified_reclaim(self, quote, reference, now):
+        return validate_reclaim_quote(quote, reference, now,
+                                      feed=str(getattr(self.config, 'ALPACA_DATA_FEED', '') or 'iex').lower(),
+                                      cost_bps=getattr(self.config, 'SWING_CAMPAIGN_COST_BPS', 5))
+
+    def _reclaim_quote(self, quote, reference, state, now):
+        setup = self._early_setups.get(reference['symbol'])
+        if (not setup or state.get('rescored_reclaim') == setup['trigger_bar_at']
+                or not self._early_age_valid(setup, now)):
+            return None
+        trade = quote if quote.get('quote_kind') == 'latest_trade' else quote.get('latest_trade_quote')
+        if not self.valid_quote(trade, now):
+            return None
+        context = {**trade, 'early_entry_setup': setup}
+        evidence = self._verified_reclaim(context, reference, now)
+        return {**context, 'early_entry_setup': evidence} if evidence else None
+
+    def valid_trigger(self, item, now):
+        quote = item['quote']
+        return self.valid_quote(quote, now) and (
+            item['phase'] != 'reclaim' or self._verified_reclaim(quote, item['reference'], now) is not None)
 
     def observe(self, references, quotes, now, catalysts=None):
         now = _stamp(now)
@@ -186,6 +254,7 @@ class MomentumWatch:
                 previous_phase = state.get('phase')
                 if new_observation:
                     state.update(previous_price=price, observed_at=observed, phase=phase)
+                reclaim_quote = self._reclaim_quote(quote, ref, state, now)
                 event = self._catalyst(catalysts.get(symbol) if isinstance(catalysts, dict) else None, now)
                 prior = ref['prior_close']
                 news_window = prior <= price <= prior*1.02 and price <= level*(1+self.EXTENSION_PCT)
@@ -193,14 +262,19 @@ class MomentumWatch:
                 pending = self._pending.get(symbol)
                 if pending and pending['phase'] == 'cross' and phase != 'cross':
                     self._pending.pop(symbol, None)
-                    continue
+                    pending = None
+                    if not reclaim_quote:
+                        continue
                 if pending and pending['phase'] == 'approach' and phase == 'outside':
                     self._pending.pop(symbol, None)
                     pending = None
                 if pending and pending['phase'] == 'catalyst' and (not news_edge or not news_window):
                     self._pending.pop(symbol, None)
                     pending = None
-                if phase == 'outside' and not news_edge:
+                if pending and pending['phase'] == 'reclaim' and not reclaim_quote:
+                    self._pending.pop(symbol, None)
+                    pending = None
+                if phase == 'outside' and not (news_edge or reclaim_quote):
                     self._pending.pop(symbol, None)
                     continue
                 last = state.get('last_rescore_at')
@@ -208,26 +282,30 @@ class MomentumWatch:
                 progressed = bool(new_observation and old_price and price >= old_price*(1+self.MIN_PROGRESS_PCT))
                 crossed = new_observation and phase == 'cross' and previous is not None and previous <= level
                 entered = new_observation and phase == 'approach' and previous_phase != 'approach'
-                bypass = (crossed and state.get('last_rescore_phase') in {'approach', 'catalyst'}
+                bypass = (crossed and state.get('last_rescore_phase') in {'approach', 'catalyst', 'reclaim'}
                           and not state.get('cross_override_used') and progressed)
                 due = last is None or (now-last).total_seconds() >= cooldown
                 ordinary = phase != 'outside' and ((due and (crossed or entered or progressed)) or bypass)
-                if not pending and not (ordinary or (due and news_edge)):
+                if not pending and not (ordinary or (due and (news_edge or reclaim_quote))):
                     continue
-                trigger_phase = (phase if ordinary else pending['phase'] if pending else 'catalyst')
-                self._pending[symbol] = {'symbol': symbol, 'phase': trigger_phase, 'price': price,
-                    'quote': dict(quote), 'reference': dict(ref), 'observed_at': observed.isoformat(),
+                trigger_phase = phase if ordinary else pending['phase'] if pending else 'catalyst'
+                chosen_quote = quote
+                if reclaim_quote and trigger_phase != 'cross':
+                    trigger_phase, chosen_quote = 'reclaim', reclaim_quote
+                self._pending[symbol] = {'symbol': symbol, 'phase': trigger_phase,
+                    'price': _number(chosen_quote['current_price']),
+                    'quote': dict(chosen_quote), 'reference': dict(ref), 'observed_at': chosen_quote['observed_at'],
                     'cross_override': bypass or bool(pending and pending['cross_override']), 'focus': symbol in focused,
-                    'catalyst': dict(event) if news_edge else None}
+                    'catalyst': dict(event) if news_edge and trigger_phase != 'reclaim' else None}
             return self.pending(now)
 
     def pending(self, now):
         with self._lock:
             self._pending = {key: value for key, value in self._pending.items()
-                             if self.valid_quote(value['quote'], now)
+                             if self.valid_trigger(value, now)
                              and (value['phase'] != 'catalyst' or self._catalyst(value.get('catalyst'), now))}
             return sorted(self._pending.values(), key=lambda item: (
-                {'cross': 0, 'catalyst': 1, 'approach': 2}.get(item['phase'], 3), not item['focus'],
+                {'cross': 0, 'reclaim': 1, 'catalyst': 2, 'approach': 3}.get(item['phase'], 4), not item['focus'],
                 abs(item['price']/item['reference']['resistance20']-1), item['symbol']))
 
     def mark_started(self, triggers, now):
@@ -236,8 +314,10 @@ class MomentumWatch:
                 state = self._states[item['symbol']]
                 if item['cross_override']:
                     state['cross_override_used'] = True
-                elif item['phase'] in {'approach', 'catalyst'}:
+                elif item['phase'] in {'approach', 'catalyst', 'reclaim'}:
                     state['cross_override_used'] = False
+                if item['phase'] == 'reclaim':
+                    state['rescored_reclaim'] = item['quote']['early_entry_setup']['trigger_bar_at']
                 if item.get('catalyst'):
                     consumed = state.setdefault('consumed_catalysts', set())
                     consumed.add(item['catalyst']['id'])

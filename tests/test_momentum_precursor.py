@@ -10,11 +10,13 @@ import warnings
 import numpy as np
 import pandas as pd
 
+from gap_retest_shadow import GapRetestShadow, PREBREAKOUT, validate_reclaim_quote
 from recommendation_engine import TopRecommendationEngine
 from trading_strategy import TradingStrategy
 
 
 NOW = datetime(2026, 12, 30, 16, tzinfo=timezone.utc)
+RECLAIM_NOW = NOW - timedelta(hours=1) + timedelta(seconds=13)
 
 
 def stock_frame(count=60):
@@ -44,6 +46,25 @@ def quote(**changes):
 
 def leg(signal='HOLD', strength=0, **changes):
     return {'signal': signal, 'strength': strength, **changes}
+
+
+def reclaim_setup():
+    completed = RECLAIM_NOW.replace(second=0).timestamp()
+    minute = int(completed - 60)
+    row = {'symbol': 'AAA', 'feed': 'iex', 'version': PREBREAKOUT, 'stage': 'watching',
+           'candidate_at': minute - 181, 'reference_date': '2026-12-29',
+           'prior_close': 99.4, 'resistance20': 104, 'cost_bps_per_side': 5}
+    bars = {
+        minute - 120: {'t': minute - 120, 'o': 100.08, 'l': 100.05, 'c': 100.36, 'h': 100.40},
+        minute - 60: {'t': minute - 60, 'o': 100.30, 'l': 100.20, 'c': 100.23, 'h': 100.30},
+        minute: {'t': minute, 'o': 100.26, 'l': 100.22, 'c': 100.40, 'h': 100.50},
+    }
+    return GapRetestShadow._prebreakout_watch(row, bars, completed-30*60, completed+6*60*60, completed+8)
+
+
+def reclaim_quote(**changes):
+    return quote(current_price=100.44, observed_at=(RECLAIM_NOW-timedelta(seconds=1)).isoformat(),
+                 early_entry_setup=reclaim_setup(), **changes)
 
 
 class MomentumSetupEvidenceTests(unittest.TestCase):
@@ -146,6 +167,17 @@ class BoundedSetupReinforcementTests(unittest.TestCase):
         self.assertEqual(result['setup_reinforcement_points'], 0)
         self.assertEqual(result['base_strength'], result['strength'])
 
+    def test_intraday_and_daily_setups_share_one_reinforcement(self):
+        self.watch['early_entry_setup'] = reclaim_setup()
+        scored = self.combine()
+        self.assertAlmostEqual(scored['strength'] - scored['base_strength'], 4)
+        self.assertEqual(scored['setup_reinforcement_source'], 'prebreakout_reclaim')
+        self.assertEqual(scored['buy_agreement'], 2)
+        self.assertEqual(self.combine(breakout=leg('BUY', 100, momentum_watch=self.watch))
+                         ['setup_reinforcement_points'], 0)
+        self.assertEqual(self.combine(momentum=leg('HOLD'), rs=leg('BUY', 100))
+                         ['setup_reinforcement_points'], 0)
+
     def test_setup_cannot_flip_single_leg_hold_or_bearish_direction(self):
         for momentum, rs in ((leg('BUY', 100), leg()), (leg('SELL', 100), leg('SELL', 100))):
             with self.subTest(momentum=momentum, rs=rs):
@@ -233,6 +265,71 @@ class FreshResearchQuoteTests(unittest.TestCase):
         self.assertEqual(strategy._momentum_strategy.call_args.args[1]['current_price'], 99.7)
         strategy.data_provider.get_real_time_quote.assert_not_called()
         fills.assert_not_called()
+
+
+class LiveReclaimEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.ref = {'reference_date': '2026-12-29', 'prior_close': 99.4, 'resistance20': 104}
+
+    def validate(self, value=None, ref=None, now=RECLAIM_NOW, cost_bps=5):
+        return validate_reclaim_quote(reclaim_quote() if value is None else value,
+                                      self.ref if ref is None else ref, now, feed='iex', cost_bps=cost_bps)
+
+    def test_uses_completed_study_trigger_and_recalculates_live_reward(self):
+        setup = self.validate()
+        self.assertEqual(setup['stage'], 'triggered')
+        self.assertEqual(setup['trigger_price'], 100.40)
+        self.assertEqual(setup['live_price'], 100.44)
+        self.assertGreater(setup['live_reward_risk'], 2)
+        self.assertLess(setup['live_reward_risk'], setup['trigger_reward_risk'])
+
+    def test_rejects_aged_forged_or_conflicting_trade_evidence(self):
+        value = reclaim_quote()
+        setup = value['early_entry_setup']
+        for change in ({'current_price': 100.25}, {'current_price': 101},
+                       {'observed_at': (RECLAIM_NOW + timedelta(seconds=1)).isoformat()},
+                       {'observed_at': (RECLAIM_NOW - timedelta(seconds=31)).isoformat()},
+                       {'feed': 'sip'}, {'quote_kind': 'bid_ask_midpoint'}, {'symbol': 'BBB'},
+                       {'early_entry_setup': {**setup, 'expected_entry_at': setup['expected_entry_at'] - 60}},
+                       {'early_entry_setup': {**setup, 'trigger_at': setup['trigger_bar_at']+15}},
+                       {'early_entry_setup': {**setup, 'initial_stop': 100.19}},
+                       {'early_entry_setup': {**setup, 'trigger_reward_risk': 100}}):
+            with self.subTest(change=change):
+                self.assertIsNone(self.validate({**value, **change}))
+        self.assertIsNone(self.validate(ref={**self.ref, 'resistance20': 104.10}))
+        self.assertIsNone(self.validate(cost_bps=10))
+        stale_now = RECLAIM_NOW + timedelta(seconds=63)
+        self.assertIsNone(self.validate({**value, 'observed_at': stale_now.isoformat()}, now=stale_now))
+
+    def test_new_reclaim_refreshes_research_and_keeps_validated_evidence(self):
+        frame = stock_frame()
+        frame.loc[frame.index[-12], 'High'] = 104
+        strategy = TradingStrategy.__new__(TradingStrategy)
+        strategy.config = SimpleNamespace(ALPACA_DATA_FEED='iex', SWING_MOMENTUM_PRECURSOR_ENABLED=True,
+            MAX_POSITION_SIZE=5000, get_horizon_params=lambda horizon: {
+                'atr_sl_mult': 2, 'atr_tp_mult': 5, 'stop_loss_pct': .02, 'take_profit_pct': .05})
+        strategy.logger = Mock()
+        strategy.data_provider = SimpleNamespace(_quote_cache={}, get_daily_data=Mock(return_value=market_frame()))
+        strategy._get_data_for_horizon = Mock(return_value=frame)
+        strategy._get_market_regime = Mock(return_value={'position_multiplier': 1})
+        strategy._momentum_strategy = Mock(return_value=leg('BUY', 70))
+        strategy._mean_reversion_strategy = Mock(return_value=leg())
+        strategy._breakout_strategy = Mock(return_value=leg())
+        strategy._fundamentals_strategy = Mock(return_value=leg())
+        strategy._relative_strength_strategy = Mock(return_value=leg('BUY', 200/3))
+        strategy._assess_risk = Mock(return_value={'score': 0, 'level': 'LOW'})
+        strategy._get_macro_context = Mock(return_value={})
+        snapshot = reclaim_quote()
+        baseline = strategy.analyze_stock('AAA', quote_context={**snapshot, 'early_entry_setup': None}, as_of=RECLAIM_NOW)
+        rescored = strategy.analyze_stock('AAA', quote_context=snapshot, as_of=RECLAIM_NOW)
+        self.assertFalse(rescored['momentum_watch']['setup_qualified'])
+        self.assertEqual(rescored['momentum_watch']['early_entry_setup'], self.validate())
+        self.assertAlmostEqual(rescored['recommendation']['confidence']-baseline['recommendation']['confidence'], 4)
+        components = rescored['recommendation']['score_components']
+        self.assertEqual(components['setup_reinforcement_source'], 'prebreakout_reclaim')
+        self.assertFalse(components['calibrated_probability'])
+        chased = strategy.analyze_stock('AAA', quote_context={**snapshot, 'current_price': 101}, as_of=RECLAIM_NOW)
+        self.assertEqual(chased['recommendation']['confidence'], baseline['recommendation']['confidence'])
 
 
 class ResearchBatchContextTests(unittest.TestCase):

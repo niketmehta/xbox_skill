@@ -235,6 +235,19 @@ class GapRetestShadowTests(unittest.TestCase):
         self.scan(21)
         self.assertEqual(self.row()['reason'], 'next_open_outside_entry_range')
 
+    def test_only_newly_committed_prebreakout_trigger_is_passed_to_research(self):
+        self.prebreakout_candidate()
+        self.prebreakout_reclaim()
+
+        result = self.scan(19)
+
+        trigger, = result['early_entry_setups']
+        self.assertEqual(trigger, self.row())
+        self.assertEqual(trigger['version'], PREBREAKOUT)
+        self.assertEqual(trigger['stage'], 'triggered')
+        self.assertEqual(self.scan(19, seconds=20)['early_entry_setups'], [])
+        self.assertEqual(self.active.read_bytes(), b'paper portfolio')
+
     def test_shadow_lanes_share_one_fetch_and_keep_separate_evidence(self):
         self.opening()
         self.scan(1)

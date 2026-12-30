@@ -391,6 +391,8 @@ class SwingLearningJob:
                 payload = json.loads(row['payload_json'])
                 if not isinstance(payload, dict):
                     raise ValueError('recommendation payload is not an object')
+                if payload.get('source') == 'early_entry_watch':
+                    continue
                 runs.append(str(row['run_id']))
                 universe.update(str(symbol).upper() for symbol in payload.get('universe', []) if isinstance(symbol, str))
                 for pick in payload.get('recommendations', []) or []:
