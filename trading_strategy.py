@@ -14,7 +14,7 @@ Earnings-awareness penalises risk when a report is imminent.
 
 import pandas as pd
 import numpy as np
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 import logging
 from data_provider import MarketDataProvider
@@ -350,24 +350,50 @@ class TradingStrategy:
     # STRATEGY 3: Breakout
     # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-    def _breakout_strategy(self, data: pd.DataFrame, quote: Dict, horizon: str = 'WEEK') -> Dict:
-        if data.empty or len(data) < 20:
+    def _breakout_strategy(self, data: pd.DataFrame, quote: Dict, horizon: str = 'WEEK',
+                           as_of: Optional[datetime] = None) -> Dict:
+        reference = data
+        session_day = None
+        if horizon == 'WEEK' and not data.empty:
+            # Daily indexes label exchange sessions. Today's partial candle
+            # must not raise its own breakout boundary or dilute completed-day
+            # volume. Match the funded scanner's prior-session convention.
+            clock = pd.Timestamp(as_of if as_of is not None else datetime.now(timezone.utc))
+            if pd.isna(clock) or clock.tzinfo is None:
+                raise ValueError('Breakout analysis requires a timezone-aware clock')
+            session_day = clock.tz_convert('America/New_York').date()
+            positions, labels = [], []
+            for index, value in enumerate(data.index):
+                if isinstance(value, (int, float, bool, np.integer, np.floating, np.bool_)):
+                    continue
+                try:
+                    stamp = pd.Timestamp(value)
+                    if pd.notna(stamp) and stamp.date() < session_day:
+                        positions.append(index)
+                        labels.append(stamp.date())
+                except (ValueError, TypeError, OverflowError):
+                    continue
+            reference = data.iloc[positions].copy()
+            reference.index = pd.Index(labels)
+            reference = reference[~reference.index.duplicated(keep='last')].sort_index()
+
+        if reference.empty or len(reference) < 20:
             return {'signal': 'HOLD', 'strength': 0, 'score': 0, 'reasons': ['Insufficient data']}
 
-        current_price = quote.get('current_price', data.iloc[-1]['Close'])
+        current_price = quote.get('current_price', reference.iloc[-1]['Close'])
 
         lookback = 30 if horizon == 'WEEK' else 40
-        lookback = min(lookback, len(data))
+        lookback = min(lookback, len(reference))
 
-        high_n = data['High'].tail(lookback).max()
-        low_n = data['Low'].tail(lookback).min()
+        high_n = reference['High'].tail(lookback).max()
+        low_n = reference['Low'].tail(lookback).min()
 
-        avg_volume = data['Volume'].tail(20).mean()
-        recent_volume = data['Volume'].tail(3).mean()
+        avg_volume = reference['Volume'].tail(20).mean()
+        recent_volume = reference['Volume'].tail(3).mean()
         volume_confirmation = recent_volume > avg_volume * 1.5
 
         # 52-week proximity
-        pct_from_high = data.iloc[-1].get('Pct_from_52w_high', 0)
+        pct_from_high = reference.iloc[-1].get('Pct_from_52w_high', 0)
 
         score = 0
         reasons = []
@@ -401,7 +427,7 @@ class TradingStrategy:
         else:
             signal = 'HOLD'
 
-        return {
+        result = {
             'signal': signal,
             'strength': min(abs(score) / 5 * 100, 100),
             'score': score,
@@ -411,6 +437,12 @@ class TradingStrategy:
             'volume_confirmation': volume_confirmation,
             'pct_from_52w_high': pct_from_high
         }
+        if session_day is not None:
+            result.update(reference_basis='completed_daily_sessions',
+                          reference_session_date=reference.index[-1].isoformat(),
+                          analysis_session_date=session_day.isoformat(),
+                          reference_lookback_sessions=lookback)
+        return result
 
     # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
     # STRATEGY 4: Volume + OBV
