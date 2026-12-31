@@ -201,6 +201,19 @@ class DividendRunnerTests(unittest.TestCase):
         self.monitor.scan(deliver=False)
         self.assertEqual(sum(key.startswith('month:') for key, _, _ in self.outbox()), 1)
 
+    def test_midweek_weekly_catchup_waits_until_ten_eastern(self):
+        self.now = NOW + timedelta(days=3, minutes=-10)
+        state = self.monitor.scan(deliver=False)
+        self.assertEqual(state['scan_errors'], [])
+        self.assertEqual(state['positions'], [])
+        self.provider.get_intraday_data.assert_not_called()
+        self.assertEqual(self.outbox(), [])
+
+        self.now += timedelta(minutes=10)
+        self.monitor.scan(deliver=False)
+        self.monitor.scan(deliver=False)
+        self.assertEqual(sum(key.startswith('week:') for key, _, _ in self.outbox()), 1)
+
     def test_competing_monitor_lease_blocks_all_quote_and_delivery_work(self):
         with self.monitor._connection() as conn:
             conn.execute('INSERT INTO dividend_monitor_lock VALUES(1,?,?)',

@@ -340,8 +340,10 @@ class DividendPortfolioMonitor:
         committed = self._now()
         if not math.isfinite(price) or price <= 0:
             raise ValueError('Invalid minute close')
-        if not bounds[0] <= committed < bounds[1] or not 0 <= (committed - observed).total_seconds() <= 300:
-            raise ValueError('Observation stale at commit or session ended')
+        if not bounds[0] <= committed < bounds[1]:
+            raise ValueError('Confirmed exchange session ended before commit')
+        if not 0 <= (committed - observed).total_seconds() <= 300:
+            raise ValueError('Completed minute close is stale at commit')
         return {'price': price, 'observed_at': observed,
                 'source': 'MarketDataProvider completed regular-session minute close'}, committed
 
@@ -397,10 +399,9 @@ class DividendPortfolioMonitor:
         eastern = now.astimezone(EASTERN)
         day = eastern.date()
         week_start = day - timedelta(days=day.weekday())
-        first = week_start
-        while first < day and not self._calendar().get_session(first).get('is_trading_day'):
-            first += timedelta(days=1)
-        first_slot = EASTERN.localize(datetime.combine(first, datetime.min.time())) + timedelta(hours=10)
+        # A midweek start or catch-up must also wait until today's morning slot.
+        # The weekly outbox key still limits delivery to one report per week.
+        weekly_slot = eastern.replace(hour=10, minute=0, second=0, microsecond=0)
         status = status if status is not None else self.status(now)
         body = format_dividend_plan_message(status, start_date=status['start_date'])
         body += '\nVerified reference as of: ' + str(getattr(self, 'reference_as_of', 'unavailable'))
@@ -413,7 +414,7 @@ class DividendPortfolioMonitor:
         missing_safety = [symbol for symbol, check in checks.items() if not check['eligible']]
         if missing_safety:
             body += '\nWAIT: New dividend buys need passing financial reviews: ' + ', '.join(missing_safety)
-        if now >= first_slot:
+        if eastern >= weekly_slot:
             self._queue('week:' + week_start.isoformat(), 'WEEKLY DIVIDEND PAPER UPDATE\n' + body, now)
         if now >= bounds[1] and self._calendar().is_last_trading_day_of_month(day):
             month = day.strftime('%Y-%m')
@@ -710,6 +711,8 @@ class DividendPortfolioMonitor:
                             description = 'fund' if self.fund_profile else 'stock'
                             decisions[symbol] = self._decision(symbol, 'WAIT', 'prior_entry',
                                 [f'Previously sold dividend {description} remains in its 30-day minimum re-entry cooldown'])
+                        continue
+                    if symbol not in held and self._now() < bounds[0] + timedelta(minutes=30):
                         continue
                     gate = 'quote'
                     try:
