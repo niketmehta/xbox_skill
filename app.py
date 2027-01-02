@@ -4,8 +4,9 @@ import json
 import math
 import numpy as np
 import re
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import pytz
 import threading
 import time as _time
@@ -199,6 +200,53 @@ def _build_watchlist_recommendations(symbols, horizon):
 
 # ── Dashboard ───────────────────────────────────────────────────
 
+_ARCHIVED_PAPER_ACTIONS = frozenset({
+    'start_agent', 'manual_trade', 'liquidate_positions', 'scan_swing_campaign',
+    'approve_paper_proposal', 'reject_paper_proposal', 'record_dividend_safety_review',
+    'record_dividend_paper_trade', 'record_dividend_declaration', 'process_dividend_payments',
+    'capture_recommendation_simulation_open', 'scan_recommendation_entry_alerts',
+    'send_top_recommendations_whatsapp', 'send_recommendation_simulation_eod_whatsapp',
+    'send_recommendation_simulation_period_whatsapp',
+})
+
+
+def _four_sleeve_enabled(config):
+    return bool(getattr(config, 'FOUR_SLEEVE_PAPER_ENABLED', False))
+
+
+@app.before_request
+def protect_archived_paper_books():
+    if (request.method == 'POST' and request.endpoint in _ARCHIVED_PAPER_ACTIONS
+            and _four_sleeve_enabled(Config())):
+        return jsonify({'error': 'This action belongs to an archived portfolio.',
+                        'paper_only': True, 'archived': True}), 409
+
+
+def _read_four_sleeve_status(config):
+    from four_sleeve_paper import read_paper_status
+
+    try:
+        start = date.fromisoformat(config.FOUR_SLEEVE_PAPER_START_DATE)
+        data = read_paper_status(Path(config.FOUR_SLEEVE_PAPER_DB_PATH), start)
+        if data.get('status') != 'unavailable':
+            return {**data, 'enabled': True, 'read_only': True}
+    except (sqlite3.Error, OSError, ValueError, AttributeError, KeyError, TypeError):
+        pass
+    return {'paper_only': True, 'enabled': True, 'read_only': True, 'status': 'unavailable',
+            'error': 'The four-sleeve ledger is unavailable.'}
+
+
+@app.route('/api/four-sleeve-paper')
+def get_four_sleeve_paper():
+    config = Config()
+    if not _four_sleeve_enabled(config):
+        return jsonify({'paper_only': True, 'enabled': False, 'read_only': True, 'status': 'disabled'})
+    data = _read_four_sleeve_status(config)
+    response = jsonify(convert_numpy_types(data))
+    response.headers['Cache-Control'] = 'no-store, max-age=0'
+    return response, 503 if data.get('status') == 'unavailable' else 200
+
+
 @app.route('/')
 def dashboard():
     config = Config()
@@ -225,7 +273,8 @@ def dashboard():
                      'monthly_goal': money(goal),
                      'required_yield': f'{required_yield:g}%' if required_yield is not None and math.isfinite(required_yield) else 'Unknown'}
     return render_template('dashboard.html', paper_capital=paper_capital,
-                           dividend_fund_profile=dividend_fund_enabled(config))
+                           dividend_fund_profile=dividend_fund_enabled(config),
+                           four_sleeve_enabled=_four_sleeve_enabled(config))
 
 # ── Agent status & control ──────────────────────────────────────
 
@@ -833,11 +882,32 @@ def analyze_symbol_all(symbol):
 
 # ── Market movers ───────────────────────────────────────────────
 
+def _archived_book_status(book, config):
+    from live_dashboard import read_paper_books
+
+    saved = read_paper_books(config)[book]
+    fields = ('available', 'initial_capital', 'cash', 'equity', 'total_pnl', 'positions',
+              'positions_count', 'receivable', 'start_date')
+    archived = {**{key: saved.get(key) for key in fields}, 'status': 'archived', 'archived': True,
+                'read_only': True, 'paper_only': True, 'automatic_purchases': False, 'proposals_enabled': False}
+    if saved.get('available'):
+        table = 'campaign_trades' if book == 'trading' else 'dividend_trades'
+        try:
+            with closing(sqlite3.connect(Path(saved['ledger_path']).as_uri() + '?mode=ro', uri=True, timeout=2)) as conn:
+                conn.row_factory = sqlite3.Row
+                archived['trades'] = [dict(row) for row in conn.execute(f'SELECT * FROM {table} ORDER BY id DESC LIMIT 50')]
+        except (sqlite3.Error, OSError, ValueError):
+            archived['trade_history_unavailable'] = True
+    return archived
+
+
 @app.route('/api/campaign')
 def get_swing_campaign():
     try:
         from portfolio_actions import enrich_trading_status
         config = Config()
+        if _four_sleeve_enabled(config):
+            return jsonify(convert_numpy_types(_archived_book_status('trading', config)))
         if not Path(config.SWING_CAMPAIGN_DB_PATH).is_file():
             raise ValueError('The active trading ledger is missing; no empty replacement was created')
         state = enrich_trading_status(campaign_status(config=config), config=config)
@@ -878,7 +948,16 @@ def get_watchlist_quotes():
 def get_live_paper_values():
     from live_dashboard import LiveDashboardService
     # Reads only local observations: slow external sources never hold this route.
-    result = LiveDashboardService(config=Config()).status(request.args.get('window', 'ALL'))
+    config = Config()
+    window = request.args.get('window', 'ALL')
+    result = LiveDashboardService(config=config).status(window)
+    if _four_sleeve_enabled(config):
+        account = _read_four_sleeve_status(config)
+        points = account.pop('equity_history', [])
+        result['four_sleeve_paper'] = account
+        result['portfolios'] = {}
+        result['history'] = {'points': points, 'range': window,
+                             'basis': 'Saved marks from completed trading sessions'}
     return jsonify(convert_numpy_types(result))
 
 
@@ -1003,7 +1082,7 @@ def get_paper_proposals():
     from proposal_execution import book_path
     from trade_proposals import PaperProposalStore
     config, rows = Config(), []
-    if not config.PAPER_PROPOSALS_ENABLED:
+    if _four_sleeve_enabled(config) or not config.PAPER_PROPOSALS_ENABLED:
         return jsonify({'paper_only': True, 'enabled': False, 'proposals': [],
                         'actual_holdings_enabled': bool(config.CONFIRMED_HOLDINGS_ENABLED)})
     for book in ('trading', 'dividend'):
@@ -1050,6 +1129,8 @@ def get_dividend_safety():
     from dividend_safety import DividendSafetyStore
     from dividend_portfolio import CANDIDATES, REVIEWED_CANDIDATES
     config = Config()
+    if _four_sleeve_enabled(config):
+        return jsonify({'archived': True, 'read_only': True, 'checks': {}, 'paper_decisions': []})
     path = Path(config.DIVIDEND_PORTFOLIO_DB_PATH)
     if not path.is_file():
         return jsonify({'error': 'Dividend ledger unavailable'}), 400
@@ -1138,6 +1219,8 @@ def record_confirmed_actual_sell():
 def get_dividend_portfolio():
     try:
         config = Config()
+        if _four_sleeve_enabled(config):
+            return jsonify(convert_numpy_types(_archived_book_status('dividend', config)))
         state = enrich_dividend_status(_dividend_portfolio().status(), config=config)
         return jsonify(convert_numpy_types(_dividend_public_status(state)))
     except (ValueError, OSError) as exc:

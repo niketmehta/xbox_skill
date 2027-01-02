@@ -177,6 +177,10 @@ class Config:
     DIVIDEND_PORTFOLIO_CAPITAL = float(os.getenv('DIVIDEND_PORTFOLIO_CAPITAL', '25000'))
     DIVIDEND_PORTFOLIO_GOAL_MONTHLY = float(os.getenv('DIVIDEND_PORTFOLIO_GOAL_MONTHLY', '1000'))
 
+    FOUR_SLEEVE_PAPER_ENABLED = os.getenv('FOUR_SLEEVE_PAPER_ENABLED', 'false').lower() == 'true'
+    FOUR_SLEEVE_PAPER_DB_PATH = os.getenv('FOUR_SLEEVE_PAPER_DB_PATH', 'four_sleeve_paper.db')
+    FOUR_SLEEVE_PAPER_START_DATE = os.getenv('FOUR_SLEEVE_PAPER_START_DATE', '2027-01-04')
+
     # Local intraday paper research, independent of broker execution.
     INTRADAY_PAPER_ENABLED = os.getenv('INTRADAY_PAPER_ENABLED', 'true').lower() == 'true'
     INTRADAY_PAPER_SCAN_MINUTES = int(os.getenv('INTRADAY_PAPER_SCAN_MINUTES', '3'))

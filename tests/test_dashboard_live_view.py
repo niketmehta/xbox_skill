@@ -85,6 +85,15 @@ const state = vm.runInContext('liveMarketView', context);
     assert.ok(nodes['live-quote-rail'].children[0].textContent.includes('Last market observation'));
     assert.ok(!nodes['live-quote-rail'].children[1].textContent.includes('8.00%'));
     assert.ok(nodes['live-quote-rail'].children[1].textContent.includes('$100.00'));
+    context.renderLiveMarket({...payload, four_sleeve_paper: {status: 'awaiting_first_close', start_date: '2027-01-04',
+        initial_capital: 50000, equity: 50000, cash: 50000, total_pnl: 0, capital_per_sleeve: 12500,
+        allocations: {vti: {VTI: 1}, dividends: {SCHD: .6, DGRO: .4}, rotation: {SGOV: 1}, treasury: {SGOV: 1}},
+        pending_rebalances: [{execution_date: '2027-01-04', target_weights: {SGOV: 1}}]}});
+    assert.equal(nodes['live-combined-value'].textContent, '$50,000.00');
+    assert.equal(nodes['four-sleeve-positions'].children.length, 4);
+    assert.ok(nodes['four-sleeve-positions'].textContent.includes('SCHD 60% + DGRO 40%'));
+    assert.ok(nodes['four-sleeve-next'].textContent.includes('SGOV 100%'));
+    context.renderLiveMarket(payload);
     assert.equal(nodes['live-chart-empty'].hidden, false);
     assert.equal(descendants(nodes['live-equity-chart']).filter(node => node.tagName === 'path').length, 0);
     assert.equal(context.liveMoney(null), '\u2014');

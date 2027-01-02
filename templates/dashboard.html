@@ -260,6 +260,7 @@
         .live-market-dot { width: 7px; height: 7px; border-radius: 50%; background: #777; }
         .live-market-dot[data-open="true"] { background: var(--live-green); }
         .live-book-grid { display: grid; grid-template-columns: 1.45fr 1fr 1fr; padding: 22px 0; }
+        .live-book-grid.four-sleeve-overview { grid-template-columns: 1fr; }
         .live-book { padding: 2px 24px; min-width: 0; }
         .live-book + .live-book { border-left: 1px solid #2a2a2a; }
         .live-book h2, .live-book h3 { font-size: .79rem; font-weight: 500; color: #aaa; }
@@ -335,7 +336,7 @@
             <h1 class="title">Market desk<span style="color:#777;font-weight:400;"> / Trading Agent</span></h1>
             <span class="mode-badge">Automatic paper portfolios</span>
         </div>
-        <p class="subtitle">Two separate portfolios. One clear view of capital, markets and the next decision.</p>
+        <p class="subtitle">{% if four_sleeve_enabled %}Four paper sleeves across stocks, dividends, rotation and Treasury bills.{% else %}Two separate portfolios. One clear view of capital, markets and the next decision.{% endif %}</p>
     </div>
 
     <section class="live-overview" aria-labelledby="live-overview-title">
@@ -343,13 +344,14 @@
             <p class="live-eyebrow" id="live-overview-title">Your paper portfolios</p>
             <div class="live-market-state"><span id="live-market-dot" class="live-market-dot" aria-hidden="true"></span><span id="live-market-state">Checking market status</span></div>
         </div>
-        <div class="live-book-grid">
+        <div class="live-book-grid{% if four_sleeve_enabled %} four-sleeve-overview{% endif %}">
             <article class="live-book live-book-combined">
                 <h2>Paper equity estimate</h2>
                 <p id="live-combined-value" class="live-book-value">&mdash;</p>
                 <p id="live-combined-change" class="live-book-change live-neutral">Waiting for portfolio values</p>
-                <p id="live-combined-note" class="live-book-note">{{ paper_capital.combined }} starting capital across the two books below</p>
+                <p id="live-combined-note" class="live-book-note">{% if four_sleeve_enabled %}Waiting for the four-sleeve ledger{% else %}{{ paper_capital.combined }} starting capital across the two books below{% endif %}</p>
             </article>
+            {% if not four_sleeve_enabled %}
             <article class="live-book">
                 <h3>General trading</h3>
                 <p id="live-trading-value" class="live-book-value">&mdash;</p>
@@ -362,10 +364,23 @@
                 <p id="live-dividend-change" class="live-book-change live-neutral">{{ paper_capital.dividend }} starting capital</p>
                 <p id="live-dividend-note" class="live-book-note">Checking positions</p>
             </article>
+            {% endif %}
         </div>
         <div id="live-quote-rail" class="live-quote-rail" aria-label="Market prices"><p class="live-quote-meta" style="padding:16px 24px;">Loading market observations&hellip;</p></div>
         <div class="live-bottom-note"><span id="live-refresh-status" role="status">Connecting to market data</span><span>Indicative values &middot; Simulation only &middot; No brokerage orders</span></div>
     </section>
+
+    {% if four_sleeve_enabled %}
+    <section class="table-container" style="margin-top:20px;" aria-labelledby="four-sleeve-title">
+        <div class="card-header" id="four-sleeve-title">Four paper sleeves</div>
+        <p id="four-sleeve-status" class="metric-label" aria-live="polite">Loading the paper ledger&hellip;</p>
+        <div style="overflow-x:auto;">
+            <table><thead><tr><th>Sleeve</th><th>Starting allocation</th><th>Target mix</th><th>Marked value</th><th>Total P/L</th><th>Paper holdings</th></tr></thead>
+                <tbody id="four-sleeve-positions"></tbody></table>
+        </div>
+        <p id="four-sleeve-next" class="metric-label"></p>
+    </section>
+    {% endif %}
 
     <section class="live-chart-panel" aria-labelledby="live-chart-title">
         <div class="live-panel-head">
@@ -376,7 +391,7 @@
                     <button class="live-range" type="button" data-live-range="1W" aria-pressed="false">1W</button>
                     <button class="live-range" type="button" data-live-range="ALL" aria-pressed="false">ALL</button>
                 </div>
-                <select id="live-chart-series" aria-label="Portfolio shown in chart"><option value="combined">Combined portfolios</option><option value="trading">General trading</option><option value="dividend">Dividend income</option></select>
+                <select id="live-chart-series" aria-label="Portfolio shown in chart"><option value="combined">{% if four_sleeve_enabled %}Four-sleeve portfolio{% else %}Combined portfolios{% endif %}</option>{% if not four_sleeve_enabled %}<option value="trading">General trading</option><option value="dividend">Dividend income</option>{% endif %}</select>
             </div>
         </div>
         <div class="live-chart-wrap" id="live-chart-wrap">
@@ -414,6 +429,7 @@
         <p class="metric-label">Closed paper outcomes and observed missed movers are recorded separately. Macro observations provide dated context; they do not automatically rewrite the strategy or risk limits.</p>
     </div>
 
+    {% if not four_sleeve_enabled %}
     <div class="card" style="margin-bottom:20px;">
         <div class="card-header">GENERAL TRADING &middot; {{ paper_capital.trading }} paper capital</div>
         <p class="metric-label">Goal: Review the paper strategy's returns and drawdowns while following its risk limits.</p>
@@ -518,6 +534,12 @@
         </div>
 
     </details>
+    {% else %}
+    <details class="legacy-section">
+        <summary>Archived paper portfolios</summary>
+        <p><a href="/api/campaign">Archived swing ledger</a> &middot; <a href="/api/dividends">Archived dividend ledger</a>. Their balances are excluded from the four-sleeve portfolio.</p>
+    </details>
+    {% endif %}
 
     <!-- Watchlist & Recommendations -->
     <div class="table-container" style="margin-top:20px;">
@@ -525,7 +547,11 @@
             <span class="card-header-icon">&#128270;</span> Research Watchlist
             <button class="refresh-btn" onclick="refreshWatchlist()">&#8635; Refresh research</button>
         </div>
+        {% if four_sleeve_enabled %}
+        <p class="metric-label">Watchlist signals are research only. The active paper allocations and rotation plan appear above.</p>
+        {% else %}
         <p class="metric-label">Watchlist BUY ideas become funded PAPER positions only after fresh price, quality, cash and risk checks pass. The agent records qualifying paper entries automatically and reports their simulated performance separately from research ideas.</p>
+        {% endif %}
         <p id="watchlist-quote-status" class="metric-label" aria-live="polite">Prices update automatically every 5 seconds while this tab is visible. Feed coverage and source timestamps appear with each price.</p>
         <p id="watchlist-research-status" class="metric-label">Research scores, stop-loss prices and targets are saved assessments; price updates do not rerun research.</p>
             
@@ -585,17 +611,19 @@
                 <option value="WEEK" selected>Swing (3-10 sessions)</option>
                 <option value="MONTH">Position (15-45 sessions)</option>
             </select>
+            {% if not four_sleeve_enabled %}
             <button class="btn" style="background:#22c55e;padding:6px 14px;font-size:.9em;" onclick="sendTopRecommendations()">Send WhatsApp</button>
             <button class="btn" style="background:#0ea5e9;padding:6px 14px;font-size:.9em;" onclick="scanEntryAlerts()">Recheck paper decisions</button>
+            {% endif %}
             <span id="top-rec-status" style="font-size:.85em;color:#6b7280;"></span>
         </div>
-        <p class="metric-label">Research and funded paper-entry checks run automatically. These controls refresh the result; no purchase approval is required.</p>
-        <div id="top-recommendations"><div class="loading">Loading automatic paper decisions...</div></div>
+        <p class="metric-label">{% if four_sleeve_enabled %}Run the council to refresh stock research.{% else %}Research and funded paper-entry checks run automatically. These controls refresh the result; no purchase approval is required.{% endif %}</p>
+        <div id="top-recommendations"><div class="loading">{% if four_sleeve_enabled %}Loading research&hellip;{% else %}Loading automatic paper decisions...{% endif %}</div></div>
     </div>
 
     <details class="legacy-section">
         <summary>Separate intraday research</summary>
-        <p>Research signals and its sandbox capital do not fund or change either funded paper portfolio above.</p>
+        <p>{% if four_sleeve_enabled %}Intraday research is tracked separately from the four active paper sleeves.{% else %}Research signals and its sandbox capital do not fund or change either funded paper portfolio above.{% endif %}</p>
     <section class="table-container" style="margin-top:20px;" aria-labelledby="paper-research-title">
         <div class="card-header">
             <span id="paper-research-title">Intraday Paper Research</span>
@@ -615,6 +643,7 @@
         <div id="market-movers"><div class="loading">Loading market movers...</div></div>
             </div>
 
+    {% if not four_sleeve_enabled %}
     <!-- Notification Settings -->
     <div class="table-container" style="margin-top:20px;">
         <div class="card-header"><span class="card-header-icon">&#128241;</span> WhatsApp Notifications</div>
@@ -633,8 +662,9 @@
             <div id="notif-status" style="font-size:.85em;color:#6b7280;margin-top:6px;"></div>
         </div>
     </div>
+    {% endif %}
 
-    <div class="footer">Trading Agent &mdash; Swing + Position Mode &mdash; Paper Trading</div>
+    <div class="footer">Trading Agent &mdash; {% if four_sleeve_enabled %}Four-sleeve allocation{% else %}Swing + Position Mode{% endif %} &mdash; Paper Trading</div>
 </div><!-- /container -->
 
     <!-- Analysis Popup -->
@@ -762,7 +792,8 @@ function renderLiveChart() {
     liveMarketView.selectedIndex = Math.max(0, points.length - 1);
     document.getElementById('live-chart-count').textContent = points.length + (points.length === 1 ? ' saved observation' : ' saved observations')
         + (liveMarketView.historySampled ? ' \u00b7 sampled' : '');
-    document.getElementById('live-chart-description').textContent = selected.label + ' \u00b7 '
+    const label = liveMarketView.payload?.four_sleeve_paper ? 'Four-sleeve portfolio' : selected.label;
+    document.getElementById('live-chart-description').textContent = label + ' \u00b7 '
         + (liveMarketView.range === '1D' ? 'Latest observed day' : liveMarketView.range === '1W' ? 'Latest observed week' : 'All saved observations');
     empty.hidden = points.length > 0;
     if (!points.length) return;
@@ -808,7 +839,11 @@ function showLiveChartPoint(index, pointerX) {
     const point = points[index], geometry = liveMarketView.geometry;
     const tooltip = document.getElementById('live-chart-tooltip');
     tooltip.replaceChildren(liveElement('strong', liveDate(point.observed_at)));
-    for (const series of Object.values(liveChartSeries)) tooltip.append(liveElement('p', series.label + ': ' + liveMoney(point[series.key])));
+    if (liveMarketView.payload?.four_sleeve_paper) {
+        tooltip.append(liveElement('p', 'Paper equity: ' + liveMoney(point.combined_equity)));
+    } else {
+        for (const series of Object.values(liveChartSeries)) tooltip.append(liveElement('p', series.label + ': ' + liveMoney(point[series.key])));
+    }
     if (point.marks_stale) tooltip.append(liveElement('p', 'Contains stale price marks'));
     const width = document.getElementById('live-chart-wrap').getBoundingClientRect().width;
     const pixel = Number.isFinite(pointerX) ? pointerX : geometry.x(point.timestamp) / 1000 * width;
@@ -828,23 +863,66 @@ function hideLiveChartPoint() {
     document.getElementById('live-chart-crosshair')?.setAttribute('visibility', 'hidden');
 }
 
+function renderFourSleevePaper(data) {
+    const latest = data.last_completed;
+    const isPending = ['scheduled', 'awaiting_first_close'].includes(data.status);
+    const label = latest?.date ? 'Marked at the ' + liveDate(latest.date, true) + ' close'
+        : isPending ? 'First paper session ' + liveDate(data.start_date, true) : 'Paper ledger unavailable';
+    document.getElementById('live-combined-value').textContent = liveMoney(data.equity);
+    liveChange(document.getElementById('live-combined-change'), data.total_pnl, data.initial_capital);
+    document.getElementById('live-combined-note').textContent = liveMoney(data.initial_capital) + ' starting capital \u00b7 ' + liveMoney(data.cash) + ' in cash';
+
+    const rows = document.getElementById('four-sleeve-positions');
+    const next = document.getElementById('four-sleeve-next');
+    const state = document.getElementById('four-sleeve-status');
+    if (!rows || !next || !state) return;
+    state.textContent = label;
+    rows.replaceChildren();
+    const names = {vti: 'Broad U.S. stocks', dividends: 'Dividend funds', rotation: 'Cross-asset rotation', treasury: 'Treasury bills'};
+    const weightsText = weights => Object.entries(weights || {}).filter(([symbol, weight]) =>
+        /^[A-Z][A-Z0-9.\-]{0,9}$/.test(symbol) && liveNumber(weight) > 0).map(([symbol, weight]) =>
+        symbol + ' ' + (100 * Number(weight)).toLocaleString('en-US', {maximumFractionDigits: 1}) + '%').join(' + ');
+    const sleeveCapital = liveNumber(data.capital_per_sleeve);
+    for (const [id, name] of Object.entries(names)) {
+        const book = latest?.books?.[id];
+        const equity = liveNumber(book?.equity ?? (isPending ? sleeveCapital : null));
+        const pnl = equity !== null && sleeveCapital !== null ? equity - sleeveCapital : null;
+        const holdings = Object.entries(book?.positions || {}).filter(([symbol, value]) =>
+            /^[A-Z][A-Z0-9.\-]{0,9}$/.test(symbol) && liveNumber(value) > 0).map(([symbol, value]) => symbol + ' ' + liveMoney(value));
+        const row = liveElement('tr');
+        for (const value of [name, liveMoney(sleeveCapital), weightsText(data.allocations?.[id]) || '\u2014', liveMoney(equity),
+            pnl > 0 ? '+' + liveMoney(pnl) : liveMoney(pnl), holdings.join(' + ') || (isPending ? 'Awaiting first mark' : '\u2014')]) {
+            row.append(liveElement('td', value));
+        }
+        rows.append(row);
+    }
+    const plan = Array.isArray(data.pending_rebalances) ? data.pending_rebalances[0] : null;
+    next.textContent = plan?.execution_date ? 'Next rotation ' + liveDate(plan.execution_date, true) + ' \u00b7 ' + weightsText(plan.target_weights) : '';
+}
+
 function renderLiveMarket(data, forceStale = false) {
     if (!data || typeof data !== 'object' || !data.portfolios || !data.market) throw new Error('Portfolio view unavailable');
     const trading = data.portfolios.trading || {}, dividend = data.portfolios.dividend || {};
     const snapshotAt = Date.parse(data.as_of);
     const snapshotStale = forceStale || !Number.isFinite(snapshotAt) || Date.now() - snapshotAt > 90000 || snapshotAt > Date.now() + 60000;
-    const books = [trading, dividend];
-    const sum = key => books.every(book => liveNumber(book[key]) !== null) ? books.reduce((total, book) => total + Number(book[key]), 0) : null;
-    document.getElementById('live-combined-value').textContent = liveMoney(sum('equity'));
-    liveChange(document.getElementById('live-combined-change'), sum('total_pnl'), sum('initial_capital'));
-    document.getElementById('live-combined-note').textContent = liveMoney(sum('initial_capital')) + ' starting capital \u00b7 ' + liveMoney(sum('cash')) + ' in cash';
-    for (const [name, book] of Object.entries({trading, dividend})) {
-        document.getElementById('live-' + name + '-value').textContent = liveMoney(book.equity);
-        liveChange(document.getElementById('live-' + name + '-change'), book.total_pnl, book.initial_capital);
-        const count = liveNumber(book.positions_count);
-        document.getElementById('live-' + name + '-note').textContent = count === 0 ? 'All cash \u00b7 awaiting qualifying entries'
-            : (count === null ? 'Position count unavailable' : count + (count === 1 ? ' position' : ' positions'))
-            + (snapshotStale || book.marks_stale ? ' \u00b7 marks need an update' : ' \u00b7 observed ' + liveDate(book.observed_at));
+    if (data.four_sleeve_paper) {
+        renderFourSleevePaper(data.four_sleeve_paper);
+    } else {
+        const books = [trading, dividend];
+        const sum = key => books.every(book => liveNumber(book[key]) !== null) ? books.reduce((total, book) => total + Number(book[key]), 0) : null;
+        document.getElementById('live-combined-value').textContent = liveMoney(sum('equity'));
+        liveChange(document.getElementById('live-combined-change'), sum('total_pnl'), sum('initial_capital'));
+        document.getElementById('live-combined-note').textContent = liveMoney(sum('initial_capital')) + ' starting capital \u00b7 ' + liveMoney(sum('cash')) + ' in cash';
+        for (const [name, book] of Object.entries({trading, dividend})) {
+            const value = document.getElementById('live-' + name + '-value');
+            if (!value) continue;
+            value.textContent = liveMoney(book.equity);
+            liveChange(document.getElementById('live-' + name + '-change'), book.total_pnl, book.initial_capital);
+            const count = liveNumber(book.positions_count);
+            document.getElementById('live-' + name + '-note').textContent = count === 0 ? 'All cash \u00b7 awaiting qualifying entries'
+                : (count === null ? 'Position count unavailable' : count + (count === 1 ? ' position' : ' positions'))
+                + (snapshotStale || book.marks_stale ? ' \u00b7 marks need an update' : ' \u00b7 observed ' + liveDate(book.observed_at));
+        }
     }
     const market = data.market;
     const open = market.is_open === true;
@@ -982,7 +1060,10 @@ async function refreshLiveMarket() {
                 else {
                     document.getElementById('live-market-state').textContent = 'Market data unavailable';
                     document.getElementById('live-combined-change').textContent = 'Portfolio values unavailable';
-                    for (const book of ['trading', 'dividend']) document.getElementById('live-' + book + '-note').textContent = 'Portfolio values unavailable';
+                    for (const book of ['trading', 'dividend']) {
+                        const note = document.getElementById('live-' + book + '-note');
+                        if (note) note.textContent = 'Portfolio values unavailable';
+                    }
                     renderLiveQuotes([], false, true);
                 }
                 document.getElementById('live-refresh-status').textContent = 'Update unavailable' + (liveMarketView.lastSuccess ? ' \u00b7 last received ' + liveDate(liveMarketView.lastSuccess) : ' \u00b7 retrying automatically');
@@ -1065,7 +1146,7 @@ function startLiveMarketView() {
             refreshEvidence();
             startAutoRefresh();
             initializeAutoWatchlist();
-    loadNotifConfig();
+    if (document.getElementById('openclaw-target')) loadNotifConfig();
 });
 
 // Light refresh every 30s (status, portfolio, positions — cheap local data)
@@ -1131,20 +1212,17 @@ function stopAutoRefresh() {
 }
 
 // Light refresh — only local/cheap endpoints
+function refreshLegacyPortfolioPanels() {
+    if (document.getElementById('four-sleeve-positions')) return [];
+    return [refreshCampaign(), refreshDividendPortfolio(), refreshPaperProposals(), refreshConfirmedHoldings(),
+        refreshDividendSafety(), refreshStatus(), refreshPortfolio(), refreshPerformance(), refreshPositions(), refreshReturns()];
+}
+
 async function refreshLight() {
     if (document.hidden) return;
     try {
         await Promise.all([
-            refreshCampaign(),
-            refreshDividendPortfolio(),
-            refreshPaperProposals(),
-            refreshConfirmedHoldings(),
-            refreshDividendSafety(),
-            refreshStatus(),
-            refreshPortfolio(),
-            refreshPerformance(),
-            refreshPositions(),
-            refreshReturns(),
+            ...refreshLegacyPortfolioPanels(),
             refreshMarketRegime()
         ]);
     } catch (e) { console.error('Light refresh error:', e); }
@@ -1168,17 +1246,8 @@ async function refreshHeavy() {
             try {
                 // Do cheap calls first
                 await Promise.all([
-                    refreshCampaign(),
-                    refreshDividendPortfolio(),
-                    refreshPaperProposals(),
-                    refreshConfirmedHoldings(),
-                    refreshDividendSafety(),
-            refreshReturns(),
-                    refreshStatus(),
-                    refreshPortfolio(),
-                    refreshPerformance(),
-                    refreshMarketStatus(),
-                    refreshPositions(),
+                    ...refreshLegacyPortfolioPanels(),
+                    ...(document.getElementById('four-sleeve-positions') ? [] : [refreshMarketStatus()]),
                     refreshMarketRegime()
                 ]);
                 // Then stagger the expensive calls
